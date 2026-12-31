@@ -78,6 +78,20 @@ pub struct AggregateDriver {
 }
 
 impl AggregateDriver {
+    pub(crate) fn ordinary(
+        exec: Arc<HashAggExec>,
+        spill: Option<Arc<AggSpillCoordinator>>,
+        pool: Option<Arc<MemoryPool>>,
+    ) -> Self {
+        Self {
+            state: DriverStateKind::Ordinary(Box::new(exec.new_driver_state())),
+            reservation: MemoryReservation::new(pool, "HashAggExec"),
+            exec,
+            lanes: None,
+            spill,
+        }
+    }
+
     /// A failed transfer can leave only a prefix on disk. Retire the
     /// remaining groups and preserve the error for all later driver calls.
     pub(crate) fn fail(&mut self, error: &ExecError) {
@@ -141,11 +155,24 @@ impl AggregateDriver {
         self.charge_after_ingest()
     }
 
-    pub(crate) fn ingest_partial(&mut self, batch: &RowVector) -> exn::Result<(), ExecError> {
+    /// Only a denied admission leaves the partial batch available for direct spill.
+    pub(crate) fn try_ingest_partial(
+        &mut self,
+        batch: &RowVector,
+    ) -> exn::Result<Ingest, ExecError> {
         let state = self.state.ordinary()?;
-        self.exec
-            .ingest_partial_batch(state, batch, Some(&mut self.reservation))?;
-        self.charge_after_ingest()
+        let outcome = self.exec.try_ingest_batch(
+            state,
+            batch,
+            true,
+            false,
+            false,
+            Some(&mut self.reservation),
+        )?;
+        if matches!(outcome, Ingest::Applied) {
+            self.charge_after_ingest()?;
+        }
+        Ok(outcome)
     }
 
     fn charge_after_ingest(&mut self) -> exn::Result<(), ExecError> {
@@ -262,7 +289,7 @@ impl AggregateDriver {
         }
     }
 
-    fn finish(mut self) -> exn::Result<AggregateOutcome, ExecError> {
+    pub(crate) fn finish(mut self) -> exn::Result<AggregateOutcome, ExecError> {
         match self.state {
             DriverStateKind::Ordinary(mut state) => {
                 state.finish_ingest(&mut self.reservation)?;
@@ -323,15 +350,9 @@ impl AggregateSink {
             .as_ref()
             .and(pool.as_ref())
             .map(|pool| &pool.spill_arbiter);
-        let label = if lanes.is_some() {
-            "FusedPrimitivesAgg"
-        } else {
-            "HashAggExec"
-        };
-        let mut reservation = MemoryReservation::new(pool.clone(), label);
-        let state = match &lanes {
-            None => DriverStateKind::Ordinary(Box::new(exec.new_driver_state())),
-            Some(plan) => match PrimitiveDriverInner::admit(
+        let driver = if let Some(plan) = &lanes {
+            let mut reservation = MemoryReservation::new(pool.clone(), "FusedPrimitivesAgg");
+            let state = match PrimitiveDriverInner::admit(
                 plan,
                 &mut reservation,
                 spill.as_ref().map(|_| check),
@@ -342,14 +363,16 @@ impl AggregateSink {
                     reservation.clear();
                     DriverStateKind::Failed((*error).clone())
                 }
-            },
-        };
-        let driver = AggregateDriver {
-            exec,
-            lanes,
-            state,
-            reservation,
-            spill,
+            };
+            AggregateDriver {
+                exec,
+                lanes,
+                state,
+                reservation,
+                spill,
+            }
+        } else {
+            AggregateDriver::ordinary(exec, spill, pool.clone())
         };
         if matches!(driver.state, DriverStateKind::Failed(_)) {
             return Self::Local(Box::new(driver));

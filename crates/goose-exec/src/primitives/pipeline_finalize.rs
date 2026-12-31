@@ -22,6 +22,7 @@ use goose_ir::Schema;
 use goose_vector::RowVector;
 
 use crate::engine::ExecutionContext;
+use crate::engine::grouping::sink::AggregateDriver;
 use crate::engine::grouping::sink::AggregateOutcome;
 #[cfg(feature = "test-utils")]
 use crate::engine::grouping::sink::AggregateSink;
@@ -30,7 +31,6 @@ use crate::error::ExecError;
 #[cfg(feature = "test-utils")]
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
-use crate::operators::hash_agg::DriverAggState;
 use crate::operators::hash_agg::HashAggExec;
 use crate::operators::hash_agg::spill::AggSpillCoordinator;
 use crate::pool::MorselThreadPool;
@@ -118,43 +118,6 @@ impl HashAggExec {
             .collect::<Result<_, _>>()?;
         let merged = finalize_aggregate(self, Some(&plan), spill.as_ref(), outcomes, false, ctx)?;
         std::iter::from_fn(|| merged.next_batch().transpose()).collect()
-    }
-}
-
-fn ingest_partial_chunk_with_spill(
-    agg_exec: &Arc<HashAggExec>,
-    spill_coord: Option<&Arc<AggSpillCoordinator>>,
-    st: &mut DriverAggState,
-    res: &mut MemoryReservation,
-    chunk: RowVector,
-) -> exn::Result<(), ExecError> {
-    match agg_exec.ingest_partial_batch(st, &chunk, Some(res)) {
-        Ok(()) => match st.charge_to(res) {
-            Err(err)
-                if err.code == ErrorCode::MemoryLimitExceeded
-                    && let Some(spill) = spill_coord
-                    && st.has_groups() =>
-            {
-                let prev = std::mem::replace(st, agg_exec.new_driver_state());
-                spill.spill_driver_state(prev, res, None)?;
-                res.clear();
-                Ok(())
-            }
-            other => other,
-        },
-        Err(err) if err.code == ErrorCode::MemoryLimitExceeded && spill_coord.is_some() => {
-            let spill = spill_coord.unwrap();
-            if st.has_groups() {
-                let prev = std::mem::replace(st, agg_exec.new_driver_state());
-                spill.spill_driver_state(prev, res, None)?;
-                res.clear();
-            }
-            let mut hash_buf = Vec::new();
-            spill.spill_partial_batch(chunk, &mut hash_buf, None)?;
-            spill.flush_staged()?;
-            Ok(())
-        }
-        Err(err) => Err(err),
     }
 }
 
@@ -494,38 +457,25 @@ pub(crate) fn finalize_aggregate(
                 AggregateOutcome::Evicted => debug_assert!(spilled.is_some()),
                 AggregateOutcome::Ordinary(st, res) => pairs.push((*st, res)),
                 AggregateOutcome::Primitive(mut mode, mut source) => {
-                    mode.release_index(&mut source);
-                    let chunks = PartialChunks::new(exec, &source, mode.num_groups())?;
+                    let check = || ctx.check_cancelled();
+                    let chunks = mode.drain_chunks(exec, &mut source)?;
                     if let Some(spill) = spilled {
                         let mut hashes = Vec::new();
-                        mode.for_each_partial_chunk(
-                            plan,
-                            &chunks,
-                            &|| ctx.check_cancelled(),
-                            |chunk| spill.spill_partial_batch(chunk, &mut hashes, None),
-                        )?;
+                        mode.for_each_partial_chunk(plan, &chunks, &check, |chunk| {
+                            spill.spill_partial_batch(chunk, &mut hashes, None)
+                        })?;
                         drop((mode, source));
+                        check()?;
                         continue;
                     }
-                    let mut res = MemoryReservation::new(source.pool().cloned(), "HashAggExec");
-                    let mut st = exec.new_driver_state();
-                    mode.for_each_partial_chunk(
-                        plan,
-                        &chunks,
-                        &|| ctx.check_cancelled(),
-                        |chunk| {
-                            ingest_partial_chunk_with_spill(
-                                exec,
-                                spill_coord,
-                                &mut st,
-                                &mut res,
-                                chunk,
-                            )
-                        },
-                    )?;
-                    drop((mode, source));
-                    st.finish_ingest(&mut res)?;
-                    pairs.push((st, res));
+                    let mut driver = AggregateDriver::ordinary(
+                        Arc::clone(exec),
+                        spill_coord.cloned(),
+                        source.pool().cloned(),
+                    );
+                    driver.migrate_packed(plan, &mode, &chunks, &check)?;
+                    drop((chunks, mode, source));
+                    pairs.push(driver.finish()?.into_ordinary());
                 }
             }
         }

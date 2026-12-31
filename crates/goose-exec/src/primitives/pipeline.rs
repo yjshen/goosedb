@@ -42,6 +42,7 @@ use crate::metrics::ExecutionProfileNode;
 use crate::metrics::OperatorMetrics;
 use crate::operators::hash_agg::HashAggExec;
 use crate::operators::hash_agg::HashAggMode;
+use crate::operators::hash_agg::Ingest;
 use crate::operators::hash_agg::spill::AggSpillCoordinator;
 use crate::primitives::fused_filter_project::step_output_schema;
 use crate::primitives::key_pack::KeyPackLayout;
@@ -397,7 +398,7 @@ impl<'a> PartialChunks<'a> {
 }
 
 impl PrimitiveMode {
-    pub(super) fn num_groups(&self) -> usize {
+    fn num_groups(&self) -> usize {
         match self {
             Self::Global { has_rows, .. } => usize::from(*has_rows),
             Self::Grouped64 { table, .. } => table.num_groups(),
@@ -423,13 +424,22 @@ impl PrimitiveMode {
 
     /// Only full migrations consume the index. A tail spill must still
     /// roll back the emitted groups and probe the remaining ones.
-    pub(super) fn release_index(&mut self, charge: &mut MemoryReservation) {
+    fn release_index(&mut self, charge: &mut MemoryReservation) {
         debug_assert_eq!(charge.bytes(), self.approx_memory_bytes());
         match self {
             Self::Global { .. } => charge.flush_slack(),
             Self::Grouped64 { table, .. } => table.release_index(charge),
             Self::Grouped128 { table, .. } => table.release_index(charge),
         }
+    }
+
+    pub(super) fn drain_chunks<'a>(
+        &mut self,
+        exec: &'a HashAggExec,
+        source: &mut MemoryReservation,
+    ) -> exn::Result<PartialChunks<'a>, ExecError> {
+        self.release_index(source);
+        PartialChunks::new(exec, source, self.num_groups())
     }
 
     /// A denied growth only needs free group slots. An arbiter request
@@ -1045,52 +1055,63 @@ impl AggregateDriver {
         if matches!(self.state, DriverStateKind::Ordinary(_)) {
             return Ok(());
         }
-        let prev = std::mem::replace(
-            &mut self.state,
-            DriverStateKind::Ordinary(Box::new(self.exec.new_driver_state())),
+        let mut target = Self::ordinary(
+            Arc::clone(&self.exec),
+            self.spill.clone(),
+            self.reservation.pool().cloned(),
         );
-        let DriverStateKind::Primitive(inner) = prev else {
+        // The remaining input still runs the compiled filter/project tail.
+        target.lanes = self.lanes.take();
+        let prev = std::mem::replace(self, target);
+        let DriverStateKind::Primitive(inner) = prev.state else {
             return Ok(());
         };
-        let target = MemoryReservation::new(self.reservation.pool().cloned(), "HashAggExec");
-        let mut source = std::mem::replace(&mut self.reservation, target);
+        let mut source = prev.reservation;
         let mut mode = inner.into_mode();
-        mode.release_index(&mut source);
-        let exec = Arc::clone(&self.exec);
         let plan = Arc::clone(self.lanes.as_ref().expect("packed driver"));
-        let coordinator = self.spill.clone();
-        let spill = coordinator.as_ref();
-        let mut direct_spill = false;
-        let migrate_res = (|| -> exn::Result<(), ExecError> {
-            let chunks = PartialChunks::new(&exec, &source, mode.num_groups())?;
-            let mut hash_buf = Vec::new();
-            mode.for_each_partial_chunk(&plan, &chunks, check, |chunk| {
-                if direct_spill {
-                    let sp = spill.expect("direct_spill requires spill coordinator");
-                    return sp.spill_partial_batch(chunk, &mut hash_buf, None);
-                }
-                match self.ingest_partial(&chunk) {
-                    Ok(()) => Ok(()),
-                    Err(err) if err.code == ErrorCode::MemoryLimitExceeded && spill.is_some() => {
-                        let sp = spill.unwrap();
-                        self.flush_memory(check)?;
-                        direct_spill = true;
-                        sp.spill_partial_batch(chunk, &mut hash_buf, None)
-                    }
-                    Err(err) => Err(err),
-                }
-            })?;
-            if direct_spill && let Some(sp) = spill {
-                sp.flush_staged()?;
+        let result = mode
+            .drain_chunks(&prev.exec, &mut source)
+            .and_then(|chunks| self.migrate_packed(&plan, &mode, &chunks, check));
+        // The source stays charged while the target ingests or spills its chunks.
+        drop((mode, source));
+        result.inspect_err(|error| self.fail(error))
+    }
+
+    /// Consume the packed prefix in the ordinary driver, both on a change
+    /// of representation and when finalizing mixed driver outcomes.
+    pub(super) fn migrate_packed(
+        &mut self,
+        plan: &FusedAggPlan,
+        mode: &PrimitiveMode,
+        chunks: &PartialChunks<'_>,
+        check: CheckCancelled<'_>,
+    ) -> exn::Result<(), ExecError> {
+        let mut direct = None;
+        let mut hashes = Vec::new();
+        mode.for_each_partial_chunk(plan, chunks, check, |chunk| {
+            if direct.is_none()
+                && let Ingest::Denied(error) = self.try_ingest_partial(&chunk)?
+            {
+                let Some(spill) = self
+                    .spill
+                    .clone()
+                    .filter(|_| error.code == ErrorCode::MemoryLimitExceeded)
+                else {
+                    return Err(error);
+                };
+                self.flush_memory(check)?;
+                check()?;
+                direct = Some(spill);
+            }
+            if let Some(spill) = &direct {
+                spill.spill_partial_batch(chunk, &mut hashes, None)?;
             }
             Ok(())
-        })();
-        // The source table stays live while the target ingests or spills its chunks.
-        drop(mode);
-        drop(source);
-        if let Err(err) = migrate_res {
-            self.fail(&err);
-            return Err(err);
+        })?;
+        check()?;
+        if let Some(spill) = direct {
+            spill.flush_staged()?;
+            check()?;
         }
         Ok(())
     }

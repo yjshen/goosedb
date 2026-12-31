@@ -50,11 +50,11 @@ use self::wide_decimal::stage_decimal_pair;
 use self::wide_decimal::update_small_decimal_groups;
 use crate::error::ExecError;
 use crate::operators::hash_agg::AggSpec;
-use crate::operators::hash_agg::DecimalAverage;
 use crate::operators::hash_agg::HashAggMode;
 use crate::operators::hash_agg::signed_sum_from_parts;
-use crate::operators::hash_agg::slot::emit::emit_average;
 use crate::operators::hash_agg::slot::emit::emit_count_col;
+use crate::operators::hash_agg::slot::emit::emit_decimal_avg;
+use crate::operators::hash_agg::slot::emit::emit_decimal_partial;
 use crate::operators::hash_agg::slot::emit::emit_int_avg;
 
 pub enum NumericAcc {
@@ -1193,49 +1193,22 @@ impl NumericAcc {
                 totals,
                 counts,
                 scale,
-                sum,
-            } if mode == HashAggMode::Partial => {
-                let slice = &totals[range.clone()];
-                let mut lows = goose_vector::MutableBuffer::with_capacity(slice.len());
-                let mut any_high = false;
-                for t in slice {
-                    let (lo, hi) = t.parts();
-                    lows.push(lo);
-                    any_high |= hi != 0;
-                }
-                let low = Vector::Flat(FlatVector::Decimal128 {
-                    values: lows.freeze(),
-                    precision: 38,
-                    scale: *scale,
-                    nulls: None,
-                });
-                let high = if !any_high && !slice.is_empty() {
-                    Vector::new_constant(ScalarValue::Decimal128(0, 38, 0), slice.len())
-                } else {
-                    let mut highs = goose_vector::MutableBuffer::with_capacity(slice.len());
-                    for t in slice {
-                        highs.push(t.parts().1);
-                    }
-                    Vector::Flat(FlatVector::Decimal128 {
-                        values: highs.freeze(),
-                        precision: 38,
-                        scale: 0,
-                        nulls: None,
-                    })
-                };
-                let count = emit_count_col(&counts[range], true);
-                if *sum {
-                    vec![count, low, high]
-                } else {
-                    vec![low, high, count]
-                }
-            }
+                sum: false,
+            } => emit_decimal_avg(&totals[range.clone()], &counts[range], *scale, mode),
             Self::DecimalLimbs {
                 totals,
                 counts,
                 scale,
                 sum: true,
             } => {
+                if mode == HashAggMode::Partial {
+                    return Ok(emit_decimal_partial(
+                        &totals[range.clone()],
+                        &counts[range],
+                        *scale,
+                        true,
+                    ));
+                }
                 let mut coefficients = Vec::with_capacity(range.len());
                 for i in range.clone() {
                     let coefficient = totals[i].sum()?;
@@ -1248,20 +1221,6 @@ impl NumericAcc {
                     validity(range.map(|i| counts[i] != 0)),
                 )]
             }
-            Self::DecimalLimbs {
-                totals,
-                counts,
-                scale,
-                ..
-            } => emit_average(&totals[range.clone()], &counts[range], |total, count| {
-                DecimalAverage {
-                    total,
-                    count,
-                    scale: *scale,
-                }
-                .value()
-                .expect("nonempty group")
-            }),
             Self::IntAvg { sums, counts } => {
                 emit_int_avg(&sums[range.clone()], &counts[range], mode, |sum| sum)
             }

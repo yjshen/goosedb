@@ -21,7 +21,6 @@ use goose_vector::Vector;
 
 use crate::error::ExecError;
 use crate::operators::hash_agg::AggSpec;
-use crate::operators::hash_agg::DecimalAverage;
 use crate::operators::hash_agg::HashAggMode;
 use crate::operators::hash_agg::numeric::merge_decimal_limbs;
 use crate::operators::hash_agg::numeric::visit_decimal_coefficients;
@@ -32,8 +31,9 @@ use crate::operators::hash_agg::numeric::wide_decimal::add_extreme;
 use crate::operators::hash_agg::numeric::wide_decimal::add_sum;
 use crate::operators::hash_agg::slot::build_validity_from_flags;
 use crate::operators::hash_agg::slot::columnar::PartialRows;
-use crate::operators::hash_agg::slot::emit::emit_average;
 use crate::operators::hash_agg::slot::emit::emit_count_col;
+use crate::operators::hash_agg::slot::emit::emit_decimal_avg;
+use crate::operators::hash_agg::slot::emit::emit_decimal_partial;
 use crate::operators::hash_agg::slot::emit::emit_float_avg;
 use crate::operators::hash_agg::slot::emit::emit_int_avg;
 use crate::operators::hash_agg::slot::emit::emit_integer_sum;
@@ -756,42 +756,10 @@ impl PrimitiveAccCol {
             } => {
                 let flags = &has_val[start..end];
                 let sums = &sums[start..end];
-                let nulls = build_validity_from_flags(flags);
                 if mode == HashAggMode::Partial && *wide {
-                    let mut lo_buf = MutableBuffer::<i128>::with_capacity(len);
-                    let mut hi_buf = MutableBuffer::<i128>::with_capacity(len);
-                    let mut cnt_buf = MutableBuffer::<i64>::with_capacity(len);
-                    for (&s, &f) in sums.iter().zip(flags) {
-                        if f != 0 {
-                            let (lo, hi) = s.parts();
-                            lo_buf.push(lo);
-                            hi_buf.push(hi);
-                            cnt_buf.push(1);
-                        } else {
-                            lo_buf.push(0);
-                            hi_buf.push(0);
-                            cnt_buf.push(0);
-                        }
-                    }
-                    return Ok(vec![
-                        Vector::Flat(FlatVector::Int64 {
-                            values: cnt_buf.freeze(),
-                            nulls: None,
-                        }),
-                        Vector::Flat(FlatVector::Decimal128 {
-                            values: lo_buf.freeze(),
-                            precision: 38,
-                            scale: *scale,
-                            nulls: None,
-                        }),
-                        Vector::Flat(FlatVector::Decimal128 {
-                            values: hi_buf.freeze(),
-                            precision: 38,
-                            scale: 0,
-                            nulls: None,
-                        }),
-                    ]);
+                    return Ok(emit_decimal_partial(sums, flags, *scale, true));
                 }
+                let nulls = build_validity_from_flags(flags);
                 let mut buf = MutableBuffer::<i128>::with_capacity(len);
                 for (&s, &f) in sums.iter().zip(flags) {
                     if f & SUM_OVERFLOW != 0 {
@@ -820,48 +788,12 @@ impl PrimitiveAccCol {
                 sums,
                 counts,
                 scale,
-            } => {
-                let sums = &sums[start..end];
-                let counts = &counts[start..end];
-                if mode == HashAggMode::Partial {
-                    let mut lo_buf = MutableBuffer::<i128>::with_capacity(len);
-                    let mut hi_buf = MutableBuffer::<i128>::with_capacity(len);
-                    let mut cnt_buf = MutableBuffer::<i64>::with_capacity(len);
-                    for (&s, &c) in sums.iter().zip(counts) {
-                        let (lo, hi) = s.parts();
-                        lo_buf.push(lo);
-                        hi_buf.push(hi);
-                        cnt_buf.push(c as i64);
-                    }
-                    return Ok(vec![
-                        Vector::Flat(FlatVector::Decimal128 {
-                            values: lo_buf.freeze(),
-                            precision: 38,
-                            scale: *scale,
-                            nulls: None,
-                        }),
-                        Vector::Flat(FlatVector::Decimal128 {
-                            values: hi_buf.freeze(),
-                            precision: 38,
-                            scale: 0,
-                            nulls: None,
-                        }),
-                        Vector::Flat(FlatVector::Int64 {
-                            values: cnt_buf.freeze(),
-                            nulls: None,
-                        }),
-                    ]);
-                }
-                Ok(emit_average(sums, counts, |s, count| {
-                    DecimalAverage {
-                        total: s,
-                        count,
-                        scale: *scale,
-                    }
-                    .value()
-                    .expect("nonempty group")
-                }))
-            }
+            } => Ok(emit_decimal_avg(
+                &sums[start..end],
+                &counts[start..end],
+                *scale,
+                mode,
+            )),
             Self::AvgF64 { sums, counts } => {
                 Ok(emit_float_avg(&sums[start..end], &counts[start..end], mode))
             }

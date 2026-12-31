@@ -26,6 +26,7 @@ use goose_vector::Vector;
 
 use crate::error::ExecError;
 use crate::operators::hash_agg::DecimalAverage;
+use crate::operators::hash_agg::numeric::WideDecimal;
 use crate::operators::hash_agg::slot::AggSlot;
 use crate::operators::hash_agg::slot::AggSpec;
 use crate::operators::hash_agg::slot::HashAggMode;
@@ -44,15 +45,18 @@ fn map_aligned_buffer<S: Copy, D: Copy + Default + Send + Sync + 'static>(
     mb.freeze()
 }
 
-pub(crate) fn emit_count_col(counts: &[u64], collapse_constant: bool) -> Vector {
+pub(crate) fn emit_count_col(
+    counts: &[impl Copy + Eq + Into<u64>],
+    collapse_constant: bool,
+) -> Vector {
     if collapse_constant
         && let Some(&first) = counts.first()
         && counts[1..].iter().all(|&c| c == first)
     {
-        return Vector::new_constant(ScalarValue::Int64(first as i64), counts.len());
+        return Vector::new_constant(ScalarValue::Int64(first.into() as i64), counts.len());
     }
     Vector::Flat(FlatVector::Int64 {
-        values: map_aligned_buffer(counts, |c| c as i64),
+        values: map_aligned_buffer(counts, |c| c.into() as i64),
         nulls: None,
     })
 }
@@ -100,7 +104,7 @@ fn integer_limbs<S: Copy>(
 }
 
 /// Zero-count groups are NULL. Invoke the numeric implementation only for live groups.
-pub(crate) fn emit_average<T: Copy>(
+fn emit_average<T: Copy>(
     sums: &[T],
     counts: &[u64],
     divide: impl Fn(T, u64) -> f64,
@@ -124,6 +128,76 @@ pub(crate) fn emit_average<T: Copy>(
         values: values.freeze(),
         nulls,
     })]
+}
+
+/// SUM sends its presence or count first. AVG sends the exact count last.
+/// Both use the same signed decimal limbs on disk and across drivers.
+pub(crate) fn emit_decimal_partial(
+    totals: &[WideDecimal],
+    counts: &[impl Copy + Eq + Into<u64>],
+    scale: i8,
+    sum: bool,
+) -> Vec<Vector> {
+    let len = totals.len();
+    debug_assert_eq!(len, counts.len());
+    let mut lows = MutableBuffer::with_capacity(len);
+    let mut highs = None;
+    for (i, (&total, &count)) in totals.iter().zip(counts).enumerate() {
+        let (lo, hi) = if count.into() == 0 {
+            (0, 0)
+        } else {
+            total.parts()
+        };
+        lows.push(lo);
+        if hi != 0 && highs.is_none() {
+            let mut values = MutableBuffer::with_capacity(len);
+            values.resize(i, 0);
+            highs = Some(values);
+        }
+        if let Some(values) = &mut highs {
+            values.push(hi);
+        }
+    }
+    let decimal = |values: MutableBuffer<i128>, scale| {
+        Vector::Flat(FlatVector::Decimal128 {
+            values: values.freeze(),
+            precision: 38,
+            scale,
+            nulls: None,
+        })
+    };
+    let low = decimal(lows, scale);
+    let high = match highs {
+        Some(values) => decimal(values, 0),
+        None if len == 0 => decimal(MutableBuffer::with_capacity(0), 0),
+        None => Vector::new_constant(ScalarValue::Decimal128(0, 38, 0), len),
+    };
+    let count = emit_count_col(counts, true);
+    if sum {
+        vec![count, low, high]
+    } else {
+        vec![low, high, count]
+    }
+}
+
+pub(crate) fn emit_decimal_avg(
+    totals: &[WideDecimal],
+    counts: &[u64],
+    scale: i8,
+    mode: HashAggMode,
+) -> Vec<Vector> {
+    if mode == HashAggMode::Partial {
+        return emit_decimal_partial(totals, counts, scale, false);
+    }
+    emit_average(totals, counts, |total, count| {
+        DecimalAverage {
+            total,
+            count,
+            scale,
+        }
+        .value()
+        .expect("nonempty group")
+    })
 }
 
 pub(crate) fn emit_int_avg<S: Copy>(

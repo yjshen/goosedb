@@ -1253,6 +1253,67 @@ fn fused_groups_replay_nulls_that_do_not_fit_the_packed_key() {
 }
 
 #[test]
+fn mixed_group_merge_reuses_the_table_for_duplicate_packed_keys() {
+    use goose_exec::test_utils::fault::FailAfterNBytes;
+    use goose_test_kit::fixtures::batches_to_rows;
+    use goose_test_kit::fixtures::row_batch;
+
+    let schema = Schema::from_fields([Field::nullable("k", DataType::Utf8)]).with_global_ids();
+    let agg = single_aggregate(&schema, vec![col_ref(schema.field(0))], &[count_star()]);
+    let keys = (0..640)
+        .map(|i| ScalarValue::Utf8(format!("{i:03}")))
+        .collect::<Vec<_>>();
+    let packed = row_batch(&schema, std::slice::from_ref(&keys));
+    let other = ScalarValue::Utf8("long key".into());
+    let null = ScalarValue::Null(DataType::Utf8);
+    let ordinary = row_batch(
+        &schema,
+        &[vec![other.clone(), null.clone(), keys[0].clone()]],
+    );
+
+    let probe = FailAfterNBytes::new(1 << 20);
+    let mut sink = agg.fused_sink(&schema, probe.pool()).unwrap();
+    sink.ingest(packed.clone(), None).unwrap();
+    let source = probe.reserved_bytes();
+    assert!(matches!(
+        sink.finish().unwrap(),
+        AggregateOutcome::Primitive(..)
+    ));
+    probe.assert_clean();
+
+    let catalog = Default::default();
+    let run = |drivers: usize, limit| {
+        let budget = FailAfterNBytes::new(limit);
+        let mut inputs = vec![packed.clone(); drivers];
+        inputs.insert(1, ordinary.clone());
+        let config = goose_exec::ExecutionConfig::default().with_num_drivers(inputs.len());
+        let ctx =
+            goose_exec::ExecutionContext::local(&config, &catalog).with_memory_pool(budget.pool());
+        let op = Arc::new(agg.as_ref().clone().with_memory_pool(Some(&budget.pool())));
+        let output = op.fused_merge(inputs, &ctx).unwrap();
+        let mut expected = std::collections::BTreeMap::from_iter(
+            keys.iter().cloned().map(|key| (key, drivers as i64)),
+        );
+        *expected.get_mut(&keys[0]).unwrap() += 1;
+        expected.insert(other.clone(), 1);
+        expected.insert(null.clone(), 1);
+        for row in batches_to_rows(&output) {
+            let count = expected.remove(&row[0]).expect("unique input key");
+            assert_eq!(row[1], ScalarValue::Int64(count));
+        }
+        assert!(expected.is_empty());
+        drop((output, op, ctx));
+        budget.assert_clean();
+        budget.peak_bytes()
+    };
+
+    // Each extra driver owns its packed input. Identical keys require no
+    // additional groups in the ordinary table during the mixed merge.
+    let one = run(1, 1 << 20);
+    run(16, one + 15 * source);
+}
+
+#[test]
 fn evicted_and_resident_groups_merge_with_a_late_null_key() {
     use goose_exec::MemoryPool;
     use goose_vector::SpillRuntime;

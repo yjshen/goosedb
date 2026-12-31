@@ -1450,34 +1450,63 @@ fn packed_groups_resume_after_writing_the_committed_prefix() {
             });
             let mut batch = self.0.read_batch(index)?;
             if self.1.swap_slots {
-                let [key, count] = &batch.schema.fields[..] else {
-                    unreachable!()
-                };
-                batch.schema = Arc::new(Schema::from_fields([count.clone(), key.clone()]));
+                let mut fields = batch.schema.fields.to_vec();
+                fields.swap(0, 1);
+                batch.schema = Arc::new(Schema::from_fields(fields));
                 batch.columns.swap(0, 1);
             }
             Ok(batch)
         }
     }
 
-    let schema = Schema::from_fields([Field::new("k", DataType::Int64, false)]).with_global_ids();
-    let agg = single_aggregate(&schema, vec![col_ref(schema.field(0))], &[count_star()]);
     const GROUPS: usize = 2049;
-    let input = |n| {
+    let schema = Schema::from_fields([
+        Field::new("k", DataType::Int64, false),
+        Field::new("i", DataType::Int64, true),
+        Field::new("f", DataType::Float64, false),
+    ])
+    .with_global_ids();
+    let key = col_ref(schema.field(0));
+    let key_only = single_aggregate(&schema, vec![key.clone()], &[count_star()]);
+    let agg = single_aggregate(
+        &schema,
+        vec![key],
+        &[
+            count_star(),
+            avg(col_ref(schema.field(1))),
+            avg(col_ref(schema.field(2))),
+        ],
+    );
+    let input = |n: usize, second: bool| {
+        let valid: Vec<_> = (0..n).map(|i| !(i % GROUPS).is_multiple_of(5)).collect();
+        let value = if second { i64::MIN } else { i64::MAX };
+        let fraction = if second { 0.75 } else { 0.25 };
         RowVector::new(
             Arc::new(schema.clone()),
-            vec![Vector::Flat(FlatVector::Int64 {
-                values: AlignedBuffer::from_fn(n, |i| (i % GROUPS) as i64),
-                nulls: None,
-            })],
+            vec![
+                Vector::Flat(FlatVector::Int64 {
+                    values: AlignedBuffer::from_fn(n, |i| (i % GROUPS) as i64),
+                    nulls: None,
+                }),
+                Vector::Flat(FlatVector::Int64 {
+                    values: AlignedBuffer::from_fn(n, |_| value),
+                    nulls: Some(Bitmap::from_bools(&valid)),
+                }),
+                Vector::Flat(FlatVector::Float64 {
+                    values: AlignedBuffer::from_fn(n, |i| (i % GROUPS) as f64 + fraction),
+                    nulls: None,
+                }),
+            ],
         )
         .unwrap()
     };
 
     let pool = MemoryPool::new(8 << 20);
-    let first = input(GROUPS - 1);
+    let first = input(GROUPS - 1, false);
     let mut sink = agg.fused_sink(&schema, pool.clone()).unwrap();
-    let initial_bytes = pool.reserved_bytes();
+    // Replay keeps the accumulator layout but only computes keys.
+    let initial_bytes =
+        pool.reserved_bytes() - register_bytes(&agg, &schema) + register_bytes(&key_only, &schema);
     sink.ingest(first.clone(), None).unwrap();
     let limit = pool.reserved_bytes();
     drop(sink);
@@ -1495,10 +1524,11 @@ fn packed_groups_resume_after_writing_the_committed_prefix() {
         (Some(0), 1, false),
         (Some(65), 1, false),
     ] {
-        let (inputs, groups) = match overlap {
-            None => (vec![input(GROUPS * repeats)], GROUPS),
-            Some(n) => (vec![first.clone(), input(n)], first.num_rows),
+        let inputs = match overlap {
+            None => vec![input(GROUPS * repeats, false)],
+            Some(n) => vec![first.clone(), input(n, true)],
         };
+        let groups = inputs[0].num_rows / repeats;
         let dir = tempfile::tempdir().unwrap();
         let scratch = if repeats > 1 { initial_bytes } else { 0 };
         let pool = MemoryPool::new(limit + scratch);
@@ -1523,24 +1553,32 @@ fn packed_groups_resume_after_writing_the_committed_prefix() {
         }
         let out = result.unwrap();
         if overlap.is_none() {
-            // Serial COUNT(*) replay must admit the same key program and table
-            // as a fresh driver. Ordinary replay holds no state charge at this read.
+            // Ordinary replay holds no state charge at the first read.
             assert_eq!(probe.state_bytes.get(), Some(&initial_bytes));
         }
+        assert!(disk.bytes_spilled() > 0);
         if repeats > 1 {
             let spilled = probe.partial_rows.load(Ordering::Relaxed);
             assert!((groups..groups * repeats).contains(&spilled), "{spilled}");
         }
-        assert!(disk.bytes_spilled() > 0);
         let mut rows = goose_test_kit::fixtures::batches_to_rows(&out);
         rows.sort_unstable();
         assert_eq!(rows.len(), groups);
         for (i, row) in rows.into_iter().enumerate() {
+            let repeated = i < overlap.unwrap_or(0);
+            let int_avg = if i.is_multiple_of(5) {
+                ScalarValue::Null(DataType::Float64)
+            } else {
+                // The two signed extremes have an exact sum of -1.
+                ScalarValue::Float64(if repeated { -0.5 } else { i64::MAX as f64 })
+            };
             assert_eq!(
                 row,
                 [
                     ScalarValue::Int64(i as i64),
-                    ScalarValue::Int64(repeats as i64 + i64::from(i < overlap.unwrap_or(0)))
+                    ScalarValue::Int64(repeats as i64 + i64::from(repeated)),
+                    int_avg,
+                    ScalarValue::Float64(i as f64 + if repeated { 0.5 } else { 0.25 }),
                 ]
             );
         }
@@ -1564,7 +1602,7 @@ fn packed_groups_resume_after_writing_the_committed_prefix() {
     sink.ingest(first, None).unwrap();
     sink.flush_memory(&|| Ok(())).unwrap();
     assert!(spill.has_spilled());
-    sink.ingest(input(65), None).unwrap();
+    sink.ingest(input(65, true), None).unwrap();
     assert!(matches!(
         sink.finish().unwrap(),
         FusedDriverOutcome::Primitive(..)

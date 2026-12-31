@@ -22,6 +22,9 @@ use goose_vector::Vector;
 
 use crate::error::ExecError;
 use crate::operators::hash_agg::numeric::Int64Col;
+use crate::operators::hash_agg::numeric::PartialCol;
+use crate::operators::hash_agg::numeric::merge_avg;
+use crate::operators::hash_agg::numeric::merge_int_avg;
 use crate::operators::hash_agg::numeric::non_negative_count;
 use crate::operators::hash_agg::slot::AggSlot;
 use crate::operators::hash_agg::slot::AggSpec;
@@ -132,6 +135,37 @@ impl<'a> PartialRows<'a> {
                 }
             }
         }
+        Ok(2)
+    }
+
+    pub(crate) fn merge_int_avg<T: Copy>(
+        &self,
+        sums: &mut [T],
+        counts: &mut [u64],
+        add: impl Fn(T, i128) -> Option<T>,
+    ) -> exn::Result<usize, ExecError> {
+        merge_int_avg(self.states, self.pairs(), sums, counts, add)
+    }
+
+    pub(crate) fn merge_float_avg(
+        &self,
+        sums: &mut [f64],
+        counts: &mut [u64],
+    ) -> exn::Result<usize, ExecError> {
+        let err = "Invalid partial AVG";
+        let sum = PartialCol::<f64>::decode(
+            self.states.first(),
+            err,
+            "Missing flat aggregate partial state",
+        )?;
+        let count = self.int64(1, err)?;
+        merge_avg(
+            self.pairs(),
+            sums,
+            counts,
+            |r| Some((sum.get(r)?, count.get(r)?)),
+            |a, b| Some(a + b),
+        )?;
         Ok(2)
     }
 }
@@ -287,47 +321,7 @@ impl ColumnarAccs {
                 TypedAccCol::SumI64 { sums, has_val } if spec.has_signed_sum_state() => {
                     partials.merge_signed_sum(sums, has_val, i128::checked_add)?
                 }
-                TypedAccCol::Avg { sums, counts } => {
-                    let f0 = flat(0)?;
-                    let FlatVector::Float64 {
-                        values: s,
-                        nulls: sn,
-                    } = f0.as_flat()
-                    else {
-                        return Err(exn::Exn::new(ExecError::invalid_sql("Invalid partial AVG")));
-                    };
-                    match partials.int64(1, "Invalid partial AVG")? {
-                        Int64Col::Flat {
-                            values: c,
-                            nulls: cn,
-                        } => {
-                            for (g, r) in pairs {
-                                if sn.as_ref().is_none_or(|n| n.is_set(r))
-                                    && cn.is_none_or(|n| n.is_set(r))
-                                {
-                                    let partial = non_negative_count(c[r])?;
-                                    sums[g] += s[r];
-                                    counts[g] += partial;
-                                }
-                            }
-                        }
-                        Int64Col::Const(Some(c_val)) => {
-                            let mut partial = None;
-                            for (g, r) in pairs {
-                                if sn.as_ref().is_none_or(|n| n.is_set(r)) {
-                                    let c = match partial {
-                                        Some(c) => c,
-                                        None => *partial.insert(non_negative_count(c_val)?),
-                                    };
-                                    sums[g] += s[r];
-                                    counts[g] += c;
-                                }
-                            }
-                        }
-                        Int64Col::Const(None) => {}
-                    }
-                    2
-                }
+                TypedAccCol::Avg { sums, counts } => partials.merge_float_avg(sums, counts)?,
                 TypedAccCol::Fallback(slots) if spec.func.is_extended() => {
                     let width = spec.partial_col_count();
                     let first = flat(0)?;

@@ -48,6 +48,7 @@ use crate::error::ExecError;
 use crate::operators::hash_agg::AggSpec;
 use crate::operators::hash_agg::DecimalAverage;
 use crate::operators::hash_agg::HashAggMode;
+use crate::operators::hash_agg::signed_sum_from_parts;
 use crate::operators::hash_agg::slot::emit::emit_count_col;
 use crate::operators::hash_agg::slot::emit::emit_int_avg_partial;
 
@@ -179,31 +180,85 @@ impl<T: Copy> PartialCol<'_, T> {
 
 pub(super) type Int64Col<'a> = PartialCol<'a, i64>;
 
-impl<'a> PartialCol<'a, i64> {
-    pub(super) fn decode(
-        column: Option<&'a Vector>,
-        invalid: &'static str,
-        missing: &'static str,
-    ) -> exn::Result<Self, ExecError> {
-        match column {
-            Some(Vector::Flat(FlatVector::Int64 { values, nulls })) => Ok(Self::Flat {
-                values: values.as_slice(),
-                nulls: nulls.as_ref(),
-            }),
-            Some(Vector::Constant(c)) => match c.value() {
-                ScalarValue::Int64(v) => Ok(Self::Const(Some(*v))),
-                ScalarValue::Null(DataType::Int64) => Ok(Self::Const(None)),
-                _ => Err(exn::Exn::new(ExecError::invalid_sql(invalid))),
-            },
-            Some(Vector::Flat(_)) => Err(exn::Exn::new(ExecError::invalid_sql(invalid))),
-            _ => Err(exn::Exn::new(ExecError::internal(missing))),
+macro_rules! decode_partial_col {
+    ($kind:ident, $ty:ty) => {
+        impl<'a> PartialCol<'a, $ty> {
+            pub(super) fn decode(
+                column: Option<&'a Vector>,
+                invalid: &'static str,
+                missing: &'static str,
+            ) -> exn::Result<Self, ExecError> {
+                match column {
+                    Some(Vector::Flat(FlatVector::$kind { values, nulls })) => Ok(Self::Flat {
+                        values: values.as_slice(),
+                        nulls: nulls.as_ref(),
+                    }),
+                    Some(Vector::Constant(c)) => match c.value() {
+                        ScalarValue::$kind(v) => Ok(Self::Const(Some(*v))),
+                        ScalarValue::Null(DataType::$kind) => Ok(Self::Const(None)),
+                        _ => Err(exn::Exn::new(ExecError::invalid_sql(invalid))),
+                    },
+                    Some(Vector::Flat(_)) => Err(exn::Exn::new(ExecError::invalid_sql(invalid))),
+                    _ => Err(exn::Exn::new(ExecError::internal(missing))),
+                }
+            }
         }
-    }
+    };
 }
+
+decode_partial_col!(Int64, i64);
+decode_partial_col!(Float64, f64);
 
 #[inline]
 pub(super) fn non_negative_count(n: i64) -> Result<u64, ExecError> {
     u64::try_from(n).map_err(|_| ExecError::internal("Negative partial aggregate count"))
+}
+
+/// Validate a selected partial before changing either half of its AVG state.
+pub(super) fn merge_avg<T: Copy, V>(
+    rows: impl Iterator<Item = (usize, usize)>,
+    sums: &mut [T],
+    counts: &mut [u64],
+    partial: impl Fn(usize) -> Option<(V, i64)>,
+    add: impl Fn(T, V) -> Option<T>,
+) -> exn::Result<(), ExecError> {
+    for (group, row) in rows {
+        let Some((sum, count)) = partial(row) else {
+            continue;
+        };
+        let count = counts[group]
+            .checked_add(non_negative_count(count)?)
+            .ok_or_else(|| ExecError::overflow("AVG partial count exceeds 64 bits"))?;
+        sums[group] = add(sums[group], sum)
+            .ok_or_else(|| ExecError::overflow("Integer AVG partial sum exceeds 128 bits"))?;
+        counts[group] = count;
+    }
+    Ok(())
+}
+
+pub(super) fn merge_int_avg<T: Copy>(
+    cols: &[Vector],
+    rows: impl Iterator<Item = (usize, usize)>,
+    sums: &mut [T],
+    counts: &mut [u64],
+    add: impl Fn(T, i128) -> Option<T>,
+) -> exn::Result<usize, ExecError> {
+    let col = |index: usize| {
+        Int64Col::decode(
+            cols.get(index),
+            "Invalid integer AVG partial state",
+            "Missing numeric partial state",
+        )
+    };
+    let (lo, hi, count) = (col(0)?, col(1)?, col(2)?);
+    merge_avg(
+        rows,
+        sums,
+        counts,
+        |r| Some((signed_sum_from_parts(lo.get(r)?, hi.get(r)?), count.get(r)?)),
+        add,
+    )?;
+    Ok(3)
 }
 
 #[inline]
@@ -854,9 +909,6 @@ impl NumericAcc {
                     ))),
                 }
             };
-        let int64_col = |i: usize, err: &'static str| {
-            Int64Col::decode(cols.get(i), err, "Missing numeric partial state")
-        };
         match self {
             Self::DecimalSum { .. } | Self::DecimalExtremum { .. } => {
                 let f0 = flat(0)?;
@@ -873,7 +925,7 @@ impl NumericAcc {
                 let err = "Invalid decimal partial state";
                 let low_col = dec128_col(l, err)?;
                 let high_col = dec128_col(h, err)?;
-                let cnt_col = int64_col(c, err)?;
+                let cnt_col = Int64Col::decode(cols.get(c), err, "Missing numeric partial state")?;
                 match (low_col, high_col, cnt_col) {
                     (
                         Dec128Col::Flat {
@@ -943,54 +995,7 @@ impl NumericAcc {
                 Ok(3)
             }
             Self::IntAvg { sums, counts } => {
-                let err = "Invalid integer AVG partial state";
-                let low_col = int64_col(0, err)?;
-                let high_col = int64_col(1, err)?;
-                let cnt_col = int64_col(2, err)?;
-                match (low_col, high_col, cnt_col) {
-                    (Int64Col::Const(None), _, _)
-                    | (_, Int64Col::Const(None), _)
-                    | (_, _, Int64Col::Const(None)) => {}
-                    (
-                        Int64Col::Flat {
-                            values: lows,
-                            nulls: lo,
-                        },
-                        Int64Col::Const(Some(const_hi)),
-                        Int64Col::Flat {
-                            values: ns,
-                            nulls: n,
-                        },
-                    ) => {
-                        for (g, r) in rows {
-                            if lo.is_some_and(|b| !b.is_set(r)) || n.is_some_and(|b| !b.is_set(r)) {
-                                continue;
-                            }
-                            let count = non_negative_count(ns[r])?;
-                            sums[g] = sums[g].wrapping_add(
-                                crate::operators::hash_agg::signed_sum_from_parts(
-                                    lows[r], const_hi,
-                                ),
-                            );
-                            counts[g] += count;
-                        }
-                    }
-                    (low_col, high_col, cnt_col) => {
-                        for (g, r) in rows {
-                            let (Some(lo_val), Some(hi_val), Some(n_val)) =
-                                (low_col.get(r), high_col.get(r), cnt_col.get(r))
-                            else {
-                                continue;
-                            };
-                            let count = non_negative_count(n_val)?;
-                            sums[g] = sums[g].wrapping_add(
-                                crate::operators::hash_agg::signed_sum_from_parts(lo_val, hi_val),
-                            );
-                            counts[g] += count;
-                        }
-                    }
-                }
-                Ok(3)
+                merge_int_avg(cols, rows, sums, counts, i128::checked_add)
             }
             Self::Stddev { counts, means, m2s } => {
                 let (f0, f1, f2) = (flat(0)?, flat(1)?, flat(2)?);

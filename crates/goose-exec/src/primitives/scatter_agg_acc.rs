@@ -187,7 +187,10 @@ impl PrimitiveAccSpec {
     }
 
     pub(crate) fn supports_partial_merge(&self) -> bool {
-        matches!(self, Self::CountStar | Self::CountCol | Self::SumI64 { .. })
+        matches!(
+            self,
+            Self::CountStar | Self::CountCol | Self::SumI64 { .. } | Self::AvgI64 | Self::AvgF64
+        )
     }
 
     /// Byte footprint per group for memory reservation estimates.
@@ -1188,15 +1191,20 @@ impl PrimitiveAccTable {
         selected: &[usize],
         columns: &[Vector],
     ) -> exn::Result<(), ExecError> {
+        let add_signed = |sum: Wide128, value| sum.checked_add(Wide128::from_i128(value));
         let mut offset = 0;
         for col in &mut self.cols {
             let partials = PartialRows::new(gids, selected, &columns[offset..]);
             offset += match col {
                 PrimitiveAccCol::Count { counts, .. } => partials.merge_count(counts)?,
                 PrimitiveAccCol::SumI64 { sums, has_val, .. } => {
-                    partials.merge_signed_sum(sums, has_val, |sum, value| {
-                        sum.checked_add(Wide128::from_i128(value))
-                    })?
+                    partials.merge_signed_sum(sums, has_val, add_signed)?
+                }
+                PrimitiveAccCol::AvgI64 { sums, counts } => {
+                    partials.merge_int_avg(sums, counts, add_signed)?
+                }
+                PrimitiveAccCol::AvgF64 { sums, counts } => {
+                    partials.merge_float_avg(sums, counts)?
                 }
                 _ => exn::bail!(ExecError::internal("Unsupported primitive partial state")),
             };

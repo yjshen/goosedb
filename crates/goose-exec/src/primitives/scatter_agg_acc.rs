@@ -26,6 +26,7 @@ use crate::operators::hash_agg::HashAggMode;
 use crate::operators::hash_agg::numeric::merge_decimal_limbs;
 use crate::operators::hash_agg::numeric::visit_decimal_coefficients;
 use crate::operators::hash_agg::numeric::visit_decimal_limbs;
+use crate::operators::hash_agg::numeric::wide_decimal::DECIMAL_LIMBS_BYTES;
 use crate::operators::hash_agg::numeric::wide_decimal::SUM_OVERFLOW;
 use crate::operators::hash_agg::numeric::wide_decimal::add_extreme;
 use crate::operators::hash_agg::numeric::wide_decimal::add_sum;
@@ -200,10 +201,10 @@ impl PrimitiveAccSpec {
         match self {
             Self::CountStar | Self::CountCol => 8,
             Self::SumI64 { .. } | Self::SumU64 => 17,
-            Self::SumDecimal { .. } => 25,
+            Self::SumDecimal { .. } => size_of::<Wide192>() + size_of::<u8>(),
             Self::SumF64 => 9,
             Self::AvgI64 => 24,
-            Self::AvgDecimal { .. } => 32,
+            Self::AvgDecimal { .. } => DECIMAL_LIMBS_BYTES,
             Self::AvgF64 => 16,
             Self::MinI64 { .. }
             | Self::MaxI64 { .. }
@@ -762,7 +763,7 @@ impl PrimitiveAccCol {
                     let mut cnt_buf = MutableBuffer::<i64>::with_capacity(len);
                     for (&s, &f) in sums.iter().zip(flags) {
                         if f != 0 {
-                            let (lo, hi) = s.to_wide_decimal().parts();
+                            let (lo, hi) = s.parts();
                             lo_buf.push(lo);
                             hi_buf.push(hi);
                             cnt_buf.push(1);
@@ -796,11 +797,7 @@ impl PrimitiveAccCol {
                     if f & SUM_OVERFLOW != 0 {
                         exn::bail!(ExecError::overflow("Decimal SUM overflow"));
                     }
-                    buf.push(if f != 0 {
-                        s.to_wide_decimal().sum()?
-                    } else {
-                        0
-                    });
+                    buf.push(if f != 0 { s.sum()? } else { 0 });
                 }
                 Ok(vec![Vector::Flat(FlatVector::Decimal128 {
                     values: buf.freeze(),
@@ -831,7 +828,7 @@ impl PrimitiveAccCol {
                     let mut hi_buf = MutableBuffer::<i128>::with_capacity(len);
                     let mut cnt_buf = MutableBuffer::<i64>::with_capacity(len);
                     for (&s, &c) in sums.iter().zip(counts) {
-                        let (lo, hi) = s.to_wide_decimal().parts();
+                        let (lo, hi) = s.parts();
                         lo_buf.push(lo);
                         hi_buf.push(hi);
                         cnt_buf.push(c as i64);
@@ -857,7 +854,7 @@ impl PrimitiveAccCol {
                 }
                 Ok(emit_average(sums, counts, |s, count| {
                     DecimalAverage {
-                        total: s.to_wide_decimal(),
+                        total: s,
                         count,
                         scale: *scale,
                     }
@@ -1100,7 +1097,7 @@ impl PrimitiveAccTable {
                     wide: true,
                     ..
                 } => visit_decimal_limbs(states, partials.pairs(), true, |group, value, count| {
-                    sums[group].merge(Wide192::from_wide_decimal(value));
+                    sums[group].merge(value);
                     has_val[group] |= u8::from(count != 0);
                     Ok(())
                 })?,
@@ -1112,13 +1109,13 @@ impl PrimitiveAccTable {
                 } => {
                     visit_decimal_coefficients(states, partials.pairs(), |group, value| {
                         // A narrow SUM retains any i128 prefix overflow, even after cancellation.
-                        let Some(mut total) = sums[group].narrow_i128() else {
+                        let Some(mut total) = sums[group].narrow() else {
                             has_val[group] |= SUM_OVERFLOW;
                             return;
                         };
                         add_sum(&mut total, &mut has_val[group], value);
                         sums[group] = Wide192::ZERO;
-                        sums[group].add_wide128(Wide128::from_i128(total));
+                        sums[group].add(total);
                     })?
                 }
                 PrimitiveAccCol::AvgI64 { sums, counts } => {
@@ -1126,7 +1123,7 @@ impl PrimitiveAccTable {
                 }
                 PrimitiveAccCol::AvgDecimal { sums, counts, .. } => {
                     merge_decimal_limbs(states, partials.pairs(), false, counts, |group, value| {
-                        sums[group].merge(Wide192::from_wide_decimal(value))
+                        sums[group].merge(value)
                     })?
                 }
                 PrimitiveAccCol::AvgF64 { sums, counts } => {

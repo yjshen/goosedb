@@ -166,15 +166,28 @@ impl Wide192 {
     };
 
     #[inline(always)]
+    const fn from_wide128(value: Wide128) -> Self {
+        Self {
+            lo: value.lo,
+            mid: value.hi as u64,
+            hi: value.hi >> 63,
+        }
+    }
+
+    #[inline(always)]
     pub fn add_wide128(&mut self, value: Wide128) {
-        let sign_ext = value.hi >> 63;
-        let (lo, c0) = self.lo.overflowing_add(value.lo);
-        let (m1, c1) = self.mid.overflowing_add(value.hi as u64);
-        let (mid, c2) = m1.overflowing_add(c0 as u64);
-        let carry_mid = (c1 as i64) + (c2 as i64);
-        self.lo = lo;
-        self.mid = mid;
-        self.hi = self.hi.wrapping_add(sign_ext).wrapping_add(carry_mid);
+        self.merge(Self::from_wide128(value));
+    }
+
+    #[inline]
+    pub fn add(&mut self, value: i128) {
+        self.add_wide128(Wide128::from_i128(value));
+    }
+
+    #[inline]
+    pub fn sub(&mut self, value: i128) {
+        // Sign-extend before negation so subtracting i128::MIN is exact.
+        self.merge(Self::from_wide128(Wide128::from_i128(value)).negated());
     }
 
     #[inline(always)]
@@ -194,27 +207,25 @@ impl Wide192 {
     }
 
     #[inline]
-    pub(crate) fn from_wide_decimal(
-        value: crate::operators::hash_agg::numeric::WideDecimal,
-    ) -> Self {
-        let (low, hi) = value.raw_parts();
-        Self {
-            lo: low as u64,
-            mid: (low >> 64) as u64,
-            hi,
-        }
+    pub(crate) fn negated(self) -> Self {
+        let mut result = Self {
+            lo: !self.lo,
+            mid: !self.mid,
+            hi: !self.hi,
+        };
+        result.add_i64(1);
+        result
     }
 
     #[inline(always)]
-    pub fn to_wide_decimal(self) -> crate::operators::hash_agg::numeric::WideDecimal {
-        let low128 = ((self.mid as u128) << 64) | (self.lo as u128);
-        crate::operators::hash_agg::numeric::WideDecimal::from_raw(low128, self.hi)
+    pub(crate) const fn low_bits(self) -> u128 {
+        ((self.mid as u128) << 64) | self.lo as u128
     }
 
     #[inline(always)]
-    pub fn narrow_i128(self) -> Option<i128> {
-        let low128 = (((self.mid as u128) << 64) | (self.lo as u128)) as i128;
-        (self.hi == (low128 >> 127) as i64).then_some(low128)
+    pub fn narrow(self) -> Option<i128> {
+        let low = self.low_bits() as i128;
+        (self.hi == (low >> 127) as i64).then_some(low)
     }
 }
 
@@ -455,6 +466,7 @@ const _: () = {
     assert!(!std::mem::needs_drop::<StringSpanView>());
     assert!(std::mem::size_of::<Wide128>() == 16);
     assert!(std::mem::size_of::<Wide192>() == 24);
+    assert!(std::mem::align_of::<Wide192>() == std::mem::align_of::<u64>());
 };
 
 /// Host-owned 64-byte-aligned error bitmap buffer that exports a POD [`ErrorBitmap`]

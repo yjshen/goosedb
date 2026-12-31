@@ -449,37 +449,55 @@ pub(crate) fn finalize_aggregate(
         .any(|o| matches!(o, AggregateOutcome::Ordinary(..)));
     // An evicted driver may have resumed and finished in packed state.
     // Finalize its committed prefix even when no table remains in memory.
-    let spilled = spill_coord.filter(|spill| spill.has_spilled());
-    if any_ordinary || spilled.is_some() {
+    let spilled = || spill_coord.filter(|spill| spill.has_spilled());
+    if any_ordinary || spilled().is_some() {
         let mut pairs = Vec::with_capacity(outcomes.len());
+        let mut grouped = None;
+        let check = || ctx.check_cancelled();
         for outcome in outcomes {
             match outcome {
-                AggregateOutcome::Evicted => debug_assert!(spilled.is_some()),
+                AggregateOutcome::Evicted => debug_assert!(spilled().is_some()),
                 AggregateOutcome::Ordinary(st, res) => pairs.push((*st, res)),
                 AggregateOutcome::Primitive(mut mode, mut source) => {
-                    let check = || ctx.check_cancelled();
+                    check()?;
+                    if !mode.has_groups() {
+                        continue;
+                    }
                     let chunks = mode.drain_chunks(exec, &mut source)?;
-                    if let Some(spill) = spilled {
+                    // A previous migration can start spilling during this loop.
+                    if let Some(spill) = spilled() {
                         let mut hashes = Vec::new();
                         mode.for_each_partial_chunk(plan, &chunks, &check, |chunk| {
                             spill.spill_partial_batch(chunk, &mut hashes, None)
                         })?;
-                        drop((mode, source));
+                        drop((chunks, mode, source));
                         check()?;
                         continue;
                     }
-                    let mut driver = AggregateDriver::ordinary(
-                        Arc::clone(exec),
-                        spill_coord.cloned(),
-                        source.pool().cloned(),
-                    );
+                    // Finished ordinary states may already own sealed radix buffers.
+                    // Fold the packed siblings into one writable group table.
+                    let mut driver = grouped.take().unwrap_or_else(|| {
+                        AggregateDriver::ordinary(
+                            Arc::clone(exec),
+                            spill_coord.cloned(),
+                            source.pool().cloned(),
+                        )
+                    });
                     driver.migrate_packed(plan, &mode, &chunks, &check)?;
                     drop((chunks, mode, source));
-                    pairs.push(driver.finish()?.into_ordinary());
+                    if plan.key_layout.is_some() {
+                        grouped = Some(driver);
+                    } else {
+                        // Preserve driver order for global floating-point sums.
+                        pairs.push(driver.finish()?.into_ordinary());
+                    }
                 }
             }
         }
-        if !any_ordinary && let Some(spill) = spilled {
+        if let Some(driver) = grouped {
+            pairs.push(driver.finish()?.into_ordinary());
+        }
+        if !any_ordinary && let Some(spill) = spilled() {
             return finalize_packed_spill(plan, spill, ctx);
         }
         return finalize_standard_grouping_states(exec, spill_coord, pairs, nonowner_global, ctx);

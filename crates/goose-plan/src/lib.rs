@@ -42,6 +42,7 @@ pub use wire::PlanFloat32;
 pub use wire::PlanFloat64;
 pub use wire::PlanGroupExpr;
 pub use wire::PlanGroupingSet;
+pub use wire::PlanJoinKind;
 pub use wire::PlanLiteral;
 pub use wire::PlanNode;
 pub use wire::PlanOptions;

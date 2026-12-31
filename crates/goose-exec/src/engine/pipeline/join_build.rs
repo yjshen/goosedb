@@ -557,7 +557,7 @@ pub(crate) fn full_join_step(
     right_profile: ExecutionProfileNode,
     ctx: &ExecutionContext<'_>,
     filtered: Option<bool>,
-) -> StreamStep {
+) -> exn::Result<StreamStep, ExecError> {
     let PhysicalPlan::HashJoin {
         left,
         join_type,
@@ -570,15 +570,35 @@ pub(crate) fn full_join_step(
         unreachable!()
     };
     let left_schema = left.schema();
+    let external_residual = if let Some(flt) = filter.as_ref().filter(|f| f.contains_external()) {
+        let (cand_schema, _) = crate::operators::hash_join::probe::residual_inputs(
+            flt,
+            &left_schema,
+            &table.build_batch.schema,
+        );
+        let worker = ctx.config.worker_id.clone().unwrap_or_else(|| {
+            ctx.worker_shard
+                .map_or_else(|| "local".to_owned(), |(id, _)| id.to_string())
+        });
+        Some(crate::expr_compile::external::ExternalProgram::compile(
+            std::slice::from_ref(flt),
+            &cand_schema,
+            &ctx.config.udf_registry,
+            &worker,
+        )?)
+    } else {
+        None
+    };
     let operator = if table.range.is_some() {
         "RangeJoinExec"
     } else {
         "HashJoinExec"
     };
-    StreamStep::HashJoinProbe {
+    Ok(StreamStep::HashJoinProbe {
         table,
         probe_keys,
         residual_filter: filter.clone(),
+        external_residual,
         probe_schema: left_schema,
         output_schema: Arc::new(schema.clone()),
         output_projection: output_projection.clone(),
@@ -589,7 +609,7 @@ pub(crate) fn full_join_step(
             None => format!("{operator} ({join_type})"),
         },
         right_profile,
-    }
+    })
 }
 
 pub(crate) fn elided_join_step(
@@ -660,7 +680,7 @@ pub(crate) fn attach_built_join<'plan>(
                 right_profile,
                 ctx,
                 filtered,
-            )),
+            )?),
         )),
         BuiltJoin::GraceSpilled(spilled) => {
             let steps = std::mem::take(probe_steps);

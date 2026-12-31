@@ -226,6 +226,13 @@ pub struct ProbeSpec<'a> {
     pub batch_size: usize,
 }
 
+/// Borrowed external scalar runtime context for evaluating `ExternalScalar` join residual filters.
+pub(crate) struct ExternalResidualCtx<'a, 'ctx> {
+    pub program: &'a crate::expr_compile::external::ExternalProgram,
+    pub state: &'a mut crate::expr_compile::external::DriverUdfs,
+    pub ctx: Option<&'a crate::engine::ExecutionContext<'ctx>>,
+}
+
 /// One admitted copy of a side's keys shared by the pipeline, collectors
 /// and recursive Grace writers. The last owner returns the charge.
 #[derive(Clone)]

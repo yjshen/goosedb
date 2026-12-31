@@ -30,7 +30,7 @@ pub(crate) struct Bindings<'a> {
     pub calls: Vec<Arc<dyn BoundUdf>>,
 }
 
-pub(crate) struct ExternalProgram {
+pub struct ExternalProgram {
     program: CompiledProgram,
     calls: Vec<Arc<dyn BoundUdf>>,
     pub volatile: bool,
@@ -69,7 +69,7 @@ pub(crate) fn exec_error(error: impl Into<FunctionError>) -> exn::Exn<ExecError>
 }
 
 impl ExternalProgram {
-    pub fn compile(
+    pub(crate) fn compile(
         exprs: &[Expr],
         schema: &Schema,
         registry: &UdfRegistry,
@@ -94,7 +94,7 @@ impl ExternalProgram {
         }))
     }
 
-    pub fn eval(
+    pub(crate) fn eval(
         &self,
         batch: &RowVector,
         state: &mut DriverUdfs,

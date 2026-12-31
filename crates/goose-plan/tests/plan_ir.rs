@@ -61,6 +61,7 @@ use goose_plan::PlanFloat32;
 use goose_plan::PlanFloat64;
 use goose_plan::PlanGroupExpr;
 use goose_plan::PlanGroupingSet;
+use goose_plan::PlanJoinKind;
 use goose_plan::PlanLiteral;
 use goose_plan::PlanNode;
 use goose_plan::PlanOptions;
@@ -1006,6 +1007,290 @@ fn aggregate_json_round_trip_rebind_and_rejections() {
     }
     assert_eq!(
         bind_plan(&unknown_builtin, &mut ctx).unwrap_err().code,
+        ErrorCode::InvalidRequest
+    );
+}
+
+#[test]
+fn join_json_round_trip_nullability_and_rejections() {
+    let mut ctx = MockBindCtx::default();
+
+    let make_join_env = |kind: PlanJoinKind, op: Option<PlanBinaryOp>| {
+        let mut exprs = Vec::new();
+        let condition = op.map(|bin_op| {
+            exprs.push(ExprNode::Column { index: 0 });
+            exprs.push(ExprNode::Column { index: 2 });
+            exprs.push(ExprNode::Binary {
+                left: ExprId(0),
+                op: bin_op,
+                right: ExprId(1),
+            });
+            ExprId(2)
+        });
+        PlanEnvelope {
+            protocol_version: PLAN_PROTOCOL_VERSION,
+            root: NodeId(2),
+            nodes: vec![
+                PlanNode::Values {
+                    schema: vec![
+                        PlanField {
+                            name: "lk".into(),
+                            data_type: PlanType::Int64,
+                            nullable: false,
+                        },
+                        PlanField {
+                            name: "lv".into(),
+                            data_type: PlanType::Utf8,
+                            nullable: false,
+                        },
+                    ],
+                    rows: vec![],
+                },
+                PlanNode::Values {
+                    schema: vec![
+                        PlanField {
+                            name: "rk".into(),
+                            data_type: PlanType::Int64,
+                            nullable: false,
+                        },
+                        PlanField {
+                            name: "rv".into(),
+                            data_type: PlanType::Int32,
+                            nullable: false,
+                        },
+                    ],
+                    rows: vec![],
+                },
+                PlanNode::Join {
+                    left: NodeId(0),
+                    right: NodeId(1),
+                    kind,
+                    condition,
+                },
+            ],
+            exprs,
+            scans: vec![],
+            options: PlanOptions::default(),
+        }
+    };
+
+    // All 8 PlanJoinKind variants + IsNotDistinctFrom round-trip through JSON and derive
+    // authoritative host output schemas and nullability.
+    let cases: &[(PlanJoinKind, Option<PlanBinaryOp>, &[(&str, bool)])] = &[
+        (
+            PlanJoinKind::Inner,
+            Some(PlanBinaryOp::Eq),
+            &[("lk", false), ("lv", false), ("rk", false), ("rv", false)],
+        ),
+        (
+            PlanJoinKind::Inner,
+            Some(PlanBinaryOp::IsNotDistinctFrom),
+            &[("lk", false), ("lv", false), ("rk", false), ("rv", false)],
+        ),
+        (
+            PlanJoinKind::Left,
+            Some(PlanBinaryOp::Eq),
+            &[("lk", false), ("lv", false), ("rk", true), ("rv", true)],
+        ),
+        (
+            PlanJoinKind::Right,
+            Some(PlanBinaryOp::Eq),
+            &[("lk", true), ("lv", true), ("rk", false), ("rv", false)],
+        ),
+        (
+            PlanJoinKind::Full,
+            Some(PlanBinaryOp::IsNotDistinctFrom),
+            &[("lk", true), ("lv", true), ("rk", true), ("rv", true)],
+        ),
+        (
+            PlanJoinKind::Cross,
+            None,
+            &[("lk", false), ("lv", false), ("rk", false), ("rv", false)],
+        ),
+        (
+            PlanJoinKind::LeftSemi,
+            Some(PlanBinaryOp::Eq),
+            &[("lk", false), ("lv", false)],
+        ),
+        (
+            PlanJoinKind::LeftAnti,
+            Some(PlanBinaryOp::Eq),
+            &[("lk", false), ("lv", false)],
+        ),
+        (
+            PlanJoinKind::RightSemi,
+            Some(PlanBinaryOp::Eq),
+            &[("rk", false), ("rv", false)],
+        ),
+    ];
+
+    for (kind, op, expected_fields) in cases {
+        let env = make_join_env(*kind, *op);
+        let json = serde_json::to_string(&env).unwrap();
+        let decoded: PlanEnvelope = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, env);
+
+        let bound = bind_plan(&decoded, &mut ctx).unwrap();
+        let schema = bound.schema();
+        let actual: Vec<(&str, bool)> = schema
+            .fields
+            .iter()
+            .map(|f| (f.name.as_str(), f.nullable))
+            .collect();
+        assert_eq!(actual.as_slice(), *expected_fields, "kind={kind:?}");
+    }
+
+    // Self-join referencing the same scan_id twice produces distinct bound ColumnIds.
+    let self_join = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(2),
+        nodes: vec![
+            PlanNode::TableScan {
+                scan_id: 0,
+                projection: None,
+                expected_schema: None,
+            },
+            PlanNode::TableScan {
+                scan_id: 0,
+                projection: None,
+                expected_schema: None,
+            },
+            PlanNode::Join {
+                left: NodeId(0),
+                right: NodeId(1),
+                kind: PlanJoinKind::Left,
+                condition: Some(ExprId(2)),
+            },
+        ],
+        exprs: vec![
+            ExprNode::Column { index: 0 },
+            ExprNode::Column { index: 2 },
+            ExprNode::Binary {
+                left: ExprId(0),
+                op: PlanBinaryOp::Eq,
+                right: ExprId(1),
+            },
+        ],
+        scans: vec![ScanBinding::CatalogTable { name: "t".into() }],
+        options: PlanOptions::default(),
+    };
+    let bound_self = bind_plan(&self_join, &mut ctx).unwrap();
+    let self_schema = bound_self.schema();
+    assert_eq!(self_schema.len(), 4);
+    assert_ne!(
+        self_schema.field(0).column_id(),
+        self_schema.field(2).column_id()
+    );
+    assert!(!self_schema.field(0).nullable);
+    assert!(self_schema.field(2).nullable);
+
+    // Reject Cross join with a condition.
+    let bad_cross = make_join_env(PlanJoinKind::Cross, Some(PlanBinaryOp::Eq));
+    assert_eq!(
+        bind_plan(&bad_cross, &mut ctx).unwrap_err().code,
+        ErrorCode::InvalidRequest
+    );
+
+    // Reject non-Boolean join condition.
+    let non_bool_cond = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(2),
+        nodes: vec![
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "a".into(),
+                    data_type: PlanType::Int64,
+                    nullable: false,
+                }],
+                rows: vec![],
+            },
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "b".into(),
+                    data_type: PlanType::Int64,
+                    nullable: false,
+                }],
+                rows: vec![],
+            },
+            PlanNode::Join {
+                left: NodeId(0),
+                right: NodeId(1),
+                kind: PlanJoinKind::Inner,
+                condition: Some(ExprId(0)),
+            },
+        ],
+        exprs: vec![ExprNode::Column { index: 0 }],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    assert_eq!(
+        bind_plan(&non_bool_cond, &mut ctx).unwrap_err().code,
+        ErrorCode::TypeMismatch
+    );
+
+    // Reject out-of-range combined column index in join condition.
+    let oob_cond = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(2),
+        nodes: vec![
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "a".into(),
+                    data_type: PlanType::Boolean,
+                    nullable: false,
+                }],
+                rows: vec![],
+            },
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "b".into(),
+                    data_type: PlanType::Boolean,
+                    nullable: false,
+                }],
+                rows: vec![],
+            },
+            PlanNode::Join {
+                left: NodeId(0),
+                right: NodeId(1),
+                kind: PlanJoinKind::Inner,
+                condition: Some(ExprId(0)),
+            },
+        ],
+        exprs: vec![ExprNode::Column { index: 2 }],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    assert_eq!(
+        bind_plan(&oob_cond, &mut ctx).unwrap_err().code,
+        ErrorCode::InvalidRequest
+    );
+
+    // Reject shared child NodeId across both join inputs.
+    let shared_join = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(1),
+        nodes: vec![
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "a".into(),
+                    data_type: PlanType::Int64,
+                    nullable: false,
+                }],
+                rows: vec![],
+            },
+            PlanNode::Join {
+                left: NodeId(0),
+                right: NodeId(0),
+                kind: PlanJoinKind::Cross,
+                condition: None,
+            },
+        ],
+        exprs: vec![],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    assert_eq!(
+        bind_plan(&shared_join, &mut ctx).unwrap_err().code,
         ErrorCode::InvalidRequest
     );
 }

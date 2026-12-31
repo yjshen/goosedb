@@ -98,6 +98,19 @@ fn wire_limits_and_placement() {
         predicate: expr.gt(lit(0i64)),
     };
     round_trip(&filter(call(Volatility::Stable))).unwrap();
+    let hash_join_residual = |expr: Expr| PhysicalPlan::HashJoin {
+        build_side: Default::default(),
+        left: Box::new(input()),
+        right: Box::new(input()),
+        join_type: goose_ir::JoinType::Inner,
+        on: vec![],
+        null_equals_null: vec![],
+        filter: Some(expr.gt(lit(0i64))),
+        schema: Schema::empty(),
+        output_projection: None,
+    };
+    round_trip(&hash_join_residual(call(Volatility::Immutable))).unwrap();
+    round_trip(&hash_join_residual(call(Volatility::Stable))).unwrap();
     let scalar = || call(Volatility::Immutable);
     let mut spec = goose_ir::TableScanSpec::new("t", schema());
     spec.filters.push(scalar().gt(lit(0i64)));
@@ -123,14 +136,15 @@ fn wire_limits_and_placement() {
                 data_type: DataType::Int64,
             }],
         },
+        hash_join_residual(valid.clone()),
         PhysicalPlan::HashJoin {
             build_side: Default::default(),
             left: Box::new(input()),
             right: Box::new(input()),
             join_type: goose_ir::JoinType::Inner,
-            on: vec![],
+            on: vec![(scalar(), scalar())],
             null_equals_null: vec![],
-            filter: Some(scalar().gt(lit(0i64))),
+            filter: None,
             schema: Schema::empty(),
             output_projection: None,
         },
@@ -322,7 +336,7 @@ fn initial_and_replacement_admission_and_recovery() {
     let plan = PhysicalPlan::Project {
         input: Box::new(PhysicalPlan::Filter {
             input: Box::new(input()),
-            predicate: Expr::Try(Box::new(missing)).gt(lit(0i64)),
+            predicate: Expr::Try(Box::new(missing.clone())).gt(lit(0i64)),
         }),
         exprs: vec![call(Volatility::Volatile)],
         schema: schema(),
@@ -334,6 +348,26 @@ fn initial_and_replacement_admission_and_recovery() {
             FunctionId::new("other", "TEST_COUNTER", 1),
             FunctionId::new("test", "TEST_COUNTER", 1),
         ]
+    );
+    // HashJoin residual filters also propagate their required UDF IDs into OpenJob.
+    let join_plan = PhysicalPlan::HashJoin {
+        build_side: Default::default(),
+        left: Box::new(input()),
+        right: Box::new(input()),
+        join_type: goose_ir::JoinType::Inner,
+        on: vec![],
+        null_equals_null: vec![],
+        filter: Some(missing.gt(lit(0i64))),
+        schema: Schema::empty(),
+        output_projection: None,
+    };
+    assert_eq!(
+        execute(&join_plan, &cfg).unwrap_err().code,
+        ErrorCode::Conflict
+    );
+    assert_eq!(
+        *last_open.lock(),
+        vec![FunctionId::new("other", "TEST_COUNTER", 1)]
     );
     // The second gate checks the descriptor after a successful version handshake.
     for code in [ErrorCode::Conflict, ErrorCode::DataCorruption] {

@@ -22,6 +22,7 @@
 use goose_common::ErrorCode;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
+use goose_ir::JoinType;
 use goose_ir::UnaryOp;
 use serde::Deserialize;
 use serde::Serialize;
@@ -461,6 +462,35 @@ impl PlanUnaryOp {
     }
 }
 
+/// Logical join semantics carried on [`PlanNode::Join`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanJoinKind {
+    Inner,
+    Left,
+    Right,
+    Full,
+    Cross,
+    LeftSemi,
+    LeftAnti,
+    RightSemi,
+}
+
+impl PlanJoinKind {
+    pub const fn to_ir(self) -> JoinType {
+        match self {
+            Self::Inner => JoinType::Inner,
+            Self::Left => JoinType::Left,
+            Self::Right => JoinType::Right,
+            Self::Full => JoinType::Full,
+            Self::Cross => JoinType::Cross,
+            Self::LeftSemi => JoinType::LeftSemi,
+            Self::LeftAnti => JoinType::LeftAnti,
+            Self::RightSemi => JoinType::RightSemi,
+        }
+    }
+}
+
 /// Flat relational operator node stored in [`PlanEnvelope::nodes`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -495,6 +525,13 @@ pub enum PlanNode {
         grouping_sets: Vec<PlanGroupingSet>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         default_groups: Vec<Vec<PlanLiteral>>,
+    },
+    Join {
+        left: NodeId,
+        right: NodeId,
+        kind: PlanJoinKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        condition: Option<ExprId>,
     },
 
     Limit {

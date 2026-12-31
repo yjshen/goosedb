@@ -27,6 +27,7 @@ use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::FunctionId;
 use goose_ir::GroupingSet;
+use goose_ir::JoinKind;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
@@ -52,6 +53,7 @@ use crate::wire::PlanAggExpr;
 use crate::wire::PlanEnvelope;
 use crate::wire::PlanGroupExpr;
 use crate::wire::PlanGroupingSet;
+use crate::wire::PlanJoinKind;
 use crate::wire::PlanLiteral;
 use crate::wire::PlanNode;
 use crate::wire::ScanBinding;
@@ -254,6 +256,24 @@ pub fn bind_plan(
                     &mut expr_scratch,
                 )?
             }
+            PlanNode::Join {
+                left,
+                right,
+                kind,
+                condition,
+            } => {
+                let left_plan = take_bound_node(&mut bound_nodes, *left)?;
+                let right_plan = take_bound_node(&mut bound_nodes, *right)?;
+                bind_join(
+                    left_plan,
+                    right_plan,
+                    *kind,
+                    *condition,
+                    &envelope.exprs,
+                    ctx.udf_registry(),
+                    &mut expr_scratch,
+                )?
+            }
             PlanNode::Limit { input, skip, fetch } => {
                 let input_plan = take_bound_node(&mut bound_nodes, *input)?;
                 LogicalPlan::Limit {
@@ -404,6 +424,10 @@ fn plan_postorder(nodes: &[PlanNode], root: usize) -> Result<Vec<usize>, PlanBin
             | PlanNode::Sort { input, .. } => {
                 push_child(*input)?;
             }
+            PlanNode::Join { left, right, .. } => {
+                push_child(*right)?;
+                push_child(*left)?;
+            }
             PlanNode::Union { inputs } => {
                 for &child in inputs.iter().rev() {
                     push_child(child)?;
@@ -422,10 +446,7 @@ fn bind_table_scan(
 ) -> Result<LogicalPlan, PlanBindError> {
     let mut fields = Vec::with_capacity(raw_schema.len());
     for field in &raw_schema.fields {
-        let mut bound = field.clone();
-        if !bound.column_id().is_bound() {
-            bound = bound.with_id(next_column_id());
-        }
+        let mut bound = field.clone().with_id(next_column_id());
         if bound.qualifier.is_none() {
             bound.qualifier = Some(table_name.to_owned());
         }
@@ -636,6 +657,54 @@ fn bind_union(mut inputs: Vec<LogicalPlan>) -> Result<LogicalPlan, PlanBindError
 
     Ok(LogicalPlan::Union {
         inputs,
+        schema: Schema::new(out_fields),
+    })
+}
+
+fn bind_join(
+    left_plan: LogicalPlan,
+    right_plan: LogicalPlan,
+    kind: PlanJoinKind,
+    condition: Option<ExprId>,
+    exprs: &[ExprNode],
+    udf_registry: &UdfRegistry,
+    scratch: &mut ExprScratch,
+) -> Result<LogicalPlan, PlanBindError> {
+    if kind == PlanJoinKind::Cross && condition.is_some() {
+        return Err(PlanBindError::invalid_request(
+            "Cross join must not specify a join condition",
+        ));
+    }
+
+    let left_schema = left_plan.schema();
+    let right_schema = right_plan.schema();
+    let combined_schema = left_schema.merge(&right_schema);
+
+    let bound_condition = condition
+        .map(|cond_id| {
+            let pred = bind_expr(exprs, cond_id, &combined_schema, udf_registry, scratch)?;
+            match pred.get_type() {
+                DataType::Boolean => Ok(pred),
+                DataType::Null => Ok(goose_function::coerce_to(pred, &DataType::Boolean)),
+                other => Err(PlanBindError::type_mismatch(format!(
+                    "Join condition must be Boolean, got {other}"
+                ))),
+            }
+        })
+        .transpose()?;
+
+    let join_type = kind.to_ir();
+    let out_fields = join_type.output_columns(
+        left_schema.fields,
+        right_schema.fields.iter().cloned(),
+        |f| f.nullable = true,
+    );
+
+    Ok(LogicalPlan::Join {
+        left: Box::new(left_plan),
+        right: Box::new(right_plan),
+        kind: JoinKind::Regular(join_type),
+        condition: bound_condition,
         schema: Schema::new(out_fields),
     })
 }

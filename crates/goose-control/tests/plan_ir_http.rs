@@ -24,6 +24,7 @@ use goose_exec::ExecutionConfig;
 use goose_exec::WorkerNode;
 use goose_exec::udf::*;
 use goose_io::arrow_ipc::decode_batches_from_arrow_ipc;
+use goose_io::arrow_ipc::encode_batches_to_arrow_ipc;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Fallibility;
@@ -42,6 +43,7 @@ use goose_plan::PlanBinaryOp;
 use goose_plan::PlanEnvelope;
 use goose_plan::PlanField;
 use goose_plan::PlanGroupExpr;
+use goose_plan::PlanJoinKind;
 use goose_plan::PlanLiteral;
 use goose_plan::PlanNode;
 use goose_plan::PlanOptions;
@@ -139,9 +141,94 @@ fn build_udf_registry() -> Arc<UdfRegistry> {
         .register_scalar(Arc::new(RaiseOnNegativeUdf))
         .unwrap();
     builder
+        .register_scalar(Arc::new(DistCheckedDivUdf))
+        .unwrap();
+    builder
         .register_aggregate(Arc::new(DistLatchSumUdaf))
         .unwrap();
     Arc::new(builder.build())
+}
+
+struct DistCheckedDivUdf;
+
+impl ScalarUdf for DistCheckedDivUdf {
+    fn id(&self) -> FunctionId {
+        FunctionId::new("spark", "CHECKED_DIV", 1)
+    }
+
+    fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+        if req.argument_types == [DataType::Int64, DataType::Int64] {
+            Ok(ResolvedSignature {
+                argument_types: vec![DataType::Int64, DataType::Int64],
+            })
+        } else {
+            Err(UdfValueError::InvalidArgument("expected (Int64, Int64)".into()).into())
+        }
+    }
+
+    fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+        Ok(vec![])
+    }
+
+    fn restore(
+        &self,
+        _arg_types: &[DataType],
+        _payload: &[u8],
+    ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+        Ok((
+            UdfFacts {
+                return_type: DataType::Int64,
+                volatility: Volatility::Immutable,
+                fallibility: Fallibility::Fallible,
+                nullable: false,
+                null_handling: NullHandling::Strict,
+            },
+            Arc::new(DistCheckedDivBound),
+        ))
+    }
+}
+
+struct DistCheckedDivBound;
+impl BoundUdf for DistCheckedDivBound {
+    fn create_state(&self, _ctx: &DriverContext) -> Result<Box<dyn UdfState>, UdfError> {
+        Ok(Box::new(DistCheckedDivState))
+    }
+}
+
+struct DistCheckedDivState;
+impl UdfState for DistCheckedDivState {
+    fn invoke(
+        &mut self,
+        batch: &ScalarBatch<'_>,
+        _ctx: &EvalContext<'_>,
+    ) -> Result<Vector, UdfError> {
+        let mut out = Vec::with_capacity(batch.rows());
+        for i in 0..batch.rows() {
+            let ScalarValue::Int64(a) = batch.args()[0].get_scalar(i) else {
+                unreachable!()
+            };
+            let ScalarValue::Int64(b) = batch.args()[1].get_scalar(i) else {
+                unreachable!()
+            };
+            if b == 0 {
+                return Err(UdfValueError::Structured {
+                    code: ErrorCode::DivisionByZero,
+                    message: "[DIVIDE_BY_ZERO] Division by zero in distributed join residual"
+                        .into(),
+                    detail: UserErrorDetail {
+                        error_class: "DIVIDE_BY_ZERO".into(),
+                        sqlstate: Some("22012".into()),
+                        exception_kind: Some("SparkArithmeticException".into()),
+                        parameters: vec![("numerator".into(), a.to_string())],
+                    },
+                }
+                .into());
+            }
+            out.push(ScalarValue::Int64(a / b));
+        }
+        Vector::from_scalars(&DataType::Int64, &out)
+            .map_err(|e| UdfFatalError::ContractViolation(e.to_string()).into())
+    }
 }
 
 struct DistLatchSumUdaf;
@@ -1064,5 +1151,415 @@ async fn distributed_and_http_udaf_aggregate_parquet_user_error_and_deep_plan() 
         .unwrap();
     let mismatch_err = bad_control.execute_plan(&dist_agg_plan, None).unwrap_err();
     assert_eq!(mismatch_err.code, ErrorCode::Conflict);
+    drop(empty_worker);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn distributed_two_worker_joins_inline_arrow_and_external_residual() {
+    let registry = build_udf_registry();
+    let mut cfg = ControlPlaneConfig {
+        num_threads: 2,
+        mode: "coordinator".into(),
+        scale_out_threshold_bytes: 1,
+        udf_registry: Arc::clone(&registry),
+        ..Default::default()
+    };
+    cfg.allow_local_paths = true;
+    let control = ControlPlane::new(cfg);
+
+    let make_worker = |reg: Arc<UdfRegistry>| {
+        let mut wcfg = ExecutionConfig::default().with_num_drivers(2);
+        wcfg.udf_registry = reg;
+        WorkerNode::start_with_storage("127.0.0.1:0", wcfg, goose_io::io_storage_provider())
+            .unwrap()
+    };
+    let w1 = make_worker(Arc::clone(&registry));
+    let w2 = make_worker(Arc::clone(&registry));
+    control
+        .register_worker("w1".into(), w1.addr(), None, 2)
+        .unwrap();
+    control
+        .register_worker("w2".into(), w2.addr(), None, 2)
+        .unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let write_pair_parquet = |name: &str, col0: &str, col1: &str, rows: &[(i64, i64)]| -> String {
+        let path = tmp.path().join(name);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(col0, DataType::Int64, false),
+            Field::new(col1, DataType::Int64, false),
+        ]));
+        let c0: Vec<_> = rows.iter().map(|r| ScalarValue::Int64(r.0)).collect();
+        let c1: Vec<_> = rows.iter().map(|r| ScalarValue::Int64(r.1)).collect();
+        let batch = RowVector::new(
+            schema.clone(),
+            vec![
+                Vector::from_scalars(&DataType::Int64, &c0).unwrap(),
+                Vector::from_scalars(&DataType::Int64, &c1).unwrap(),
+            ],
+        )
+        .unwrap();
+        goose_io::write_parquet_file(&path, &schema, &[batch], 1024).unwrap();
+        path.to_string_lossy().into_owned()
+    };
+
+    let collect_rows = |batches: Vec<RowVector>| -> Vec<Vec<ScalarValue>> {
+        batches
+            .into_iter()
+            .flat_map(|b| {
+                let b = b.into_compact();
+                (0..b.num_rows)
+                    .map(|r| (0..b.columns.len()).map(|c| b.columns[c].get_scalar(r)).collect())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    };
+
+    let l0 = write_pair_parquet("l0.parquet", "lk", "la", &[(1, 10), (2, 20)]);
+    let l1 = write_pair_parquet("l1.parquet", "lk", "la", &[(2, 40), (3, 30)]);
+    let r0 = write_pair_parquet("r0.parquet", "rk", "rb", &[(2, 5), (3, 30)]);
+    let r1 = write_pair_parquet("r1.parquet", "rk", "rb", &[(3, 10), (9, 0)]);
+
+    let i64v = ScalarValue::Int64;
+    let null64 = ScalarValue::Null(DataType::Int64);
+
+    // 1. Multi-file Parquet INNER & LEFT JOIN + Aggregate (DIST_LATCH_SUM UDAF) across 2 workers.
+    for (kind, expected) in [
+        (
+            PlanJoinKind::Inner,
+            vec![
+                vec![i64v(2), i64v(2), i64v(10)],
+                vec![i64v(3), i64v(2), i64v(40)],
+            ],
+        ),
+        (
+            PlanJoinKind::Left,
+            vec![
+                vec![i64v(1), i64v(1), null64.clone()],
+                vec![i64v(2), i64v(2), i64v(10)],
+                vec![i64v(3), i64v(2), i64v(40)],
+            ],
+        ),
+    ] {
+        let join_agg_plan = PlanEnvelope {
+            protocol_version: PLAN_PROTOCOL_VERSION,
+            root: NodeId(4),
+            nodes: vec![
+                PlanNode::TableScan {
+                    scan_id: 0,
+                    projection: None,
+                    expected_schema: None,
+                },
+                PlanNode::TableScan {
+                    scan_id: 1,
+                    projection: None,
+                    expected_schema: None,
+                },
+                PlanNode::Join {
+                    left: NodeId(0),
+                    right: NodeId(1),
+                    kind,
+                    condition: Some(ExprId(2)),
+                },
+                PlanNode::Aggregate {
+                    input: NodeId(2),
+                    group_exprs: vec![PlanGroupExpr {
+                        expr: ExprId(0),
+                        alias: "lk".into(),
+                    }],
+                    aggr_exprs: vec![
+                        PlanAggExpr::Builtin {
+                            func: "COUNT".into(),
+                            args: vec![],
+                            distinct: false,
+                            filter: None,
+                            ignore_nulls: false,
+                            alias: "cnt".into(),
+                        },
+                        PlanAggExpr::External {
+                            namespace: "spark".into(),
+                            name: "DIST_LATCH_SUM".into(),
+                            version: 1,
+                            payload: vec![1],
+                            args: vec![ExprId(3)],
+                            distinct: false,
+                            filter: None,
+                            alias: "sum_rb".into(),
+                        },
+                    ],
+                    grouping_sets: vec![],
+                    default_groups: vec![],
+                },
+                PlanNode::Sort {
+                    input: NodeId(3),
+                    exprs: vec![PlanSortExpr {
+                        expr: ExprId(0),
+                        asc: true,
+                        nulls_first: false,
+                    }],
+                },
+            ],
+            exprs: vec![
+                ExprNode::Column { index: 0 },
+                ExprNode::Column { index: 2 },
+                ExprNode::Binary {
+                    left: ExprId(0),
+                    op: PlanBinaryOp::Eq,
+                    right: ExprId(1),
+                },
+                ExprNode::Column { index: 3 },
+            ],
+            scans: vec![
+                ScanBinding::ParquetFiles {
+                    locations: vec![l0.clone(), l1.clone()],
+                },
+                ScanBinding::ParquetFiles {
+                    locations: vec![r0.clone(), r1.clone()],
+                },
+            ],
+            options: PlanOptions::default(),
+        };
+        let resp = control.execute_plan(&join_agg_plan, None).unwrap();
+        assert_eq!(resp.routing_mode, RoutingMode::DistributedCluster);
+        assert_eq!(collect_rows(resp.batches), expected, "kind={kind:?}");
+    }
+
+    // 2. InlineArrow joined with multi-file ParquetFiles across 2 workers.
+    let inline_schema = Arc::new(Schema::new(vec![
+        Field::new("ik", DataType::Int64, false),
+        Field::new("iv", DataType::Int64, false),
+    ]));
+    let inline_batch = RowVector::new(
+        inline_schema.clone(),
+        vec![
+            Vector::from_scalars(&DataType::Int64, &[i64v(1), i64v(2)]).unwrap(),
+            Vector::from_scalars(&DataType::Int64, &[i64v(100), i64v(200)]).unwrap(),
+        ],
+    )
+    .unwrap();
+    let inline_ipc = encode_batches_to_arrow_ipc(&inline_schema, &[inline_batch]).unwrap();
+
+    let inline_join_plan = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(3),
+        nodes: vec![
+            PlanNode::TableScan {
+                scan_id: 0,
+                projection: None,
+                expected_schema: None,
+            },
+            PlanNode::TableScan {
+                scan_id: 1,
+                projection: None,
+                expected_schema: None,
+            },
+            PlanNode::Join {
+                left: NodeId(0),
+                right: NodeId(1),
+                kind: PlanJoinKind::Inner,
+                condition: Some(ExprId(2)),
+            },
+            PlanNode::Sort {
+                input: NodeId(2),
+                exprs: vec![
+                    PlanSortExpr {
+                        expr: ExprId(0),
+                        asc: true,
+                        nulls_first: false,
+                    },
+                    PlanSortExpr {
+                        expr: ExprId(3),
+                        asc: true,
+                        nulls_first: false,
+                    },
+                ],
+            },
+        ],
+        exprs: vec![
+            ExprNode::Column { index: 0 },
+            ExprNode::Column { index: 2 },
+            ExprNode::Binary {
+                left: ExprId(0),
+                op: PlanBinaryOp::Eq,
+                right: ExprId(1),
+            },
+            ExprNode::Column { index: 3 },
+        ],
+        scans: vec![
+            ScanBinding::InlineArrow {
+                arrow_ipc: inline_ipc,
+            },
+            ScanBinding::ParquetFiles {
+                locations: vec![l0.clone(), l1.clone()],
+            },
+        ],
+        options: PlanOptions::default(),
+    };
+    let inline_resp = control.execute_plan(&inline_join_plan, None).unwrap();
+    assert_eq!(inline_resp.routing_mode, RoutingMode::DistributedCluster);
+    assert_eq!(
+        collect_rows(inline_resp.batches),
+        vec![
+            vec![i64v(1), i64v(100), i64v(1), i64v(10)],
+            vec![i64v(2), i64v(200), i64v(2), i64v(20)],
+            vec![i64v(2), i64v(200), i64v(2), i64v(40)],
+        ]
+    );
+
+    // 3. Multi-sided ExternalScalar residual filter on 2-worker distributed HashJoin:
+    //    `LEFT JOIN ... ON l.lk = r.rk AND spark.CHECKED_DIV(l.la, r.rb) > 1`
+    //    - k=1 is unmatched (while right has unmatched (9, 0)): emits NULL-padded right, no error!
+    //    - k=2 has (20/5=4 > 1) and (40/5=8 > 1): both emit matches!
+    //    - k=3 has (30/30=1 not > 1) and (30/10=3 > 1): emits (3, 30, 3, 10)!
+    let make_dist_residual_plan = |right_files: Vec<String>| PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(3),
+        nodes: vec![
+            PlanNode::TableScan {
+                scan_id: 0,
+                projection: None,
+                expected_schema: None,
+            },
+            PlanNode::TableScan {
+                scan_id: 1,
+                projection: None,
+                expected_schema: None,
+            },
+            PlanNode::Join {
+                left: NodeId(0),
+                right: NodeId(1),
+                kind: PlanJoinKind::Left,
+                condition: Some(ExprId(8)),
+            },
+            PlanNode::Sort {
+                input: NodeId(2),
+                exprs: vec![
+                    PlanSortExpr {
+                        expr: ExprId(0),
+                        asc: true,
+                        nulls_first: false,
+                    },
+                    PlanSortExpr {
+                        expr: ExprId(3),
+                        asc: true,
+                        nulls_first: false,
+                    },
+                ],
+            },
+        ],
+        exprs: vec![
+            ExprNode::Column { index: 0 },
+            ExprNode::Column { index: 2 },
+            ExprNode::Binary {
+                left: ExprId(0),
+                op: PlanBinaryOp::Eq,
+                right: ExprId(1),
+            },
+            ExprNode::Column { index: 1 },
+            ExprNode::Column { index: 3 },
+            ExprNode::ExternalScalar {
+                namespace: "spark".into(),
+                name: "CHECKED_DIV".into(),
+                version: 1,
+                payload: vec![],
+                args: vec![ExprId(3), ExprId(4)],
+            },
+            ExprNode::Literal {
+                value: PlanLiteral::Int64(1),
+            },
+            ExprNode::Binary {
+                left: ExprId(5),
+                op: PlanBinaryOp::Gt,
+                right: ExprId(6),
+            },
+            ExprNode::Binary {
+                left: ExprId(2),
+                op: PlanBinaryOp::And,
+                right: ExprId(7),
+            },
+        ],
+        scans: vec![
+            ScanBinding::ParquetFiles {
+                locations: vec![l0.clone(), l1.clone()],
+            },
+            ScanBinding::ParquetFiles {
+                locations: right_files,
+            },
+        ],
+        options: PlanOptions::default(),
+    };
+
+    let ok_res_plan = make_dist_residual_plan(vec![r0.clone(), r1.clone()]);
+    let ok_res = control.execute_plan(&ok_res_plan, None).unwrap();
+    assert_eq!(ok_res.routing_mode, RoutingMode::DistributedCluster);
+    assert_eq!(
+        collect_rows(ok_res.batches),
+        vec![
+            vec![i64v(1), i64v(10), null64.clone(), null64.clone()],
+            vec![i64v(2), i64v(20), i64v(2), i64v(5)],
+            vec![i64v(2), i64v(40), i64v(2), i64v(5)],
+            vec![i64v(3), i64v(30), i64v(3), i64v(10)],
+        ]
+    );
+
+    // Matched pair with rb == 0 fails on remote worker and propagates structured UserErrorDetail
+    // both over RPC and over HTTP POST /api/v1/plan!
+    let r_zero = write_pair_parquet("r_zero.parquet", "rk", "rb", &[(2, 0)]);
+    let fail_res_plan = make_dist_residual_plan(vec![r0, r_zero]);
+    let err = control.execute_plan(&fail_res_plan, None).unwrap_err();
+    assert_eq!(err.code, ErrorCode::DivisionByZero);
+    let user_err = err
+        .error_report()
+        .user_error
+        .expect("distributed join residual error must preserve UserErrorDetail over RPC");
+    assert_eq!(user_err.error_class, "DIVIDE_BY_ZERO");
+    assert_eq!(user_err.sqlstate.as_deref(), Some("22012"));
+    assert_eq!(
+        user_err.exception_kind.as_deref(),
+        Some("SparkArithmeticException")
+    );
+
+    let server = ServerGuard::start(control.clone()).await;
+    let err_body = serde_json::to_vec(&json!({ "plan": fail_res_plan, "wait_ms": 5000 })).unwrap();
+    let err_http = http_request(
+        "POST",
+        &format!("{}/api/v1/plan", server.url),
+        Some(&err_body),
+        &[
+            ("Content-Type", "application/json"),
+            ("Accept", "application/vnd.apache.arrow.stream"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(err_http.status, 400);
+    let err_json: Value = serde_json::from_slice(&err_http.body).unwrap();
+    assert_eq!(err_json["error"]["code"], "division_by_zero");
+    assert_eq!(
+        err_json["error"]["detail"]["user_error"]["error_class"],
+        "DIVIDE_BY_ZERO"
+    );
+
+    server.stop().await;
+    drop(w1);
+    drop(w2);
+
+    // 4. Worker missing a scalar UDF used only in a HashJoin residual filter fails OpenJob
+    //    handshake with Conflict.
+    let mut bad_cfg = ControlPlaneConfig {
+        num_threads: 2,
+        mode: "coordinator".into(),
+        scale_out_threshold_bytes: 1,
+        udf_registry: Arc::clone(&registry),
+        ..Default::default()
+    };
+    bad_cfg.allow_local_paths = true;
+    let bad_control = ControlPlane::new(bad_cfg);
+    let empty_worker = make_worker(Arc::new(UdfRegistry::default()));
+    bad_control
+        .register_worker("empty-w".into(), empty_worker.addr(), None, 2)
+        .unwrap();
+    let mismatch = bad_control.execute_plan(&ok_res_plan, None).unwrap_err();
+    assert_eq!(mismatch.code, ErrorCode::Conflict);
     drop(empty_worker);
 }

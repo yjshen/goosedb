@@ -624,6 +624,7 @@ pub fn chunked_join(
             None
         };
         let mut scratch = JoinProbeScratch::default();
+        let mut udfs = crate::expr_compile::external::DriverUdfs::default();
         let mut cached_row_ids: Option<goose_vector::AlignedBuffer<i64>> = None;
         let mut matches_buf: Vec<bool> = Vec::new();
         for pi in 0..probe.num_batches() {
@@ -649,7 +650,14 @@ pub fn chunked_join(
                     output_projection: params.output_projection.as_ref(),
                     batch_size: params.batch_size,
                 };
-                table.probe_with_scratch(&p, &spec, &mut scratch, &mut *out)?;
+                let ext = params.external_residual.map(|program| {
+                    crate::operators::hash_join::ExternalResidualCtx {
+                        program,
+                        state: &mut udfs,
+                        ctx: params.exec_ctx,
+                    }
+                });
+                table.probe_with_scratch_driver(&p, &spec, &mut scratch, ext, || false, &mut *out)?;
                 continue;
             }
             if let Some(previous) = &flags {
@@ -687,7 +695,20 @@ pub fn chunked_join(
                 output_projection: None,
                 batch_size: params.batch_size,
             };
-            table.probe_with_scratch(&tagged_batch, &spec, &mut scratch, |result| {
+            let ext = params.external_residual.map(|program| {
+                crate::operators::hash_join::ExternalResidualCtx {
+                    program,
+                    state: &mut udfs,
+                    ctx: params.exec_ctx,
+                }
+            });
+            table.probe_with_scratch_driver(
+                &tagged_batch,
+                &spec,
+                &mut scratch,
+                ext,
+                || false,
+                |result| {
                 // A semi chunk returns its whole probe batch with only the
                 // matched rows selected, so only active rows record a match.
                 for r in result.active_indices() {

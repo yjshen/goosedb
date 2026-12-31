@@ -37,6 +37,7 @@ use goose_plan::PlanBinaryOp;
 use goose_plan::PlanEnvelope;
 use goose_plan::PlanField;
 use goose_plan::PlanGroupExpr;
+use goose_plan::PlanJoinKind;
 use goose_plan::PlanLiteral;
 use goose_plan::PlanNode;
 use goose_plan::PlanOptions;
@@ -1489,4 +1490,865 @@ fn embedded_aggregate_udaf_filter_empty_spill_parquet_iceberg_and_deep_plan() {
     };
     let mut deep_stream = session.execute_plan(&deep_plan).unwrap();
     assert_eq!(collect_i64_col(&mut deep_stream), vec![Some(0)]);
+}
+
+/// Multi-argument test UDF simulating `spark.add(a, b)` with structured overflow errors.
+struct CheckedAddUdf;
+
+impl ScalarUdf for CheckedAddUdf {
+    fn id(&self) -> FunctionId {
+        FunctionId::new("spark", "CHECKED_ADD", 1)
+    }
+
+    fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+        if req.argument_types == [DataType::Int64, DataType::Int64] {
+            Ok(ResolvedSignature {
+                argument_types: vec![DataType::Int64, DataType::Int64],
+            })
+        } else {
+            Err(UdfValueError::InvalidArgument("expected (Int64, Int64)".into()).into())
+        }
+    }
+
+    fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+        Ok(vec![])
+    }
+
+    fn restore(
+        &self,
+        _arg_types: &[DataType],
+        _payload: &[u8],
+    ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+        Ok((
+            UdfFacts {
+                return_type: DataType::Int64,
+                volatility: Volatility::Immutable,
+                fallibility: Fallibility::Fallible,
+                nullable: false,
+                null_handling: NullHandling::Strict,
+            },
+            Arc::new(CheckedAddBound),
+        ))
+    }
+}
+
+struct CheckedAddBound;
+impl BoundUdf for CheckedAddBound {
+    fn create_state(&self, _ctx: &DriverContext) -> Result<Box<dyn UdfState>, UdfError> {
+        Ok(Box::new(CheckedAddState))
+    }
+}
+
+struct CheckedAddState;
+impl UdfState for CheckedAddState {
+    fn invoke(
+        &mut self,
+        batch: &ScalarBatch<'_>,
+        _ctx: &EvalContext<'_>,
+    ) -> Result<Vector, UdfError> {
+        let mut out = Vec::with_capacity(batch.rows());
+        for i in 0..batch.rows() {
+            let ScalarValue::Int64(a) = batch.args()[0].get_scalar(i) else {
+                unreachable!()
+            };
+            let ScalarValue::Int64(b) = batch.args()[1].get_scalar(i) else {
+                unreachable!()
+            };
+            let Some(sum) = a.checked_add(b) else {
+                return Err(UdfValueError::Structured {
+                    code: ErrorCode::Overflow,
+                    message: "ARITHMETIC_OVERFLOW: overflow in checked_add".into(),
+                    detail: UserErrorDetail {
+                        error_class: "ARITHMETIC_OVERFLOW".into(),
+                        sqlstate: Some("22003".into()),
+                        exception_kind: Some("SparkArithmeticException".into()),
+                        parameters: vec![("lhs".into(), a.to_string()), ("rhs".into(), b.to_string())],
+                    },
+                }
+                .into());
+            };
+            out.push(ScalarValue::Int64(sum));
+        }
+        Vector::from_scalars(&DataType::Int64, &out)
+            .map_err(|e| UdfFatalError::ContractViolation(e.to_string()).into())
+    }
+}
+
+/// Multi-argument test UDF simulating `spark.div(a, b)` with structured divide-by-zero errors.
+struct CheckedDivUdf;
+
+impl ScalarUdf for CheckedDivUdf {
+    fn id(&self) -> FunctionId {
+        FunctionId::new("spark", "CHECKED_DIV", 1)
+    }
+
+    fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+        if req.argument_types == [DataType::Int64, DataType::Int64] {
+            Ok(ResolvedSignature {
+                argument_types: vec![DataType::Int64, DataType::Int64],
+            })
+        } else {
+            Err(UdfValueError::InvalidArgument("expected (Int64, Int64)".into()).into())
+        }
+    }
+
+    fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+        Ok(vec![])
+    }
+
+    fn restore(
+        &self,
+        _arg_types: &[DataType],
+        _payload: &[u8],
+    ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+        Ok((
+            UdfFacts {
+                return_type: DataType::Int64,
+                volatility: Volatility::Immutable,
+                fallibility: Fallibility::Fallible,
+                nullable: false,
+                null_handling: NullHandling::Strict,
+            },
+            Arc::new(CheckedDivBound),
+        ))
+    }
+}
+
+struct CheckedDivBound;
+impl BoundUdf for CheckedDivBound {
+    fn create_state(&self, _ctx: &DriverContext) -> Result<Box<dyn UdfState>, UdfError> {
+        Ok(Box::new(CheckedDivState))
+    }
+}
+
+struct CheckedDivState;
+impl UdfState for CheckedDivState {
+    fn invoke(
+        &mut self,
+        batch: &ScalarBatch<'_>,
+        _ctx: &EvalContext<'_>,
+    ) -> Result<Vector, UdfError> {
+        let mut out = Vec::with_capacity(batch.rows());
+        for i in 0..batch.rows() {
+            let ScalarValue::Int64(a) = batch.args()[0].get_scalar(i) else {
+                unreachable!()
+            };
+            let ScalarValue::Int64(b) = batch.args()[1].get_scalar(i) else {
+                unreachable!()
+            };
+            if b == 0 {
+                return Err(UdfValueError::Structured {
+                    code: ErrorCode::DivisionByZero,
+                    message: "[DIVIDE_BY_ZERO] Division by zero in spark.checked_div".into(),
+                    detail: UserErrorDetail {
+                        error_class: "DIVIDE_BY_ZERO".into(),
+                        sqlstate: Some("22012".into()),
+                        exception_kind: Some("SparkArithmeticException".into()),
+                        parameters: vec![("numerator".into(), a.to_string())],
+                    },
+                }
+                .into());
+            }
+            out.push(ScalarValue::Int64(a / b));
+        }
+        Vector::from_scalars(&DataType::Int64, &out)
+            .map_err(|e| UdfFatalError::ContractViolation(e.to_string()).into())
+    }
+}
+
+/// Volatile test UDF used to verify join residuals reject volatile external scalars.
+struct VolatileTickUdf;
+
+impl ScalarUdf for VolatileTickUdf {
+    fn id(&self) -> FunctionId {
+        FunctionId::new("spark", "VOLATILE_TICK", 1)
+    }
+
+    fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+        if req.argument_types == [DataType::Int64] {
+            Ok(ResolvedSignature {
+                argument_types: vec![DataType::Int64],
+            })
+        } else {
+            Err(UdfValueError::InvalidArgument("expected (Int64)".into()).into())
+        }
+    }
+
+    fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+        Ok(vec![])
+    }
+
+    fn restore(
+        &self,
+        _arg_types: &[DataType],
+        _payload: &[u8],
+    ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+        Ok((
+            UdfFacts {
+                return_type: DataType::Int64,
+                volatility: Volatility::Volatile,
+                fallibility: Fallibility::Infallible,
+                nullable: false,
+                null_handling: NullHandling::Strict,
+            },
+            Arc::new(VolatileTickBound),
+        ))
+    }
+}
+
+struct VolatileTickBound;
+impl BoundUdf for VolatileTickBound {
+    fn create_state(&self, _ctx: &DriverContext) -> Result<Box<dyn UdfState>, UdfError> {
+        Ok(Box::new(VolatileTickState))
+    }
+}
+
+struct VolatileTickState;
+impl UdfState for VolatileTickState {
+    fn invoke(
+        &mut self,
+        batch: &ScalarBatch<'_>,
+        _ctx: &EvalContext<'_>,
+    ) -> Result<Vector, UdfError> {
+        Ok(Vector::new_constant(ScalarValue::Int64(1), batch.rows()))
+    }
+}
+
+#[test]
+fn embedded_plan_joins_nullability_and_external_residual() {
+    let mut builder = UdfRegistry::builder();
+    builder.register_scalar(Arc::new(CheckedAddUdf)).unwrap();
+    builder.register_scalar(Arc::new(CheckedDivUdf)).unwrap();
+    builder.register_scalar(Arc::new(VolatileTickUdf)).unwrap();
+    let db = Database::open(
+        ":memory:",
+        DatabaseOptions::new()
+            .with_num_threads(2)
+            .with_udf_registry(Arc::new(builder.build())),
+    )
+    .unwrap();
+    let session = db.session(SessionOptions::new()).unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    // Left source: ParquetFiles [(1, 10), (2, 20), (3, 30)]
+    let left_schema = Arc::new(Schema::new(vec![
+        Field::new("lk", DataType::Int64, false),
+        Field::new("la", DataType::Int64, false),
+    ]));
+    let pq_path = tmp.path().join("left.parquet");
+    let left_batch = RowVector::new(
+        left_schema.clone(),
+        vec![
+            Vector::from_scalars(
+                &DataType::Int64,
+                &[
+                    ScalarValue::Int64(1),
+                    ScalarValue::Int64(2),
+                    ScalarValue::Int64(3),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &[
+                    ScalarValue::Int64(10),
+                    ScalarValue::Int64(20),
+                    ScalarValue::Int64(30),
+                ],
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    goose_io::write_parquet_file(&pq_path, &left_schema, &[left_batch], 1024).unwrap();
+
+    // Right source 1: IcebergTable [(2, 5), (3, 15), (4, 40)]
+    let ice_dir = tmp.path().join("right_iceberg");
+    let copy_sql = format!(
+        "COPY (SELECT 2::BIGINT AS rk, 5::BIGINT AS rb \
+         UNION ALL SELECT 3::BIGINT, 15::BIGINT \
+         UNION ALL SELECT 4::BIGINT, 40::BIGINT) \
+         TO '{}' WITH (FORMAT ICEBERG)",
+        ice_dir.display()
+    );
+    let mut copy_stream = session.query(&copy_sql, &[]).unwrap();
+    while copy_stream.next_batch().unwrap().is_some() {}
+
+    // Right source 2: InlineArrow [(2, 5), (3, 15), (4, 40)]
+    let right_schema = Arc::new(Schema::new(vec![
+        Field::new("rk", DataType::Int64, false),
+        Field::new("rb", DataType::Int64, false),
+    ]));
+    let right_batch = RowVector::new(
+        right_schema.clone(),
+        vec![
+            Vector::from_scalars(
+                &DataType::Int64,
+                &[
+                    ScalarValue::Int64(2),
+                    ScalarValue::Int64(3),
+                    ScalarValue::Int64(4),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &[
+                    ScalarValue::Int64(5),
+                    ScalarValue::Int64(15),
+                    ScalarValue::Int64(40),
+                ],
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let inline_ipc = encode_batches_to_arrow_ipc(&right_schema, &[right_batch]).unwrap();
+
+    let pq_scan = ScanBinding::ParquetFiles {
+        locations: vec![pq_path.to_string_lossy().into_owned()],
+    };
+    let ice_scan = ScanBinding::IcebergTable {
+        location: ice_dir.to_string_lossy().into_owned(),
+        snapshot_id: None,
+    };
+    let inline_scan = ScanBinding::InlineArrow {
+        arrow_ipc: inline_ipc,
+    };
+
+    let run_join = |kind: PlanJoinKind,
+                    left_binding: ScanBinding,
+                    right_binding: ScanBinding,
+                    with_cond: bool| {
+        let mut exprs = Vec::new();
+        let condition = if with_cond {
+            exprs.push(ExprNode::Column { index: 0 });
+            exprs.push(ExprNode::Column { index: 2 });
+            exprs.push(ExprNode::Binary {
+                left: ExprId(0),
+                op: PlanBinaryOp::Eq,
+                right: ExprId(1),
+            });
+            Some(ExprId(2))
+        } else {
+            None
+        };
+        let sort_col_idx = ExprId(exprs.len() as u32);
+        exprs.push(ExprNode::Column { index: 0 });
+        let sort_exprs = if matches!(
+            kind,
+            PlanJoinKind::Inner | PlanJoinKind::Left | PlanJoinKind::Right | PlanJoinKind::Full | PlanJoinKind::Cross
+        ) {
+            let sort_col2 = ExprId(exprs.len() as u32);
+            exprs.push(ExprNode::Column { index: 2 });
+            vec![
+                PlanSortExpr {
+                    expr: sort_col_idx,
+                    asc: true,
+                    nulls_first: false,
+                },
+                PlanSortExpr {
+                    expr: sort_col2,
+                    asc: true,
+                    nulls_first: false,
+                },
+            ]
+        } else {
+            vec![PlanSortExpr {
+                expr: sort_col_idx,
+                asc: true,
+                nulls_first: false,
+            }]
+        };
+        let plan = PlanEnvelope {
+            protocol_version: PLAN_PROTOCOL_VERSION,
+            root: NodeId(3),
+            nodes: vec![
+                PlanNode::TableScan {
+                    scan_id: 0,
+                    projection: None,
+                    expected_schema: None,
+                },
+                PlanNode::TableScan {
+                    scan_id: 1,
+                    projection: None,
+                    expected_schema: None,
+                },
+                PlanNode::Join {
+                    left: NodeId(0),
+                    right: NodeId(1),
+                    kind,
+                    condition,
+                },
+                PlanNode::Sort {
+                    input: NodeId(2),
+                    exprs: sort_exprs,
+                },
+            ],
+            exprs,
+            scans: vec![left_binding, right_binding],
+            options: PlanOptions::default(),
+        };
+        let mut stream = session.execute_plan(&plan).unwrap();
+        collect_all_rows(&mut stream)
+    };
+
+    // 1. All core join kinds over ParquetFiles x IcebergTable and ParquetFiles x InlineArrow.
+    let i64v = ScalarValue::Int64;
+    let null64 = ScalarValue::Null(DataType::Int64);
+
+    assert_eq!(
+        run_join(PlanJoinKind::Inner, pq_scan.clone(), ice_scan.clone(), true),
+        vec![
+            vec![i64v(2), i64v(20), i64v(2), i64v(5)],
+            vec![i64v(3), i64v(30), i64v(3), i64v(15)],
+        ]
+    );
+    assert_eq!(
+        run_join(PlanJoinKind::Left, pq_scan.clone(), ice_scan.clone(), true),
+        vec![
+            vec![i64v(1), i64v(10), null64.clone(), null64.clone()],
+            vec![i64v(2), i64v(20), i64v(2), i64v(5)],
+            vec![i64v(3), i64v(30), i64v(3), i64v(15)],
+        ]
+    );
+    assert_eq!(
+        run_join(PlanJoinKind::Right, pq_scan.clone(), inline_scan.clone(), true),
+        vec![
+            vec![i64v(2), i64v(20), i64v(2), i64v(5)],
+            vec![i64v(3), i64v(30), i64v(3), i64v(15)],
+            vec![null64.clone(), null64.clone(), i64v(4), i64v(40)],
+        ]
+    );
+    assert_eq!(
+        run_join(PlanJoinKind::Full, pq_scan.clone(), inline_scan.clone(), true),
+        vec![
+            vec![i64v(1), i64v(10), null64.clone(), null64.clone()],
+            vec![i64v(2), i64v(20), i64v(2), i64v(5)],
+            vec![i64v(3), i64v(30), i64v(3), i64v(15)],
+            vec![null64.clone(), null64.clone(), i64v(4), i64v(40)],
+        ]
+    );
+    assert_eq!(
+        run_join(PlanJoinKind::LeftSemi, pq_scan.clone(), ice_scan.clone(), true),
+        vec![vec![i64v(2), i64v(20)], vec![i64v(3), i64v(30)]]
+    );
+    assert_eq!(
+        run_join(PlanJoinKind::LeftAnti, pq_scan.clone(), ice_scan.clone(), true),
+        vec![vec![i64v(1), i64v(10)]]
+    );
+    assert_eq!(
+        run_join(PlanJoinKind::RightSemi, pq_scan.clone(), inline_scan.clone(), true),
+        vec![vec![i64v(2), i64v(5)], vec![i64v(3), i64v(15)]]
+    );
+    assert_eq!(
+        run_join(PlanJoinKind::Cross, pq_scan.clone(), inline_scan.clone(), false).len(),
+        9
+    );
+
+    // 2. Null-safe `<=>` (IsNotDistinctFrom) join matches NULL == NULL.
+    let null_safe_plan = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(3),
+        nodes: vec![
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "lk".into(),
+                    data_type: PlanType::Int64,
+                    nullable: true,
+                }],
+                rows: vec![
+                    vec![PlanLiteral::Null(PlanType::Int64)],
+                    vec![PlanLiteral::Int64(1)],
+                ],
+            },
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "rk".into(),
+                    data_type: PlanType::Int64,
+                    nullable: true,
+                }],
+                rows: vec![
+                    vec![PlanLiteral::Null(PlanType::Int64)],
+                    vec![PlanLiteral::Int64(2)],
+                ],
+            },
+            PlanNode::Join {
+                left: NodeId(0),
+                right: NodeId(1),
+                kind: PlanJoinKind::Inner,
+                condition: Some(ExprId(2)),
+            },
+            PlanNode::Sort {
+                input: NodeId(2),
+                exprs: vec![PlanSortExpr {
+                    expr: ExprId(0),
+                    asc: true,
+                    nulls_first: true,
+                }],
+            },
+        ],
+        exprs: vec![
+            ExprNode::Column { index: 0 },
+            ExprNode::Column { index: 1 },
+            ExprNode::Binary {
+                left: ExprId(0),
+                op: PlanBinaryOp::IsNotDistinctFrom,
+                right: ExprId(1),
+            },
+        ],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    let mut ns_stream = session.execute_plan(&null_safe_plan).unwrap();
+    assert_eq!(
+        collect_all_rows(&mut ns_stream),
+        vec![vec![null64.clone(), null64.clone()]]
+    );
+
+    // 3. LEFT JOIN ... WHERE r.k IS NULL over NOT NULL inputs proves host-derived nullability
+    //    prevents optimizer folding `r.k IS NULL` to `false`.
+    let left_is_null_plan = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(4),
+        nodes: vec![
+            PlanNode::Values {
+                schema: vec![
+                    PlanField {
+                        name: "lk".into(),
+                        data_type: PlanType::Int64,
+                        nullable: false,
+                    },
+                    PlanField {
+                        name: "la".into(),
+                        data_type: PlanType::Int64,
+                        nullable: false,
+                    },
+                ],
+                rows: vec![
+                    vec![PlanLiteral::Int64(1), PlanLiteral::Int64(10)],
+                    vec![PlanLiteral::Int64(2), PlanLiteral::Int64(20)],
+                    vec![PlanLiteral::Int64(3), PlanLiteral::Int64(30)],
+                ],
+            },
+            PlanNode::Values {
+                schema: vec![
+                    PlanField {
+                        name: "rk".into(),
+                        data_type: PlanType::Int64,
+                        nullable: false,
+                    },
+                    PlanField {
+                        name: "rb".into(),
+                        data_type: PlanType::Int64,
+                        nullable: false,
+                    },
+                ],
+                rows: vec![vec![PlanLiteral::Int64(2), PlanLiteral::Int64(200)]],
+            },
+            PlanNode::Join {
+                left: NodeId(0),
+                right: NodeId(1),
+                kind: PlanJoinKind::Left,
+                condition: Some(ExprId(2)),
+            },
+            PlanNode::Filter {
+                input: NodeId(2),
+                predicate: ExprId(3),
+            },
+            PlanNode::Sort {
+                input: NodeId(3),
+                exprs: vec![PlanSortExpr {
+                    expr: ExprId(0),
+                    asc: true,
+                    nulls_first: false,
+                }],
+            },
+        ],
+        exprs: vec![
+            ExprNode::Column { index: 0 },
+            ExprNode::Column { index: 2 },
+            ExprNode::Binary {
+                left: ExprId(0),
+                op: PlanBinaryOp::Eq,
+                right: ExprId(1),
+            },
+            ExprNode::IsNull { expr: ExprId(1) },
+        ],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    let mut is_null_stream = session.execute_plan(&left_is_null_plan).unwrap();
+    assert_eq!(
+        collect_all_rows(&mut is_null_stream),
+        vec![
+            vec![i64v(1), i64v(10), null64.clone(), null64.clone()],
+            vec![i64v(3), i64v(30), null64.clone(), null64.clone()],
+        ]
+    );
+
+    // 4. Multi-sided ExternalScalar residual on INNER JOIN:
+    //    `ON l.k = r.k AND spark.CHECKED_ADD(l.a, r.b) > 25`
+    //    For (2,20)+(2,5)=25 (excluded), (3,30)+(3,15)=45 (emitted).
+    let inner_ext_plan = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(2),
+        nodes: vec![
+            PlanNode::TableScan {
+                scan_id: 0,
+                projection: None,
+                expected_schema: None,
+            },
+            PlanNode::TableScan {
+                scan_id: 1,
+                projection: None,
+                expected_schema: None,
+            },
+            PlanNode::Join {
+                left: NodeId(0),
+                right: NodeId(1),
+                kind: PlanJoinKind::Inner,
+                condition: Some(ExprId(8)),
+            },
+        ],
+        exprs: vec![
+            ExprNode::Column { index: 0 },
+            ExprNode::Column { index: 2 },
+            ExprNode::Binary {
+                left: ExprId(0),
+                op: PlanBinaryOp::Eq,
+                right: ExprId(1),
+            },
+            ExprNode::Column { index: 1 },
+            ExprNode::Column { index: 3 },
+            ExprNode::ExternalScalar {
+                namespace: "spark".into(),
+                name: "CHECKED_ADD".into(),
+                version: 1,
+                payload: vec![],
+                args: vec![ExprId(3), ExprId(4)],
+            },
+            ExprNode::Literal {
+                value: PlanLiteral::Int64(25),
+            },
+            ExprNode::Binary {
+                left: ExprId(5),
+                op: PlanBinaryOp::Gt,
+                right: ExprId(6),
+            },
+            ExprNode::Binary {
+                left: ExprId(2),
+                op: PlanBinaryOp::And,
+                right: ExprId(7),
+            },
+        ],
+        scans: vec![pq_scan.clone(), inline_scan.clone()],
+        options: PlanOptions::default(),
+    };
+    let mut inner_ext_stream = session.execute_plan(&inner_ext_plan).unwrap();
+    assert_eq!(
+        collect_all_rows(&mut inner_ext_stream),
+        vec![vec![i64v(3), i64v(30), i64v(3), i64v(15)]]
+    );
+
+    // 5. Multi-sided ExternalScalar residual on LEFT OUTER JOIN:
+    //    `ON l.k = r.k AND spark.CHECKED_DIV(l.a, r.b) > 1`
+    //    - Left row k=1 has no match (r has an unmatched row k=9 with rb=0): residual must NOT
+    //      be evaluated on unmatched rows, and k=1 emits NULL-padded right side!
+    //    - Left row k=2 (la=20) matches right k=2 (rb=5): 20/5 = 4 > 1 -> emits (2, 20, 2, 5).
+    //    - Left row k=3 (la=10) matches right k=3 (rb=10): 10/10 = 1 (not > 1) -> NULL-padded right!
+    let make_left_div_plan = |right_rows: Vec<Vec<PlanLiteral>>| PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(3),
+        nodes: vec![
+            PlanNode::Values {
+                schema: vec![
+                    PlanField {
+                        name: "lk".into(),
+                        data_type: PlanType::Int64,
+                        nullable: false,
+                    },
+                    PlanField {
+                        name: "la".into(),
+                        data_type: PlanType::Int64,
+                        nullable: false,
+                    },
+                ],
+                rows: vec![
+                    vec![PlanLiteral::Int64(1), PlanLiteral::Int64(10)],
+                    vec![PlanLiteral::Int64(2), PlanLiteral::Int64(20)],
+                    vec![PlanLiteral::Int64(3), PlanLiteral::Int64(10)],
+                ],
+            },
+            PlanNode::Values {
+                schema: vec![
+                    PlanField {
+                        name: "rk".into(),
+                        data_type: PlanType::Int64,
+                        nullable: false,
+                    },
+                    PlanField {
+                        name: "rb".into(),
+                        data_type: PlanType::Int64,
+                        nullable: false,
+                    },
+                ],
+                rows: right_rows,
+            },
+            PlanNode::Join {
+                left: NodeId(0),
+                right: NodeId(1),
+                kind: PlanJoinKind::Left,
+                condition: Some(ExprId(8)),
+            },
+            PlanNode::Sort {
+                input: NodeId(2),
+                exprs: vec![PlanSortExpr {
+                    expr: ExprId(0),
+                    asc: true,
+                    nulls_first: false,
+                }],
+            },
+        ],
+        exprs: vec![
+            ExprNode::Column { index: 0 },
+            ExprNode::Column { index: 2 },
+            ExprNode::Binary {
+                left: ExprId(0),
+                op: PlanBinaryOp::Eq,
+                right: ExprId(1),
+            },
+            ExprNode::Column { index: 1 },
+            ExprNode::Column { index: 3 },
+            ExprNode::ExternalScalar {
+                namespace: "spark".into(),
+                name: "CHECKED_DIV".into(),
+                version: 1,
+                payload: vec![],
+                args: vec![ExprId(3), ExprId(4)],
+            },
+            ExprNode::Literal {
+                value: PlanLiteral::Int64(1),
+            },
+            ExprNode::Binary {
+                left: ExprId(5),
+                op: PlanBinaryOp::Gt,
+                right: ExprId(6),
+            },
+            ExprNode::Binary {
+                left: ExprId(2),
+                op: PlanBinaryOp::And,
+                right: ExprId(7),
+            },
+        ],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+
+    let safe_left_div = make_left_div_plan(vec![
+        vec![PlanLiteral::Int64(2), PlanLiteral::Int64(5)],
+        vec![PlanLiteral::Int64(3), PlanLiteral::Int64(10)],
+        vec![PlanLiteral::Int64(9), PlanLiteral::Int64(0)],
+    ]);
+    let mut left_div_stream = session.execute_plan(&safe_left_div).unwrap();
+    assert_eq!(
+        collect_all_rows(&mut left_div_stream),
+        vec![
+            vec![i64v(1), i64v(10), null64.clone(), null64.clone()],
+            vec![i64v(2), i64v(20), i64v(2), i64v(5)],
+            vec![i64v(3), i64v(10), null64.clone(), null64.clone()],
+        ]
+    );
+
+    // Matched pair with rb == 0 triggers structured UserErrorDetail propagation.
+    let failing_left_div = make_left_div_plan(vec![
+        vec![PlanLiteral::Int64(2), PlanLiteral::Int64(0)],
+    ]);
+    let mut fail_stream = session.execute_plan(&failing_left_div).unwrap();
+    let err = loop {
+        match fail_stream.next_batch() {
+            Ok(Some(_)) => continue,
+            Ok(None) => panic!("expected division by zero error on matched pair"),
+            Err(e) => break e,
+        }
+    };
+    assert_eq!(err.code, ErrorCode::DivisionByZero);
+    let user_err = err
+        .error_report()
+        .user_error
+        .expect("join residual failure must carry UserErrorDetail");
+    assert_eq!(user_err.error_class, "DIVIDE_BY_ZERO");
+    assert_eq!(user_err.sqlstate.as_deref(), Some("22012"));
+    assert_eq!(
+        user_err.exception_kind.as_deref(),
+        Some("SparkArithmeticException")
+    );
+
+    // 6. Volatile ExternalScalar in join residual is cleanly rejected.
+    let volatile_join = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(2),
+        nodes: vec![
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "lk".into(),
+                    data_type: PlanType::Int64,
+                    nullable: false,
+                }],
+                rows: vec![vec![PlanLiteral::Int64(1)]],
+            },
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "rk".into(),
+                    data_type: PlanType::Int64,
+                    nullable: false,
+                }],
+                rows: vec![vec![PlanLiteral::Int64(1)]],
+            },
+            PlanNode::Join {
+                left: NodeId(0),
+                right: NodeId(1),
+                kind: PlanJoinKind::Inner,
+                condition: Some(ExprId(7)),
+            },
+        ],
+        exprs: vec![
+            ExprNode::Column { index: 0 },
+            ExprNode::Column { index: 1 },
+            ExprNode::Binary {
+                left: ExprId(0),
+                op: PlanBinaryOp::Eq,
+                right: ExprId(1),
+            },
+            ExprNode::Column { index: 0 },
+            ExprNode::ExternalScalar {
+                namespace: "spark".into(),
+                name: "VOLATILE_TICK".into(),
+                version: 1,
+                payload: vec![],
+                args: vec![ExprId(3)],
+            },
+            ExprNode::Literal {
+                value: PlanLiteral::Int64(0),
+            },
+            ExprNode::Binary {
+                left: ExprId(4),
+                op: PlanBinaryOp::Gt,
+                right: ExprId(5),
+            },
+            ExprNode::Binary {
+                left: ExprId(2),
+                op: PlanBinaryOp::And,
+                right: ExprId(6),
+            },
+        ],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    let vol_err = match session.execute_plan(&volatile_join) {
+        Err(e) => e,
+        Ok(mut s) => s.next_batch().unwrap_err(),
+    };
+    assert_eq!(vol_err.code, ErrorCode::NotSupported);
 }

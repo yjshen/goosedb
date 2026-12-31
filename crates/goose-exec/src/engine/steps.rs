@@ -142,6 +142,7 @@ pub enum StreamStep {
         table: Arc<HashJoinTable>,
         probe_keys: JoinKeys,
         residual_filter: Option<Expr>,
+        external_residual: Option<Box<crate::expr_compile::external::ExternalProgram>>,
 
         probe_schema: Schema,
         output_schema: Arc<Schema>,
@@ -221,6 +222,9 @@ impl StreamStep {
         match self {
             Self::Project { op, .. } => op.external.is_some(),
             Self::Filter { op, .. } => op.external.is_some(),
+            Self::HashJoinProbe {
+                external_residual, ..
+            } => external_residual.is_some(),
             _ => false,
         }
     }
@@ -655,6 +659,7 @@ pub(crate) fn apply_steps_and_feed_with_fanout(
                 table,
                 probe_keys,
                 residual_filter,
+                external_residual,
                 output_schema,
                 output_projection,
                 batch_size,
@@ -669,7 +674,7 @@ pub(crate) fn apply_steps_and_feed_with_fanout(
                     batch_size: *batch_size,
                 };
                 if let Some(fanout) = cross_fanout
-                    && !steps[idx + 1..].iter().any(StreamStep::has_external)
+                    && !steps[idx..].iter().any(StreamStep::has_external)
                     && table.range.is_none()
                     && (table.join_type == JoinType::Cross
                         || (table.join_type == JoinType::Inner && probe_keys.is_empty()))
@@ -678,10 +683,19 @@ pub(crate) fn apply_steps_and_feed_with_fanout(
                     return Ok(());
                 }
                 let tail = &steps[idx + 1..];
-                table.probe_with_scratch_until(
+                let StepScratch { join, udfs } = &mut cur_slice[0];
+                let external = external_residual.as_deref().map(|program| {
+                    crate::operators::hash_join::ExternalResidualCtx {
+                        program,
+                        state: udfs,
+                        ctx: Some(ctx),
+                    }
+                });
+                table.probe_with_scratch_driver(
                     &batch,
                     &spec,
-                    &mut cur_slice[0].join,
+                    join,
+                    external,
                     || pipeline_limit_exhausted(tail) || ctx.check_cancelled().is_err(),
                     |chunk| {
                         ctx.check_cancelled()?;

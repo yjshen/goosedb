@@ -332,7 +332,7 @@ fn validate_expr(
             let Some(required) = required else {
                 exn::bail!(DistributedError::new(
                     goose_ir::ErrorCode::NotSupported,
-                    "External scalar requires ProjectExec or a non-volatile FilterExec"
+                    "External scalar requires ProjectExec, FilterExec, or a non-volatile HashJoin residual filter"
                 ));
             };
             if !allow_volatile && udf.volatility == goose_ir::Volatility::Volatile {
@@ -954,7 +954,7 @@ pub(crate) fn validate_physical_plan(
                     validate_builtin_expr(r, 0)?;
                 }
                 if let Some(f) = filter {
-                    validate_builtin_expr(f, 0)?;
+                    validate_expr(f, 0, Some(&mut required.scalars), false)?;
                 }
                 validate_schema(schema)?;
                 if !null_equals_null.is_empty() && null_equals_null.len() != on.len() {

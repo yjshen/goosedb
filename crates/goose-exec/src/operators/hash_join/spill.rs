@@ -451,6 +451,8 @@ impl GraceSource {
         &'a self,
         ctx: &GracePartitionContext<'a>,
         drivers: usize,
+        external_residual: Option<&'a crate::expr_compile::external::ExternalProgram>,
+        exec_ctx: Option<&'a crate::engine::ExecutionContext<'a>>,
     ) -> GraceJoinParams<'a> {
         let host = MemoryPool::resolve_host(ctx.memory_pool.as_ref());
         GraceJoinParams {
@@ -462,17 +464,36 @@ impl GraceSource {
             cancelled: ctx.cancelled,
             parent_cancelled: ctx.parent_cancelled,
             fast_paths: ctx.fast_paths,
+            external_residual,
+            exec_ctx,
         }
     }
 
     pub(crate) fn push_partition(
         &self,
-        (build, probe): JoinPartition,
+        part: JoinPartition,
         ctx: &GracePartitionContext<'_>,
         parallel: bool,
         emit: &mut Emit<'_>,
     ) -> exn::Result<Option<JoinPartition>, ExecError> {
-        let params = self.build_params(ctx, if parallel { 1 } else { ctx.num_drivers });
+        self.push_partition_with_external(part, ctx, parallel, None, None, emit)
+    }
+
+    pub(crate) fn push_partition_with_external(
+        &self,
+        (build, probe): JoinPartition,
+        ctx: &GracePartitionContext<'_>,
+        parallel: bool,
+        external_residual: Option<&crate::expr_compile::external::ExternalProgram>,
+        exec_ctx: Option<&crate::engine::ExecutionContext<'_>>,
+        emit: &mut Emit<'_>,
+    ) -> exn::Result<Option<JoinPartition>, ExecError> {
+        let params = self.build_params(
+            ctx,
+            if parallel { 1 } else { ctx.num_drivers },
+            external_residual,
+            exec_ctx,
+        );
         check_cancelled(params.cancelled, params.parent_cancelled)?;
         execute_single_partition_with_facts(
             build,
@@ -496,7 +517,7 @@ impl GraceSource {
     ) -> exn::Result<(), ExecError> {
         let effective_facts = facts.or(self.subquery_facts);
         let partitions = std::mem::take(&mut self.partitions);
-        let params = self.build_params(ctx, ctx.num_drivers.max(1));
+        let params = self.build_params(ctx, ctx.num_drivers.max(1), None, None);
         for (build, probe) in partitions {
             check_cancelled(params.cancelled, params.parent_cancelled)?;
             execute_single_partition_with_facts(
@@ -533,6 +554,8 @@ pub struct GraceJoinParams<'a> {
     pub cancelled: Option<&'a AtomicBool>,
     pub parent_cancelled: Option<&'a AtomicBool>,
     pub fast_paths: &'a FastPathSwitches,
+    pub(crate) external_residual: Option<&'a crate::expr_compile::external::ExternalProgram>,
+    pub(crate) exec_ctx: Option<&'a crate::engine::ExecutionContext<'a>>,
 }
 impl std::ops::Deref for GraceJoinParams<'_> {
     type Target = GraceSource;
@@ -569,8 +592,16 @@ impl GraceJoinParams<'_> {
             batch_size: self.batch_size,
         };
         let mut scratch = JoinProbeScratch::default();
+        let mut udfs = crate::expr_compile::external::DriverUdfs::default();
         self.read_batches(reader.as_ref(), 0, |batch| {
-            table.probe_with_scratch(&batch, &spec, &mut scratch, &mut *out)
+            let ext = self.external_residual.map(|program| {
+                crate::operators::hash_join::ExternalResidualCtx {
+                    program,
+                    state: &mut udfs,
+                    ctx: self.exec_ctx,
+                }
+            });
+            table.probe_with_scratch_driver(&batch, &spec, &mut scratch, ext, || false, &mut *out)
         })?;
         drop(reader);
         self.emit_unmatched(table, out)

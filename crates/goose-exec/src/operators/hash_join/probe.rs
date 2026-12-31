@@ -36,6 +36,7 @@ use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::operators::exchange::KeyPrograms;
 use crate::operators::hash_join::DirectIntKey;
+use crate::operators::hash_join::ExternalResidualCtx;
 use crate::operators::hash_join::HashJoinTable;
 use crate::operators::hash_join::JoinProbeScratch;
 use crate::operators::hash_join::NULL_ROW_SENTINEL;
@@ -47,7 +48,7 @@ use crate::operators::hash_join::lookup::Lookup;
 use crate::operators::hash_join::lookup::Probe;
 
 /// Select physical inputs used by the residual, keeping their original binding order.
-fn residual_inputs(
+pub(crate) fn residual_inputs(
     filter: &Expr,
     left: &Schema,
     right: &Schema,
@@ -324,14 +325,20 @@ impl HashJoinTable {
             .collect()
     }
 
-    fn eval_residual(
+    pub(crate) fn eval_residual(
         &self,
         filter: &Expr,
         batch: &RowVector,
+        external: Option<&mut ExternalResidualCtx<'_, '_>>,
     ) -> exn::Result<(SelectivityVector, MemoryReservation), ExecError> {
         let mut charge = MemoryReservation::new(self.probe_pool.clone(), "HashJoin residual");
         let scope = charge.pool().and_then(MemoryPool::enter_eval_memory_scope);
-        let sel = self.residual.eval(filter, batch)?;
+        let sel = if let Some(ext) = external {
+            let values = ext.program.eval(batch, ext.state, ext.ctx)?;
+            crate::expr_compile::filter::boolean_selection(&values[0], batch.selection.as_ref())?
+        } else {
+            self.residual.eval(filter, batch)?
+        };
         let mut retained = 0;
         if let Some(bitmap) = sel.bitmap() {
             bitmap.visit_allocation(&mut |_, bytes| retained = bytes);
@@ -404,6 +411,7 @@ impl HashJoinTable {
         Ok(out)
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn probe_with_scratch(
         &self,
         probe_batch: &RowVector,
@@ -414,11 +422,24 @@ impl HashJoinTable {
         self.probe_with_scratch_until(probe_batch, spec, scratch, || false, emit_batch)
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn probe_with_scratch_until(
         &self,
         probe_batch: &RowVector,
         spec: &ProbeSpec<'_>,
         scratch: &mut JoinProbeScratch,
+        stop: impl Fn() -> bool,
+        emit_batch: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
+    ) -> exn::Result<(), ExecError> {
+        self.probe_with_scratch_driver(probe_batch, spec, scratch, None, stop, emit_batch)
+    }
+
+    pub(crate) fn probe_with_scratch_driver(
+        &self,
+        probe_batch: &RowVector,
+        spec: &ProbeSpec<'_>,
+        scratch: &mut JoinProbeScratch,
+        mut external: Option<ExternalResidualCtx<'_, '_>>,
         stop: impl Fn() -> bool,
         emit_batch: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
     ) -> exn::Result<(), ExecError> {
@@ -449,6 +470,7 @@ impl HashJoinTable {
                     &rows,
                     spec,
                     (&mut p, &mut b),
+                    external.as_mut(),
                     t0,
                     emit_batch,
                 );
@@ -464,7 +486,14 @@ impl HashJoinTable {
             || (self.join_type == JoinType::Inner && spec.probe_keys.is_empty())
         {
             let compact_probe = probe_batch.compact();
-            return self.probe_cross(&compact_probe, spec, t0, stop, emit_batch);
+            return self.probe_cross(
+                &compact_probe,
+                spec,
+                external.as_mut(),
+                t0,
+                stop,
+                emit_batch,
+            );
         }
 
         let Some(index) = &self.index else {
@@ -483,12 +512,21 @@ impl HashJoinTable {
                     (probe_batch, build_batch, flt),
                     spec,
                     scratch,
+                    external.as_mut(),
                     t0,
                     stop,
                     emit_batch,
                 );
             }
-            return self.probe_with_residual(probe_batch, index, spec, scratch, t0, emit_batch);
+            return self.probe_with_residual(
+                probe_batch,
+                index,
+                spec,
+                scratch,
+                external.as_mut(),
+                t0,
+                emit_batch,
+            );
         }
 
         self.probe_equijoin(
@@ -727,6 +765,7 @@ impl HashJoinTable {
         index: &Lookup,
         spec: &ProbeSpec<'_>,
         scratch: &mut JoinProbeScratch,
+        external: Option<&mut ExternalResidualCtx<'_, '_>>,
         t0: Instant,
         emit_batch: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
     ) -> exn::Result<(), ExecError> {
@@ -752,17 +791,20 @@ impl HashJoinTable {
                 &mut scratch.out_probe_indices,
                 &mut scratch.out_build_indices,
             ),
+            external,
             t0,
             emit_batch,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn probe_candidates(
         &self,
         compact_probe: &RowVector,
         probe: &impl MatchRows,
         spec: &ProbeSpec<'_>,
         (out_p, out_b): (&mut Vec<u32>, &mut Vec<u32>),
+        mut external: Option<&mut ExternalResidualCtx<'_, '_>>,
         t0: Instant,
         emit_batch: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
     ) -> exn::Result<(), ExecError> {
@@ -806,7 +848,8 @@ impl HashJoinTable {
             let cand_batch =
                 assemble_join_batch(compact_probe, self.build_payload(), cp, cb, &cand_assemble)?;
             let _candidate_charge = self.charge_range_batch(&cand_batch)?;
-            let (sel, _filter_charge) = self.eval_residual(flt, &cand_batch)?;
+            let (sel, _filter_charge) =
+                self.eval_residual(flt, &cand_batch, external.as_deref_mut())?;
             for i in sel.iter_selected() {
                 let p_row = cp[i];
                 let b_row = cb[i];
@@ -919,15 +962,22 @@ impl HashJoinTable {
     ) -> exn::Result<(), ExecError> {
         debug_assert!(compact_probe.selection.is_none());
         let start_ns = self.host.monotonic_ns();
-        self.probe_cross_pairs(compact_probe, spec, pair_range, stop, emit_batch, || {
-            self.host.monotonic_ns().saturating_sub(start_ns)
-        })
+        self.probe_cross_pairs(
+            compact_probe,
+            spec,
+            pair_range,
+            None,
+            stop,
+            emit_batch,
+            || self.host.monotonic_ns().saturating_sub(start_ns),
+        )
     }
 
     fn probe_cross(
         &self,
         compact_probe: &RowVector,
         spec: &ProbeSpec<'_>,
+        external: Option<&mut ExternalResidualCtx<'_, '_>>,
         t0: Instant,
         stop: impl Fn() -> bool,
         emit_batch: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
@@ -943,17 +993,20 @@ impl HashJoinTable {
             compact_probe,
             spec,
             0..probe_rows * bn,
+            external,
             stop,
             emit_batch,
             || t0.elapsed().as_nanos() as u64,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn probe_cross_pairs(
         &self,
         compact_probe: &RowVector,
         spec: &ProbeSpec<'_>,
         pair_range: std::ops::Range<usize>,
+        mut external: Option<&mut ExternalResidualCtx<'_, '_>>,
         stop: impl Fn() -> bool,
         emit_batch: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
         elapsed_ns: impl Fn() -> u64,
@@ -1006,7 +1059,8 @@ impl HashJoinTable {
                     cb,
                     &cand_assemble,
                 )?;
-                let (sel, _filter_charge) = self.eval_residual(flt, &cand_batch)?;
+                let (sel, _filter_charge) =
+                    self.eval_residual(flt, &cand_batch, external.as_deref_mut())?;
                 for i in sel.iter_selected() {
                     out_p.push(cp[i]);
                     out_b.push(cb[i]);

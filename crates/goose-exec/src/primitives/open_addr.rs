@@ -83,18 +83,28 @@ pub fn next_capacity<S>(current: usize, minimum: usize) -> Option<usize> {
 
 /// Stop on equality or the first empty slot. The caller must leave a vacancy.
 #[inline(always)]
-pub(crate) fn probe_slot<S: Copy>(
+pub(crate) fn probe_slot<S: Copy>(slots: &[S], hash: u64, stop: impl FnMut(S) -> bool) -> usize {
+    probe_entry(slots, hash, stop).0
+}
+
+/// Return the inspected entry with its index so tagged tables can use the
+/// matching group ID without looking up the slot a second time.
+#[inline(always)]
+pub(crate) fn probe_entry<S: Copy>(
     slots: &[S],
     hash: u64,
     mut stop: impl FnMut(S) -> bool,
-) -> usize {
+) -> (usize, S) {
     debug_assert!(slots.len().is_power_of_two());
     let mask = slots.len() - 1;
     let mut pos = hash as usize & mask;
-    while !stop(slots[pos]) {
+    loop {
+        let entry = slots[pos];
+        if stop(entry) {
+            return (pos, entry);
+        }
         pos = (pos + 1) & mask;
     }
-    pos
 }
 
 /// Rebuild a sentinel table. Hosts accounting for the whole accumulator externally pass

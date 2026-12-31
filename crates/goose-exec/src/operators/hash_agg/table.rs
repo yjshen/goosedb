@@ -69,6 +69,7 @@ use crate::operators::hash_agg::slot::ColumnarAccs;
 use crate::operators::hash_agg::slot::HashAggMode;
 use crate::primitives::open_addr::EMPTY_SLOT;
 use crate::primitives::open_addr::LoadFactor::SevenTenths;
+use crate::primitives::open_addr::probe_entry;
 use crate::primitives::open_addr::probe_slot;
 
 // Small recurring input slabs may be adopted before their distinct-key density is known.
@@ -257,10 +258,10 @@ impl<K: GroupKeyStore> AggHashTable<K> {
     #[inline(always)]
     fn probe_key(&self, key: u64, mut matches: impl FnMut(usize) -> bool) -> Result<u32, usize> {
         let (ids, tag) = Self::slot_bits(self.slots.len() - 1, key);
-        let slot = probe_slot(&self.slots, key, |entry| {
+        let (slot, entry) = probe_entry(&self.slots, key, |entry| {
             entry == EMPTY_SLOT || (entry & !ids == tag && matches((entry & ids) as usize))
         });
-        match self.slots[slot] {
+        match entry {
             EMPTY_SLOT => Err(slot),
             entry => Ok(entry & ids),
         }

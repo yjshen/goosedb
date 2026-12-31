@@ -29,7 +29,8 @@ use crate::operators::hash_agg::slot::columnar::PartialRows;
 use crate::operators::hash_agg::slot::emit::emit_count_col;
 use crate::operators::hash_agg::slot::emit::emit_int_avg_partial;
 use crate::operators::hash_agg::slot::emit::emit_integer_sum;
-use crate::operators::ordering::sql_cmp_f64;
+use crate::operators::hash_agg::slot::typed::update_float_extremum;
+use crate::operators::hash_agg::slot::typed::update_integer_extremum;
 use crate::primitives::lane_ir::LaneType;
 use crate::primitives::span::Wide128;
 use crate::primitives::span::Wide192;
@@ -189,7 +190,19 @@ impl PrimitiveAccSpec {
     pub(crate) fn supports_partial_merge(&self) -> bool {
         matches!(
             self,
-            Self::CountStar | Self::CountCol | Self::SumI64 { .. } | Self::AvgI64 | Self::AvgF64
+            Self::CountStar
+                | Self::CountCol
+                | Self::SumI64 { .. }
+                | Self::SumU64
+                | Self::SumF64
+                | Self::AvgI64
+                | Self::AvgF64
+                | Self::MinI64 { .. }
+                | Self::MaxI64 { .. }
+                | Self::MinU64 { .. }
+                | Self::MaxU64 { .. }
+                | Self::MinF64 { .. }
+                | Self::MaxF64 { .. }
         )
     }
 
@@ -621,17 +634,7 @@ impl PrimitiveAccCol {
                 },
             ) => {
                 if sh[src_gid] != 0 {
-                    let v = sv[src_gid];
-                    if dh[dst_gid] == 0
-                        || if *is_min {
-                            v < dv[dst_gid]
-                        } else {
-                            v > dv[dst_gid]
-                        }
-                    {
-                        dv[dst_gid] = v;
-                        dh[dst_gid] = 1;
-                    }
+                    update_integer_extremum(dv, dh, dst_gid, sv[src_gid], *is_min);
                 }
             }
             (
@@ -648,17 +651,7 @@ impl PrimitiveAccCol {
                 },
             ) => {
                 if sh[src_gid] != 0 {
-                    let v = sv[src_gid];
-                    if dh[dst_gid] == 0
-                        || if *is_min {
-                            v < dv[dst_gid]
-                        } else {
-                            v > dv[dst_gid]
-                        }
-                    {
-                        dv[dst_gid] = v;
-                        dh[dst_gid] = 1;
-                    }
+                    update_integer_extremum(dv, dh, dst_gid, sv[src_gid], *is_min);
                 }
             }
             (
@@ -701,16 +694,7 @@ impl PrimitiveAccCol {
                 },
             ) => {
                 if sh[src_gid] != 0 {
-                    let v = sv[src_gid];
-                    let better = if *is_min {
-                        sql_cmp_f64(v, dv[dst_gid]).is_lt()
-                    } else {
-                        sql_cmp_f64(v, dv[dst_gid]).is_gt()
-                    };
-                    if dh[dst_gid] == 0 || better {
-                        dv[dst_gid] = v;
-                        dh[dst_gid] = 1;
-                    }
+                    update_float_extremum(dv, dh, dst_gid, sv[src_gid], *is_min);
                 }
             }
             _ => unreachable!("Mismatched PrimitiveAccCol variants during merge"),
@@ -1191,21 +1175,47 @@ impl PrimitiveAccTable {
         selected: &[usize],
         columns: &[Vector],
     ) -> exn::Result<(), ExecError> {
-        let add_signed = |sum: Wide128, value| sum.checked_add(Wide128::from_i128(value));
+        let add_wide = |sum: Wide128, value| sum.checked_add(Wide128::from_i128(value));
         let mut offset = 0;
         for col in &mut self.cols {
             let partials = PartialRows::new(gids, selected, &columns[offset..]);
             offset += match col {
                 PrimitiveAccCol::Count { counts, .. } => partials.merge_count(counts)?,
                 PrimitiveAccCol::SumI64 { sums, has_val, .. } => {
-                    partials.merge_signed_sum(sums, has_val, add_signed)?
+                    partials.merge_signed_sum(sums, has_val, add_wide)?
+                }
+                PrimitiveAccCol::SumU64 { sums, has_val } => {
+                    partials.merge_unsigned_sum(sums, has_val, add_wide)?
+                }
+                PrimitiveAccCol::SumF64 { sums, has_val } => {
+                    partials.merge_float_sum(sums, has_val)?
                 }
                 PrimitiveAccCol::AvgI64 { sums, counts } => {
-                    partials.merge_int_avg(sums, counts, add_signed)?
+                    partials.merge_int_avg(sums, counts, add_wide)?
                 }
                 PrimitiveAccCol::AvgF64 { sums, counts } => {
                     partials.merge_float_avg(sums, counts)?
                 }
+                PrimitiveAccCol::ExtremumI64 {
+                    vals,
+                    has_val,
+                    is_min,
+                    output_type,
+                } => partials
+                    .merge_integer_extremum(output_type, vals, has_val, *is_min, |v| v as i64)?,
+                PrimitiveAccCol::ExtremumU64 {
+                    vals,
+                    has_val,
+                    is_min,
+                    output_type,
+                } => partials
+                    .merge_integer_extremum(output_type, vals, has_val, *is_min, |v| v as u64)?,
+                PrimitiveAccCol::ExtremumF64 {
+                    vals,
+                    has_val,
+                    is_min,
+                    output_type,
+                } => partials.merge_float_extremum(output_type, vals, has_val, *is_min)?,
                 _ => exn::bail!(ExecError::internal("Unsupported primitive partial state")),
             };
         }

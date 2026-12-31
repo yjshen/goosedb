@@ -1374,6 +1374,54 @@ fn high_cardinality_fused_groups_keep_their_packed_budget() {
 }
 
 #[test]
+fn grouped_extrema_merge_selected_partials_in_sql_order() {
+    use goose_exec::test_utils::operators::hash_agg::slot::ColumnarAccs;
+
+    for ty in [
+        DataType::Int8,
+        DataType::Int16,
+        DataType::Int32,
+        DataType::Int64,
+        DataType::UInt8,
+        DataType::UInt16,
+        DataType::UInt32,
+        DataType::UInt64,
+        DataType::Float32,
+        DataType::Float64,
+        DataType::Date32,
+        DataType::TimestampMicros,
+    ] {
+        let schema = Schema::from_fields([Field::nullable("v", ty.clone())]);
+        let arg = col_ref(schema.field(0));
+        let specs =
+            [min(arg.clone()), max(arg)].map(|expr| AggSpec::from_expr(&expr, &schema).unwrap());
+        let mut accs = ColumnarAccs::new(Arc::new(Vec::from(specs)));
+        accs.push_group();
+        accs.push_group();
+
+        let mut values = super::order_pool(&ty);
+        let low = values.iter().min().unwrap().clone();
+        let high = values.iter().max().unwrap().clone();
+        let null = ScalarValue::Null(ty.clone());
+        values.insert(0, null.clone());
+        let col = Vector::from_scalars(&ty, &values).unwrap();
+        let rows: Vec<_> = (0..values.len()).rev().collect();
+        let mut groups = vec![0; values.len()];
+        groups[values.len() - 1] = 1;
+        accs.merge_partials(&groups, &rows, &[col.clone(), col])
+            .unwrap();
+        let out = accs.emit_columns(0, 2, HashAggMode::Final).unwrap();
+        for (col, expected) in out.iter().zip([low, high]) {
+            assert_eq!(col.get_scalar(0), expected, "{ty:?}");
+            assert_eq!(col.get_scalar(1), null, "{ty:?}");
+        }
+
+        let bad = Vector::new_constant(ScalarValue::Boolean(false), 1);
+        assert!(accs.merge_partials(&[0], &[], &[bad.clone(), bad]).is_err());
+    }
+}
+
+#[test]
 fn packed_groups_resume_after_writing_the_committed_prefix() {
     use std::sync::OnceLock;
     use std::sync::atomic::AtomicUsize;
@@ -1382,6 +1430,7 @@ fn packed_groups_resume_after_writing_the_committed_prefix() {
     use goose_exec::MemoryPool;
     use goose_exec::test_utils::operators::hash_agg::spill::AggSpillCoordinator;
     use goose_io::DiskSpillRuntime;
+    use goose_ir::ErrorCode;
     use goose_vector::IoError;
     use goose_vector::SpillFileReader;
     use goose_vector::SpillFileWriter;
@@ -1464,6 +1513,7 @@ fn packed_groups_resume_after_writing_the_committed_prefix() {
         Field::new("k", DataType::Int64, false),
         Field::new("i", DataType::Int64, true),
         Field::new("f", DataType::Float64, false),
+        Field::new("u", DataType::UInt64, false),
     ])
     .with_global_ids();
     let key = col_ref(schema.field(0));
@@ -1475,12 +1525,33 @@ fn packed_groups_resume_after_writing_the_committed_prefix() {
             count_star(),
             avg(col_ref(schema.field(1))),
             avg(col_ref(schema.field(2))),
+            sum(col_ref(schema.field(2))),
+            sum(col_ref(schema.field(3))),
+            min(col_ref(schema.field(1))),
+            max(col_ref(schema.field(1))),
+            min(col_ref(schema.field(2))),
+            max(col_ref(schema.field(2))),
+            min(col_ref(schema.field(3))),
+            max(col_ref(schema.field(3))),
         ],
     );
+    let float = |i: usize, second: bool| {
+        if !second && i.is_multiple_of(3) {
+            f64::NAN
+        } else {
+            i as f64 + if second { 0.75 } else { 0.25 }
+        }
+    };
     let input = |n: usize, second: bool| {
         let valid: Vec<_> = (0..n).map(|i| !(i % GROUPS).is_multiple_of(5)).collect();
         let value = if second { i64::MIN } else { i64::MAX };
-        let fraction = if second { 0.75 } else { 0.25 };
+        let unsigned = if n > GROUPS {
+            2
+        } else if second {
+            1
+        } else {
+            u64::MAX - 1
+        };
         RowVector::new(
             Arc::new(schema.clone()),
             vec![
@@ -1493,7 +1564,11 @@ fn packed_groups_resume_after_writing_the_committed_prefix() {
                     nulls: Some(Bitmap::from_bools(&valid)),
                 }),
                 Vector::Flat(FlatVector::Float64 {
-                    values: AlignedBuffer::from_fn(n, |i| (i % GROUPS) as f64 + fraction),
+                    values: AlignedBuffer::from_fn(n, |i| float(i % GROUPS, second)),
+                    nulls: None,
+                }),
+                Vector::Flat(FlatVector::UInt64 {
+                    values: AlignedBuffer::from_fn(n, |_| unsigned),
                     nulls: None,
                 }),
             ],
@@ -1517,16 +1592,24 @@ fn packed_groups_resume_after_writing_the_committed_prefix() {
     // force eviction of the entire first table.
     let config = goose_exec::ExecutionConfig::default().with_num_drivers(2);
     let catalog = Default::default();
-    for (overlap, repeats, swap_slots) in [
-        (None, 1, false),
-        (None, 4, false),
-        (None, 1, true),
-        (Some(0), 1, false),
-        (Some(65), 1, false),
+    for (overlap, repeats, expected_error) in [
+        (None, 1, None),
+        (None, 4, None),
+        (None, 1, Some(ErrorCode::DataCorruption)),
+        (Some(0), 1, None),
+        (Some(65), 1, None),
+        (Some(1), 1, Some(ErrorCode::Overflow)),
     ] {
         let inputs = match overlap {
             None => vec![input(GROUPS * repeats, false)],
-            Some(n) => vec![first.clone(), input(n, true)],
+            Some(n) => {
+                let mut next = input(n, true);
+                if expected_error == Some(ErrorCode::Overflow) {
+                    // Each partial fits. Only the merged unsigned sum overflows.
+                    next.columns[3] = Vector::new_constant(ScalarValue::UInt64(2), n);
+                }
+                vec![first.clone(), next]
+            }
         };
         let groups = inputs[0].num_rows / repeats;
         let dir = tempfile::tempdir().unwrap();
@@ -1536,7 +1619,7 @@ fn packed_groups_resume_after_writing_the_committed_prefix() {
             pool: pool.clone(),
             state_bytes: OnceLock::new(),
             partial_rows: AtomicUsize::new(0),
-            swap_slots,
+            swap_slots: expected_error == Some(ErrorCode::DataCorruption),
         });
         let disk = Arc::new(Observed(DiskSpillRuntime::new(dir.path()), probe.clone()));
         let ctx = goose_exec::ExecutionContext::local(&config, &catalog)
@@ -1544,9 +1627,9 @@ fn packed_groups_resume_after_writing_the_committed_prefix() {
             .with_spill_runtime(disk.clone());
         let op = Arc::new(agg.as_ref().clone().with_memory_pool(Some(&pool)));
         let result = op.fused_merge(inputs, &ctx);
-        if swap_slots {
-            let error = result.err().expect("reordered spill columns");
-            assert_eq!(error.code, goose_ir::ErrorCode::DataCorruption);
+        assert!(disk.bytes_spilled() > 0);
+        if let Some(code) = expected_error {
+            assert_eq!(result.err().expect("invalid spill result").code, code);
             drop((op, ctx));
             assert_eq!(pool.reserved_bytes(), 0);
             continue;
@@ -1556,7 +1639,6 @@ fn packed_groups_resume_after_writing_the_committed_prefix() {
             // Ordinary replay holds no state charge at the first read.
             assert_eq!(probe.state_bytes.get(), Some(&initial_bytes));
         }
-        assert!(disk.bytes_spilled() > 0);
         if repeats > 1 {
             let spilled = probe.partial_rows.load(Ordering::Relaxed);
             assert!((groups..groups * repeats).contains(&spilled), "{spilled}");
@@ -1572,13 +1654,44 @@ fn packed_groups_resume_after_writing_the_committed_prefix() {
                 // The two signed extremes have an exact sum of -1.
                 ScalarValue::Float64(if repeated { -0.5 } else { i64::MAX as f64 })
             };
+            let int = |v| {
+                if i.is_multiple_of(5) {
+                    ScalarValue::Null(DataType::Int64)
+                } else {
+                    ScalarValue::Int64(v)
+                }
+            };
+            let left = float(i, false);
+            let right = float(i, repeated);
+            let total = if repeated { left + right } else { left };
+            let (a, b) = (ScalarValue::Float64(left), ScalarValue::Float64(right));
             assert_eq!(
                 row,
                 [
                     ScalarValue::Int64(i as i64),
                     ScalarValue::Int64(repeats as i64 + i64::from(repeated)),
                     int_avg,
-                    ScalarValue::Float64(i as f64 + if repeated { 0.5 } else { 0.25 }),
+                    ScalarValue::Float64(if repeated { total / 2.0 } else { total }),
+                    ScalarValue::Float64(total * repeats as f64),
+                    ScalarValue::UInt64(if repeats > 1 {
+                        2 * repeats as u64
+                    } else if repeated {
+                        u64::MAX
+                    } else {
+                        u64::MAX - 1
+                    }),
+                    int(if repeated { i64::MIN } else { i64::MAX }),
+                    int(i64::MAX),
+                    a.clone().min(b.clone()),
+                    a.max(b),
+                    ScalarValue::UInt64(if repeats > 1 {
+                        2
+                    } else if repeated {
+                        1
+                    } else {
+                        u64::MAX - 1
+                    }),
+                    ScalarValue::UInt64(if repeats > 1 { 2 } else { u64::MAX - 1 }),
                 ]
             );
         }

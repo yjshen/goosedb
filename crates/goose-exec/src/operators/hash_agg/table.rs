@@ -216,7 +216,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
     // factor. String keys use its remaining bits to reject a probe before
     // touching the out-of-line group hash or string descriptor.
     #[inline]
-    pub(crate) fn slot_bits(mask: usize, key: u64) -> (u32, u32) {
+    pub(super) fn slot_bits(mask: usize, key: u64) -> (u32, u32) {
         let ids = if K::TAG_SLOTS { mask as u32 } else { u32::MAX };
         (ids, (key >> 32) as u32 & !ids)
     }
@@ -256,7 +256,12 @@ impl<K: GroupKeyStore> AggHashTable<K> {
 
     /// Return the matching group ID or the vacant slot for insertion.
     #[inline(always)]
-    fn probe_key(&self, key: u64, mut matches: impl FnMut(usize) -> bool) -> Result<u32, usize> {
+    pub(super) fn probe_key(
+        &self,
+        hash: u64,
+        mut matches: impl FnMut(usize) -> bool,
+    ) -> Result<u32, usize> {
+        let key = Self::slot_key(hash);
         let (ids, tag) = Self::slot_bits(self.slots.len() - 1, key);
         let (slot, entry) = probe_entry(&self.slots, key, |entry| {
             entry == EMPTY_SLOT || (entry & !ids == tag && matches((entry & ids) as usize))
@@ -268,7 +273,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
     }
 
     pub(crate) fn contains_key(&self, hash: u64, matches: impl Fn(usize) -> bool) -> bool {
-        self.probe_key(Self::slot_key(hash), |gid| {
+        self.probe_key(hash, |gid| {
             (!K::CACHE_HASH || self.hashes[gid] == hash) && matches(gid)
         })
         .is_ok()
@@ -284,10 +289,6 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         self.rehash_to(target);
         retained.shrink(old_bytes);
         Ok(())
-    }
-
-    pub(crate) fn rehash(&mut self) {
-        self.rehash_to(self.slots.len() * 2);
     }
 
     fn rehash_to(&mut self, new_cap: usize) {
@@ -312,22 +313,44 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         mut matches: impl FnMut(usize, &Self) -> bool,
         insert_key: impl FnOnce(&mut K),
     ) -> u32 {
-        let key = Self::slot_key(hash);
-        let mut idx = match self.probe_key(key, |gid| matches(gid, self)) {
-            Ok(gid) => return gid,
-            Err(slot) => slot,
-        };
-        if self.needs_slots(1) {
-            self.rehash();
-            idx = probe_slot(&self.slots, key, |entry| entry == EMPTY_SLOT);
+        match self.probe_key(hash, |gid| matches(gid, self)) {
+            Ok(gid) => gid,
+            Err(slot) => self.insert_missing(slot, hash, insert_key),
         }
+    }
+
+    /// After a miss, a rebuilt index only needs a fresh vacancy for the same key.
+    #[inline(always)]
+    pub(super) fn insert_missing(
+        &mut self,
+        mut slot: usize,
+        hash: u64,
+        insert_key: impl FnOnce(&mut K),
+    ) -> u32 {
+        if self.needs_slots(1) {
+            self.rehash_to(self.slots.len() * 2);
+            slot = self.vacant_slot(hash);
+        }
+        self.insert_group_at(slot, hash, insert_key)
+    }
+
+    #[inline(always)]
+    fn vacant_slot(&self, hash: u64) -> usize {
+        probe_slot(&self.slots, Self::slot_key(hash), |entry| {
+            entry == EMPTY_SLOT
+        })
+    }
+
+    #[inline(always)]
+    fn insert_group_at(&mut self, slot: usize, hash: u64, insert_key: impl FnOnce(&mut K)) -> u32 {
+        let key = Self::slot_key(hash);
         let gid = next_group_id(&mut self.num_groups);
         insert_key(&mut self.keys);
         if K::CACHE_HASH {
             self.hashes.push(hash);
         }
         self.accs.push_group();
-        self.slots[idx] = gid | Self::slot_bits(self.slots.len() - 1, key).1;
+        self.slots[slot] = gid | Self::slot_bits(self.slots.len() - 1, key).1;
         gid
     }
 

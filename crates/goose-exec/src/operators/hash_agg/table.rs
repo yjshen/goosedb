@@ -67,6 +67,9 @@ use crate::operators::hash_agg::packed;
 use crate::operators::hash_agg::slot::AggSpec;
 use crate::operators::hash_agg::slot::ColumnarAccs;
 use crate::operators::hash_agg::slot::HashAggMode;
+use crate::primitives::open_addr::EMPTY_SLOT;
+use crate::primitives::open_addr::LoadFactor::SevenTenths;
+use crate::primitives::open_addr::probe_slot;
 
 // Small recurring input slabs may be adopted before their distinct-key density is known.
 pub const MAX_ADOPTED_INPUT_SLAB_BYTES: usize = 16 * 1024 * 1024;
@@ -114,7 +117,7 @@ fn null_group_bitmap(null_group: Option<u32>, start: usize, len: usize) -> Optio
 
 /// Slot entries hold `u32` group IDs and `u32::MAX` marks an empty slot, so one
 /// table assigns at most `u32::MAX` groups (IDs `0..u32::MAX`).
-pub const MAX_GROUPS: usize = u32::MAX as usize;
+pub const MAX_GROUPS: usize = EMPTY_SLOT as usize;
 
 /// Rejects a batch that could assign the empty-slot sentinel as a group ID.
 /// `additional` is an upper bound on the groups the batch can insert.
@@ -140,7 +143,7 @@ pub fn check_group_capacity(
 pub fn next_group_id(num_groups: &mut usize) -> u32 {
     let gid = u32::try_from(*num_groups)
         .ok()
-        .filter(|&gid| gid != u32::MAX)
+        .filter(|&gid| gid != EMPTY_SLOT)
         .expect("group capacity is checked before insertion");
     *num_groups += 1;
     gid
@@ -192,7 +195,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
     pub fn with_config(cfg: &K::Config, specs: Arc<Vec<AggSpec>>, init_cap: usize) -> Self {
         let cap = init_cap.max(16).next_power_of_two();
         Self {
-            slots: vec![u32::MAX; cap],
+            slots: vec![EMPTY_SLOT; cap],
             hashes: Vec::new(),
             num_groups: 0,
             rehash_count: 0,
@@ -230,11 +233,11 @@ impl<K: GroupKeyStore> AggHashTable<K> {
     }
 
     pub(crate) fn needs_slots(&self, additional: usize) -> bool {
-        (self.indexed_groups() + additional) * 10 >= self.slots.len() * 7
+        self.indexed_groups().saturating_add(additional) > SevenTenths.limit(self.slots.len())
     }
 
     pub(crate) fn slot_target(&self, additional: usize) -> usize {
-        ((self.indexed_groups() + additional) * 10 / 7 + 1).next_power_of_two()
+        SevenTenths.slots_for(self.indexed_groups().saturating_add(additional))
     }
 
     pub(crate) fn admit_groups(
@@ -250,22 +253,24 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         Ok(())
     }
 
-    pub(crate) fn contains_key(&self, hash: u64, matches: impl Fn(usize) -> bool) -> bool {
-        let mask = self.slots.len() - 1;
-        let key = Self::slot_key(hash);
-        let (ids, tag) = Self::slot_bits(mask, key);
-        let mut slot = key as usize & mask;
-        loop {
-            let entry = self.slots[slot];
-            if entry == u32::MAX {
-                return false;
-            }
-            let gid = (entry & ids) as usize;
-            if entry & !ids == tag && (!K::CACHE_HASH || self.hashes[gid] == hash) && matches(gid) {
-                return true;
-            }
-            slot = (slot + 1) & mask;
+    /// Return the matching group ID or the vacant slot for insertion.
+    #[inline(always)]
+    fn probe_key(&self, key: u64, mut matches: impl FnMut(usize) -> bool) -> Result<u32, usize> {
+        let (ids, tag) = Self::slot_bits(self.slots.len() - 1, key);
+        let slot = probe_slot(&self.slots, key, |entry| {
+            entry == EMPTY_SLOT || (entry & !ids == tag && matches((entry & ids) as usize))
+        });
+        match self.slots[slot] {
+            EMPTY_SLOT => Err(slot),
+            entry => Ok(entry & ids),
         }
+    }
+
+    pub(crate) fn contains_key(&self, hash: u64, matches: impl Fn(usize) -> bool) -> bool {
+        self.probe_key(Self::slot_key(hash), |gid| {
+            (!K::CACHE_HASH || self.hashes[gid] == hash) && matches(gid)
+        })
+        .is_ok()
     }
 
     fn grow_slots(
@@ -287,16 +292,13 @@ impl<K: GroupKeyStore> AggHashTable<K> {
     fn rehash_to(&mut self, new_cap: usize) {
         self.rehash_count = self.rehash_count.saturating_add(1);
         let mask = new_cap - 1;
-        let mut slots = vec![u32::MAX; new_cap];
+        let mut slots = vec![EMPTY_SLOT; new_cap];
         for group in 0..self.num_groups {
             if self.keys.null_group() == Some(group as u32) {
                 continue;
             }
             let key = Self::slot_key(self.keys.hash_at(&self.hashes, group));
-            let mut idx = key as usize & mask;
-            while slots[idx] != u32::MAX {
-                idx = (idx + 1) & mask;
-            }
+            let idx = probe_slot(&slots, key, |entry| entry == EMPTY_SLOT);
             slots[idx] = group as u32 | Self::slot_bits(mask, key).1;
         }
         self.slots = slots;
@@ -309,36 +311,23 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         mut matches: impl FnMut(usize, &Self) -> bool,
         insert_key: impl FnOnce(&mut K),
     ) -> u32 {
-        let mask = self.slots.len() - 1;
         let key = Self::slot_key(hash);
-        let (ids, tag) = Self::slot_bits(mask, key);
-        let mut idx = (key as usize) & mask;
-        loop {
-            let entry = self.slots[idx];
-            if entry == u32::MAX {
-                if self.needs_slots(1) {
-                    self.rehash();
-                    let new_mask = self.slots.len() - 1;
-                    idx = (key as usize) & new_mask;
-                    while self.slots[idx] != u32::MAX {
-                        idx = (idx + 1) & new_mask;
-                    }
-                }
-                let gid = next_group_id(&mut self.num_groups);
-                insert_key(&mut self.keys);
-                if K::CACHE_HASH {
-                    self.hashes.push(hash);
-                }
-                self.accs.push_group();
-                self.slots[idx] = gid | Self::slot_bits(self.slots.len() - 1, key).1;
-                return gid;
-            }
-            let gid = entry & ids;
-            if entry & !ids == tag && matches(gid as usize, self) {
-                return gid;
-            }
-            idx = (idx + 1) & mask;
+        let mut idx = match self.probe_key(key, |gid| matches(gid, self)) {
+            Ok(gid) => return gid,
+            Err(slot) => slot,
+        };
+        if self.needs_slots(1) {
+            self.rehash();
+            idx = probe_slot(&self.slots, key, |entry| entry == EMPTY_SLOT);
         }
+        let gid = next_group_id(&mut self.num_groups);
+        insert_key(&mut self.keys);
+        if K::CACHE_HASH {
+            self.hashes.push(hash);
+        }
+        self.accs.push_group();
+        self.slots[idx] = gid | Self::slot_bits(self.slots.len() - 1, key).1;
+        gid
     }
 
     #[inline]
@@ -370,10 +359,10 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         if extra == 0 {
             return;
         }
-        let target = ((self.num_groups + extra) * 10 / 7 + 1).next_power_of_two();
+        let target = SevenTenths.slots_for(self.num_groups.saturating_add(extra));
         if target > self.slots.len() {
             if self.num_groups == 0 {
-                self.slots = vec![u32::MAX; target];
+                self.slots = vec![EMPTY_SLOT; target];
             } else {
                 self.rehash_to(target);
             }
@@ -478,13 +467,12 @@ impl<K: GroupKeyStore> AggHashTable<K> {
             if count == 0 {
                 continue;
             }
-            let init_cap = (count * 10 / 7 + 1).next_power_of_two().max(16);
             bucket_to_dense[p] = parts.len() as u32;
             buckets.push(p);
             parts.push(Self::with_config(
                 &cfg,
                 Arc::clone(&self.accs.specs),
-                init_cap,
+                SevenTenths.slots_for(count),
             ));
         }
         let ctxs = self.keys.prepare_split_targets(&mut parts, self.num_groups);
@@ -527,7 +515,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         let p_mask = num_partitions - 1;
         let cfg = self.keys.config();
         let per_part = (self.num_groups / num_partitions).max(16);
-        let init_cap = (per_part * 10 / 7 + 1).next_power_of_two();
+        let init_cap = SevenTenths.slots_for(per_part);
         let mut parts: Vec<Self> = (0..num_partitions)
             .map(|_| Self::with_config(&cfg, Arc::clone(&self.accs.specs), init_cap))
             .collect();
@@ -588,7 +576,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
                 .collect();
         }
         let per_part = (self.num_groups / factor).max(16);
-        let init_cap = (per_part * 10 / 7 + 1).next_power_of_two();
+        let init_cap = SevenTenths.slots_for(per_part);
         let mut parts: Vec<Self> = (0..factor)
             .map(|_| Self::with_config(&cfg, Arc::clone(&self.accs.specs), init_cap))
             .collect();

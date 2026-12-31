@@ -33,16 +33,6 @@ use crate::verify::Verifier;
 use crate::verify::VerifyErrorKind;
 use crate::verify::label;
 
-fn qualified_scan_schema(spec: &crate::TableScanSpec) -> Schema {
-    let mut schema = spec.schema.clone();
-    for field in &mut schema.fields {
-        if field.qualifier.is_none() {
-            field.qualifier = Some(spec.table_name.clone());
-        }
-    }
-    schema
-}
-
 impl Verifier<'_> {
     #[stacksafe::stacksafe]
     pub(crate) fn plan(&mut self, plan: &LogicalPlan, edge: String) -> Check {
@@ -130,7 +120,10 @@ impl Verifier<'_> {
                 if let Err(e) = spec.try_projected_schema() {
                     return self.invalid(e);
                 }
-                let full = qualified_scan_schema(spec);
+                let full = match spec.filter_schema() {
+                    Ok(schema) => schema,
+                    Err(e) => return self.invalid(e),
+                };
                 for (i, filter) in spec.filters.iter().enumerate() {
                     self.predicate(filter, &full, format!("filters[{i}]"))?;
                 }

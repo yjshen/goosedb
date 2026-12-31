@@ -504,6 +504,22 @@ impl JobManager {
         Ok(preview)
     }
 
+    fn check_plan_request(
+        &self,
+        control: &ControlPlane,
+        req: &JobRequest,
+    ) -> exn::Result<(), ControlError> {
+        control.authorize_write_origin(&req.write_origin, false)?;
+        let _ = ResultMode::parse(req.result_mode.as_deref())?;
+        if !control.principal.scopes.contains("query:read") {
+            return Err(ControlError::access_denied("Requires query:read").into());
+        }
+        if let Some(spec) = &req.workspace {
+            control.authorize_workspace(spec)?;
+        }
+        Ok(())
+    }
+
     pub fn submit(
         self: &Arc<Self>,
         control: ControlPlane,
@@ -511,17 +527,28 @@ impl JobManager {
     ) -> exn::Result<JobRecord, ControlError> {
         let _context = control.global.enter();
         let control = Self::session_for_request(&control, &mut req);
-        let (bound, checks) = self.check_request(&control, &req)?;
         let result_mode = ResultMode::parse(req.result_mode.as_deref())?;
-        let capture_final_read = !result_mode.is_stream() && checks.last() == Some(&true);
+        let is_plan = req.plan.is_some();
+        let (bound_sql, capture_final_read) = if is_plan {
+            self.check_plan_request(&control, &req)?;
+            (None, !result_mode.is_stream())
+        } else {
+            let (bound, checks) = self.check_request(&control, &req)?;
+            let capture = !result_mode.is_stream() && checks.last() == Some(&true);
+            (Some((bound, checks)), capture)
+        };
         let (r, reservation) = self.reserve(&control, &req, |job| {
             let control = control.clone();
             let pins = self.configure_session(&control, &req)?;
-            if checks.len() > 1 && checks.contains(&false) {
-                control.check_job_script(&bound, None)?;
-            } else {
-                for ((_, statement), read_only) in bound.statements().into_iter().zip(checks) {
-                    control.check_job_statement(statement, read_only)?;
+            if let Some(plan) = req.plan.as_deref() {
+                let _ = control.prepare_plan_envelope(plan, crate::planning::PlanCapture::None, None)?;
+            } else if let Some((bound, checks)) = bound_sql {
+                if checks.len() > 1 && checks.contains(&false) {
+                    control.check_job_script(&bound, None)?;
+                } else {
+                    for ((_, statement), read_only) in bound.statements().into_iter().zip(checks) {
+                        control.check_job_statement(statement, read_only)?;
+                    }
                 }
             }
             job.stage_execution_mode = Some(
@@ -538,8 +565,11 @@ impl JobManager {
         if let Some((guard, (control, pins))) = reservation {
             let id = r.job_id.clone();
             let m = self.clone();
-            let workload =
-                WorkloadClass::for_sql_script(&req.sql, req.stage_execution_mode, req.ephemeral);
+            let workload = if req.plan.is_some() {
+                WorkloadClass::for_sql_script("SELECT 1", req.stage_execution_mode, req.ephemeral)
+            } else {
+                WorkloadClass::for_sql_script(&req.sql, req.stage_execution_mode, req.ephemeral)
+            };
             if let Err(err) = self.exec_pool.submit_with_class(
                 Some(id.clone()),
                 workload,
@@ -717,60 +747,81 @@ impl JobManager {
             if deadline.remaining_ms() == Some(0) {
                 exn::bail!(StopReason::Timeout.error());
             }
-            let bound = bind_params_mapped(&req.sql, &req.params)?;
-            let statements = bound.statements();
-            let (last, prelude) = statements
-                .split_last()
-                .ok_or_else(|| ControlError::invalid_sql("SQL is empty"))?;
             let limit = ceiling(
                 req.limits.max_scan_bytes,
                 self.options.default_max_scan_bytes,
             );
-            if !prelude.is_empty() {
-                budget.register_scan_plan(|| None);
-            }
             let _scan = budget.enter();
-            let mut execute =
-                |ordinal: usize, &(offset, statement): &(usize, &str), rows, query_id: &str| {
-                    let key = req.storage_key(&control.principal.subject, ordinal);
-                    control
-                        .catalog
-                        .write_state()
-                        .session
-                        .set_commit_idempotency_key(key);
-                    let response = control
-                        .execute_sql_with_job(
-                            query_id,
-                            statement,
-                            rows,
-                            Some(flag.clone()),
-                            limit,
-                            Some(id),
-                        )
-                        .map_err(|e| ControlError::in_script(e, &bound, offset))?;
-                    committed |= response.committed;
-                    if response.sink_summary.is_some() {
-                        last_sink = response.sink_summary.clone();
-                    }
-                    Ok::<_, exn::Exn<ControlError>>(response)
-                };
-            // Give each history entry its own cursor. The final query shares the job ID.
             let mut sources = Vec::new();
-            for (ordinal, statement) in prelude.iter().enumerate() {
-                let response = execute(ordinal, statement, Some(0), &control.history.next_id())?;
-                sources.extend(response.referenced_tables.unwrap_or_default());
-            }
-            if capture_final_read
-                && let Some(active) = self.active.lock().get_mut(id)
-                && matches!(active.output, ActiveOutput::Buffered)
-            {
-                active.output = ActiveOutput::Durable {
-                    force_parquet: result_mode.is_spill_parquet(),
-                    ephemeral: req.ephemeral,
-                    attempt: None,
-                };
-            }
-            let result = execute(prelude.len(), last, max_rows, id);
+            let result = if let Some(plan) = req.plan.as_deref() {
+                if capture_final_read
+                    && let Some(active) = self.active.lock().get_mut(id)
+                    && matches!(active.output, ActiveOutput::Buffered)
+                {
+                    active.output = ActiveOutput::Durable {
+                        force_parquet: result_mode.is_spill_parquet(),
+                        ephemeral: req.ephemeral,
+                        attempt: None,
+                    };
+                }
+                control.execute_plan_with_job(
+                    id,
+                    plan,
+                    max_rows,
+                    Some(flag.clone()),
+                    limit,
+                    Some(id),
+                )
+            } else {
+                let bound = bind_params_mapped(&req.sql, &req.params)?;
+                let statements = bound.statements();
+                let (last, prelude) = statements
+                    .split_last()
+                    .ok_or_else(|| ControlError::invalid_sql("SQL is empty"))?;
+                if !prelude.is_empty() {
+                    budget.register_scan_plan(|| None);
+                }
+                let mut execute =
+                    |ordinal: usize, &(offset, statement): &(usize, &str), rows, query_id: &str| {
+                        let key = req.storage_key(&control.principal.subject, ordinal);
+                        control
+                            .catalog
+                            .write_state()
+                            .session
+                            .set_commit_idempotency_key(key);
+                        let response = control
+                            .execute_sql_with_job(
+                                query_id,
+                                statement,
+                                rows,
+                                Some(flag.clone()),
+                                limit,
+                                Some(id),
+                            )
+                            .map_err(|e| ControlError::in_script(e, &bound, offset))?;
+                        committed |= response.committed;
+                        if response.sink_summary.is_some() {
+                            last_sink = response.sink_summary.clone();
+                        }
+                        Ok::<_, exn::Exn<ControlError>>(response)
+                    };
+                // Give each history entry its own cursor. The final query shares the job ID.
+                for (ordinal, statement) in prelude.iter().enumerate() {
+                    let response = execute(ordinal, statement, Some(0), &control.history.next_id())?;
+                    sources.extend(response.referenced_tables.unwrap_or_default());
+                }
+                if capture_final_read
+                    && let Some(active) = self.active.lock().get_mut(id)
+                    && matches!(active.output, ActiveOutput::Buffered)
+                {
+                    active.output = ActiveOutput::Durable {
+                        force_parquet: result_mode.is_spill_parquet(),
+                        ephemeral: req.ephemeral,
+                        attempt: None,
+                    };
+                }
+                execute(prelude.len(), last, max_rows, id)
+            };
             // Drop an unpublished writer before waiters observe cancellation or failure.
             let attempt = self.take_attempt(id);
             let mut q = result?;

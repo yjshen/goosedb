@@ -42,6 +42,7 @@ goose-exec = { workspace = true }
 goose-io = { workspace = true }
 goose-ir = { workspace = true }
 goose-optimizer = { workspace = true }
+goose-plan = { workspace = true }
 goose-sample = { workspace = true }
 goose-session = { workspace = true }
 goose-sql = { workspace = true }

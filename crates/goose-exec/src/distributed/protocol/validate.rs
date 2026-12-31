@@ -381,6 +381,13 @@ pub(crate) fn validate_wire_message(msg: &mut WireMessage) -> exn::Result<(), Di
                     report.causes.len()
                 )));
             }
+            if let Some(user_error) = &report.user_error
+                && let Err(reason) = user_error.validate()
+            {
+                exn::bail!(DistributedError::data_corruption(format!(
+                    "Invalid wire ErrorReport user_error: {reason}"
+                )));
+            }
             report.code = *code;
             report.category = code.category();
             report.retryable = code.is_retryable();

@@ -346,6 +346,94 @@ impl ControlPlane {
         })
     }
 
+    pub(crate) fn authorize_plan_scans(
+        &self,
+        state: &CatalogState,
+        envelope: &goose_plan::PlanEnvelope,
+    ) -> exn::Result<(), ControlError> {
+        for scan in &envelope.scans {
+            match scan {
+                goose_plan::ScanBinding::CatalogTable { name } => {
+                    self.check_table_location(state, name, crate::TableAccess::Select)?;
+                }
+                goose_plan::ScanBinding::ParquetFiles { locations } => {
+                    for loc in locations {
+                        state
+                            .session
+                            .location_policy()
+                            .check_read_path(loc)
+                            .map_err(ControlError::from_io)?;
+                        self.check_location(&state.session, loc, crate::TableAccess::Select)?;
+                    }
+                }
+                goose_plan::ScanBinding::IcebergTable { location, .. } => {
+                    state
+                        .session
+                        .location_policy()
+                        .check_read_path(location)
+                        .map_err(ControlError::from_io)?;
+                    self.check_location(&state.session, location, crate::TableAccess::Select)?;
+                }
+                goose_plan::ScanBinding::Range { .. }
+                | goose_plan::ScanBinding::InlineArrow { .. } => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Authorizes, binds, verifies, and optimizes a [`goose_plan::PlanEnvelope`] against a
+    /// request-scoped catalog snapshot so per-plan scan bindings never mutate the shared catalog.
+    pub(crate) fn prepare_plan_envelope(
+        &self,
+        envelope: &goose_plan::PlanEnvelope,
+        capture: PlanCapture,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> exn::Result<(Arc<CatalogState>, PreparedSql), ControlError> {
+        let mut state = self.snapshot_for_binding(cancel);
+        self.authorize_plan_scans(&state, envelope)?;
+        let stage_budget = crate::jobs::default_max_input_bytes_for_host(&self.global);
+        let logical = state
+            .session
+            .prepare_plan_envelope_with_stage_budget(envelope, stage_budget)
+            .map_err(ControlError::from_dataframe)?;
+        let mut prepared =
+            self.prepare_logical_plan(logical, None, None, capture, &state.session, false)?;
+        let snapshot = Arc::new(state);
+        prepared.discovery_snapshot = Some(Arc::clone(&snapshot));
+        Ok((snapshot, prepared))
+    }
+
+    /// Resolves a table's authoritative schema with full control-plane table authorization and
+    /// location checks, without synthesizing `LIMIT 0` SQL.
+    pub fn describe_table_schema(
+        &self,
+        table: &str,
+    ) -> exn::Result<Option<goose_ir::Schema>, ControlError> {
+        let _context = self.global.enter();
+        let _gate = self.catalog_update.read();
+        self.sync_adhoc_epoch()?;
+        let state = self.snapshot_for_binding(None);
+        self.check_table_location(&state, table, crate::TableAccess::Select)?;
+        state
+            .session
+            .describe_table_schema(table)
+            .map_err(ControlError::from_dataframe)
+    }
+
+    pub(crate) fn admission_plan_envelope(
+        &self,
+        envelope: &goose_plan::PlanEnvelope,
+        cfg: &PoolConfig,
+        cap: Option<u64>,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> exn::Result<(AdmissionPlan, crate::routing::WorkerDemand), ControlError> {
+        let _gate = self.catalog_update.read();
+        self.sync_adhoc_epoch()?;
+        let (snapshot, prepared) =
+            self.prepare_plan_envelope(envelope, PlanCapture::Trees, cancel)?;
+        self.route_admission(&snapshot, PreparedStatement::Plan(prepared), cfg, cap)
+    }
+
     pub(crate) fn admission_plan(
         &self,
         sql: &str,

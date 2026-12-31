@@ -101,6 +101,10 @@ pub use config::Reloader;
 pub use config::ServerReloader;
 pub use config::WorkspaceReloader;
 pub use error::ControlError;
+pub use error::ErrorContextDto;
+pub use error::ErrorDetailDto;
+pub use error::ErrorFrameDto;
+pub use error::UserErrorDetailDto;
 pub use error::ErrorEnvelope;
 use goose_exec::Coordinator;
 #[cfg(feature = "test-utils")]

@@ -43,11 +43,14 @@ pub mod internal {
     pub use goose_io::ArrowArrayStream;
     pub use goose_io::ArrowSchema;
     pub use goose_io::LocationPolicy;
+    pub use goose_io::arrow_ipc::decode_batches_from_arrow_ipc;
+    pub use goose_io::arrow_ipc::encode_batches_to_arrow_ipc;
     pub use goose_ir::DataType;
     pub use goose_ir::ErrorCode;
     pub use goose_ir::Field;
     pub use goose_ir::ScalarValue;
     pub use goose_ir::Schema;
+    pub use goose_ir::UserErrorDetail;
     pub use goose_ir::VariantValue;
     pub use goose_vector::RowVector;
     pub use goose_vector::Vector;

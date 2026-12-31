@@ -19,6 +19,7 @@ pub mod filter_sample;
 mod information_schema;
 mod metadata;
 pub mod optimize;
+mod plan;
 mod provider;
 mod registration;
 mod runtime;

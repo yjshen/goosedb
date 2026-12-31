@@ -83,12 +83,14 @@ pub use self::types::FragmentAttemptDto;
 pub(crate) use self::types::JobEnvelope;
 pub use self::types::JobLimits;
 pub use self::types::JobOptions;
+pub use self::types::JobPayload;
 pub use self::types::JobProgressDto;
 pub use self::types::JobRecord;
 pub use self::types::JobRequest;
 pub use self::types::JobResultManifestDto;
 pub use self::types::JobState;
 pub use self::types::JobStoreTier;
+pub(crate) use self::types::PlanJobEnvelope;
 pub(crate) use self::types::QueryInclude;
 use self::types::ResultMode;
 pub(crate) use self::types::SessionNamespace;
@@ -369,8 +371,10 @@ impl JobManager {
         prepare: impl FnOnce(&mut JobRecord) -> exn::Result<T, ControlError>,
     ) -> exn::Result<(JobRecord, Option<(JobReservation, T)>), ControlError> {
         let _context = control.global.enter();
-        for statement in goose_sql::split_sql_statements(&req.sql) {
-            goose_sql::parse_context_sql(&statement).map_err(ControlError::from_sql)?;
+        if req.plan.is_none() {
+            for statement in goose_sql::split_sql_statements(&req.sql) {
+                goose_sql::parse_context_sql(&statement).map_err(ControlError::from_sql)?;
+            }
         }
         let has_uploads = req.inputs.values().any(|v| v.starts_with("upload:"));
         let raw_hash = req
@@ -1024,6 +1028,10 @@ fn request_payload_hash(
         ),
     )
     .map_err(|e| ControlError::internal(e.to_string()))?;
+    if let Some(plan) = &req.plan {
+        h.update(b"plan:v1");
+        serde_json::to_writer(&mut h, plan).map_err(|e| ControlError::internal(e.to_string()))?;
+    }
     if req.read_only {
         h.update(b"read_only:1");
     }

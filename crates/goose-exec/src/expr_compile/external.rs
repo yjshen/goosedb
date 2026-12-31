@@ -59,7 +59,13 @@ pub(crate) struct Slots<'a> {
 
 pub(crate) fn exec_error(error: impl Into<FunctionError>) -> exn::Exn<ExecError> {
     let error = error.into();
-    exn::Exn::new(ExecError::new(error.code, error.message))
+    let mut exec = ExecError::new(error.code, error.message.clone());
+    if let Some(detail) = error.user_error {
+        let report =
+            goose_ir::ErrorReport::new(error.code, error.message).with_user_error(*detail);
+        exec = exec.with_report(report);
+    }
+    exn::Exn::new(exec)
 }
 
 impl ExternalProgram {

@@ -1522,6 +1522,7 @@ dependencies = [
  "goose-io",
  "goose-ir",
  "goose-optimizer",
+ "goose-plan",
  "goose-sample",
  "goose-session",
  "goose-sql",
@@ -1548,6 +1549,7 @@ dependencies = [
  "goose-io",
  "goose-ir",
  "goose-optimizer",
+ "goose-plan",
  "goose-sample",
  "goose-session",
  "goose-sql",
@@ -1777,6 +1779,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "goose-plan"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "exn",
+ "goose-common",
+ "goose-function",
+ "goose-ir",
+ "goose-optimizer",
+ "goose-vector",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "goose-sample"
 version = "0.1.0"
 dependencies = [
@@ -1797,6 +1814,7 @@ dependencies = [
  "goose-io",
  "goose-ir",
  "goose-optimizer",
+ "goose-plan",
  "goose-sample",
  "goose-sql",
  "goose-vector",

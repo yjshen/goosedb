@@ -18,7 +18,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use goose_ir::{
-    DataType, ErrorCode, Expr, ExternalScalarRef, Fallibility, ScalarFunc, ScalarValue, Volatility,
+    DataType, ErrorCode, Expr, ExternalScalarRef, Fallibility, ScalarFunc, ScalarValue,
+    UserErrorDetail, Volatility,
 };
 pub use goose_ir::{FunctionId, NullHandling};
 use goose_vector::{QueryDeadline, Vector};
@@ -187,6 +188,27 @@ pub enum UdfValueError {
     InvalidCast(String),
     DivisionByZero(String),
     Overflow(String),
+    Structured {
+        code: ErrorCode,
+        message: String,
+        detail: UserErrorDetail,
+    },
+}
+
+impl UdfValueError {
+    pub fn code(&self) -> ErrorCode {
+        match self {
+            Self::InvalidArgument(_) => ErrorCode::InvalidSql,
+            Self::InvalidCast(_) => ErrorCode::TypeMismatch,
+            Self::DivisionByZero(_) => ErrorCode::DivisionByZero,
+            Self::Overflow(_) => ErrorCode::Overflow,
+            Self::Structured { code, .. } => *code,
+        }
+    }
+
+    pub fn is_try_recoverable(&self) -> bool {
+        self.code().is_try_recoverable()
+    }
 }
 
 #[derive(Debug)]
@@ -224,6 +246,11 @@ impl From<UdfError> for FunctionError {
             Value(UdfValueError::InvalidCast(m)) => Self::type_mismatch(m),
             Value(UdfValueError::DivisionByZero(m)) => Self::new(ErrorCode::DivisionByZero, m),
             Value(UdfValueError::Overflow(m)) => Self::overflow(m),
+            Value(UdfValueError::Structured {
+                code,
+                message,
+                detail,
+            }) => Self::new(code, message).with_user_error(detail),
             Fatal(UdfFatalError::InvalidPayload(m)) => Self::new(ErrorCode::DataCorruption, m),
             Fatal(UdfFatalError::IncompatibleVersion(m)) => Self::new(ErrorCode::Conflict, m),
             Fatal(UdfFatalError::ContractViolation(m)) => Self::new(ErrorCode::Internal, m),
@@ -424,6 +451,71 @@ impl UdfRegistry {
                 ErrorCode::Internal,
                 format!("Oversized payload for {id}"),
             ));
+        }
+        let (facts, _) = f.restore(&argument_types, &payload)?;
+        let udf = Box::new(ExternalScalarRef {
+            id: id.clone(),
+            argument_types,
+            payload,
+            return_type: facts.return_type,
+            volatility: facts.volatility,
+            fallibility: facts.fallibility,
+            nullable: facts.nullable,
+            null_handling: facts.null_handling,
+        });
+        if !udf.valid() {
+            return Err(FunctionError::new(
+                ErrorCode::Internal,
+                format!("Invalid descriptor for {id}"),
+            ));
+        }
+        Ok(Expr::ExternalScalar { udf, args })
+    }
+
+    /// Authoritatively binds a pre-encoded external scalar payload from a plan wire envelope.
+    /// Signature resolution, argument coercions, and `ScalarUdf::restore` all run on the host;
+    /// no client-supplied return type, volatility, fallibility, or nullability is ever trusted.
+    pub fn bind_payload(
+        &self,
+        id: &FunctionId,
+        mut args: Vec<Expr>,
+        payload: Vec<u8>,
+    ) -> Result<Expr, FunctionError> {
+        if !id.valid() {
+            return Err(FunctionError::invalid_sql(format!(
+                "Invalid external scalar id: {id}"
+            )));
+        }
+        if payload.len() > ExternalScalarRef::MAX_PAYLOAD_BYTES {
+            return Err(FunctionError::new(
+                ErrorCode::InvalidRequest,
+                format!("Oversized payload for {id}"),
+            ));
+        }
+        let f = self
+            .entries
+            .get(id)
+            .ok_or_else(|| FunctionError::invalid_sql(format!("Unknown function {id}")))?;
+        let types: Vec<_> = args.iter().map(Expr::get_type).collect();
+        let req = ResolveRequest {
+            argument_types: &types,
+            args: &args,
+        };
+        let ResolvedSignature { argument_types } = f.resolve(&req)?;
+        if !ExternalScalarRef::valid_signature(&argument_types)
+            || !req.accepts(&argument_types)
+            || (!f.signatures().is_empty()
+                && !f
+                    .signatures()
+                    .iter()
+                    .any(|s| s.argument_types == argument_types))
+        {
+            return Err(FunctionError::type_mismatch(format!(
+                "Invalid implicit conversion for {id} from {types:?} to {argument_types:?}"
+            )));
+        }
+        for (e, ty) in args.iter_mut().zip(&argument_types) {
+            *e = crate::check::coerce_to(e.take(), ty);
         }
         let (facts, _) = f.restore(&argument_types, &payload)?;
         let udf = Box::new(ExternalScalarRef {

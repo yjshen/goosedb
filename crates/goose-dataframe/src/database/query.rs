@@ -282,6 +282,124 @@ impl Session {
         )
     }
 
+    /// Executes a versioned [`goose_plan::PlanEnvelope`] lazily and returns a streaming
+    /// [`QueryStream`] whose `next_batch()` preserves structured `ErrorReport` details
+    /// (including `user_error`).
+    pub fn execute_plan(
+        &self,
+        envelope: &goose_plan::PlanEnvelope,
+    ) -> exn::Result<QueryStream, DataFrameError> {
+        let epoch = self.cancel_epoch();
+        let mut session = self.ctx.lock();
+        let _scope = session.enter_context();
+        let limits = session.effective_execution_limits();
+        let _host = session.config.query_deadline.enter();
+        let timeout = limits.timeout_ms.into_iter().chain(self.timeout_ms).min();
+        let _deadline = QueryDeadline::after_ms(timeout).enter();
+        let mut state = QueryState::default();
+        state.scans = session.workspace_budget(&limits, Some(state.cancel.clone()), None)?;
+        let state = Arc::new(state);
+        {
+            let mut current = self.state.lock();
+            if self.cancel_epoch() != epoch {
+                exn::bail!(DataFrameError::new(ErrorCode::Cancelled, "Query cancelled"));
+            }
+            *current = state.clone();
+        }
+        state.set_phase(QueryPhase::Planning);
+        let _scan = state.scans.enter();
+        let mut query = QueryContext::begin(&session, self, &state, Vec::new());
+
+        let shared = self.db.baseline.lock();
+        let revision = session.catalog_revision;
+        session.refresh_shared_catalog(&shared);
+        if session.catalog_revision != revision {
+            self.table_budget.publish(&session);
+        }
+        let _sandbox_scope = if session.sandbox().has_execution_limits() {
+            let limits = session.effective_execution_limits();
+            let tightened_deadline = QueryDeadline::earliest(
+                query.execution.query_deadline,
+                QueryDeadline::after_ms(limits.timeout_ms),
+            );
+            query.execution.query_deadline = tightened_deadline;
+            state.tighten_deadline(tightened_deadline);
+            let tightened_budget = session.workspace_budget(
+                &limits,
+                Some(state.cancel.clone()),
+                query.execution.scan_byte_budget.as_ref(),
+            )?;
+            query.execution.scan_byte_budget = Some(tightened_budget.clone());
+            Some((tightened_budget.enter(), tightened_deadline.enter()))
+        } else {
+            None
+        };
+        if let Some(mem) = session.sandbox().max_memory_bytes {
+            let cap = usize::try_from(mem).unwrap_or(usize::MAX);
+            let current = session
+                .config
+                .memory_limit_bytes
+                .map_or(cap, |c| c.min(cap));
+            let tighten_pool = query
+                .execution
+                .query_pool
+                .as_ref()
+                .is_none_or(|p| current < p.limit_bytes());
+            if tighten_pool {
+                query.execution.query_pool = Some(goose_exec::MemoryPool::new(current));
+            }
+        }
+        let mut ctx = session.statement_context(query.execution.clone());
+        drop(shared);
+
+        state.check_running()?;
+        let plan = ctx.prepare_plan_envelope(envelope)?;
+        state.stages.store(1, Ordering::Release);
+        state.transition_to_running();
+        state.check_running()?;
+        let stream = ctx.prepare_logical_plan_stream(plan, {
+            let active = state.active.clone();
+            let cancel = state.cancel.clone();
+            move |handle| {
+                *active.lock() = Some(handle.clone());
+                if cancel.load(Ordering::Acquire) {
+                    handle.request_cancel();
+                }
+            }
+        })?;
+        let schema = stream.schema().clone();
+        *state.stream.lock() = Some(stream);
+        Ok(QueryStream {
+            schema,
+            pool: query
+                .execution
+                .query_pool
+                .clone()
+                .expect("begin_query installs a pool"),
+            finished: false,
+            profile: None,
+            explain: None,
+            db: self.db.clone(),
+            state: state.clone(),
+            tracks_progress: true,
+        })
+    }
+
+    /// Resolves a table's schema using the session's catalog visibility and location policy,
+    /// without executing SQL.
+    pub fn describe_table_schema(&self, name: &str) -> exn::Result<Option<Schema>, DataFrameError> {
+        let mut session = self.ctx.lock();
+        let _scope = session.enter_context();
+        let shared = self.db.baseline.lock();
+        let revision = session.catalog_revision;
+        session.refresh_shared_catalog(&shared);
+        if session.catalog_revision != revision {
+            self.table_budget.publish(&session);
+        }
+        drop(shared);
+        session.describe_table_schema(name)
+    }
+
     fn run_statements(
         &self,
         sql: &str,

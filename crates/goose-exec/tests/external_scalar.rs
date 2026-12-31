@@ -71,7 +71,7 @@ fn round_trip(plan: &PhysicalPlan) -> exn::Result<PhysicalPlan, DistributedError
 
 #[test]
 fn wire_limits_and_placement() {
-    assert_eq!(PROTOCOL_VERSION, 3);
+    assert_eq!(PROTOCOL_VERSION, 5);
     let valid = call(Volatility::Volatile);
     round_trip(&project(valid.clone())).unwrap();
     for case in 0..7 {

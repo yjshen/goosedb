@@ -409,12 +409,14 @@ fn fold_properties<F: Fn(ScalarFunc) -> bool>(
         }
         Expr::Try(inner) => {
             // `Try` is an algebraic effect handler: it discharges runtime fallibility when no
-            // subquery or out-of-scope outer reference is nested inside, while preserving
-            // volatility and structural/scope effects unchanged.
+            // subquery, external scalar (which may raise non-recoverable `ErrorCode::UserError`),
+            // or out-of-scope outer reference is nested inside, while preserving volatility and
+            // structural/scope effects unchanged.
             let mut inner_props = fold_properties(inner, totality);
             inner_props.effects |= ExprEffects::TRY;
             let handled = totality.is_some_and(|ctx| {
                 !inner_props.effects.contains(ExprEffects::SUBQUERY)
+                    && !inner_props.effects.contains(ExprEffects::EXTERNAL)
                     && (ctx.outer_in_scope || !inner_props.effects.contains(ExprEffects::OUTER_REF))
             });
             inner_props.fallibility = if handled {

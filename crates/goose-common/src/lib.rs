@@ -48,6 +48,7 @@ pub use error::ErrorContext;
 pub use error::ErrorFrame;
 pub use error::ErrorReport;
 pub use error::IrError;
+pub use error::UserErrorDetail;
 pub use global::GlobalContext;
 pub use global::GlobalContextBuilder;
 pub use global::GlobalContextGuard;

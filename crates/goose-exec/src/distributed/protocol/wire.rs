@@ -783,11 +783,11 @@ impl std::fmt::Debug for WireMessage {
 }
 
 /// Current worker RPC envelope version.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// Peers must agree on the derived `rkyv` control layout and the stage frame layout. Every
 /// control and stage frame ends with this tag.
-const WORKER_LAYOUT: [u8; 4] = *b"XAR3";
+const WORKER_LAYOUT: [u8; 4] = *b"XAR6";
 
 pub(crate) fn incompatible_version(peer: u32) -> DistributedError {
     DistributedError::data_corruption(format!(

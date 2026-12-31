@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use exn::Exn;
@@ -23,6 +24,7 @@ use goose_ir::ErrorContext;
 use goose_ir::ErrorFrame;
 use goose_ir::ErrorReport;
 use goose_ir::IrError;
+use goose_ir::UserErrorDetail;
 use goose_session::SessionError;
 use goose_sql::SqlError;
 use goose_vector::report_from_exn_frame;
@@ -50,6 +52,18 @@ pub struct ErrorFrameDto {
     pub message: String,
 }
 
+/// Structured user-defined error payload serialized in HTTP / job `error_detail`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UserErrorDetailDto {
+    pub error_class: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sqlstate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exception_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub parameters: BTreeMap<String, String>,
+}
+
 /// Additive structured error detail emitted on HTTP error bodies and failed `JobRecord`s.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ErrorDetailDto {
@@ -59,6 +73,8 @@ pub struct ErrorDetailDto {
     pub context: Option<ErrorContextDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub causes: Vec<ErrorFrameDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_error: Option<UserErrorDetailDto>,
     #[serde(default)]
     pub truncated: bool,
 }
@@ -182,11 +198,18 @@ impl ErrorDetailDto {
                 message: f.message.clone(),
             })
             .collect();
+        let user_error = bounded.user_error.as_ref().map(|u| UserErrorDetailDto {
+            error_class: u.error_class.clone(),
+            sqlstate: u.sqlstate.clone(),
+            exception_kind: u.exception_kind.clone(),
+            parameters: u.parameters.iter().cloned().collect(),
+        });
         Self {
             category: bounded.category.as_str().to_owned(),
             retryable: bounded.retryable,
             context,
             causes,
+            user_error,
             truncated: bounded.truncated,
         }
     }
@@ -209,6 +232,18 @@ impl ErrorDetailDto {
                 code: frame_code,
                 message: frame.message.clone(),
                 location: None,
+            });
+        }
+        if let Some(u) = &self.user_error {
+            report = report.with_user_error(UserErrorDetail {
+                error_class: u.error_class.clone(),
+                sqlstate: u.sqlstate.clone(),
+                exception_kind: u.exception_kind.clone(),
+                parameters: u
+                    .parameters
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
             });
         }
         report.truncated = self.truncated;

@@ -300,7 +300,7 @@ impl Factoring<'_> {
                 op: goose_ir::UnaryOp::Not | goose_ir::UnaryOp::BitNot,
                 ..
             } => children_total,
-            Expr::Try(_) => key.is_some(),
+            Expr::Try(inner) => key.is_some() && !inner.contains_external(),
             _ => {
                 children_total
                     && self.spend(nodes)

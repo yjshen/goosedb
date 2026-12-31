@@ -511,7 +511,7 @@ pub(crate) fn finalize_aggregate(
     });
     let mut out_batches: Vec<RowVector> = Vec::new();
 
-    if let Some(layout) = &plan.key_layout {
+    if let Some(layout) = plan.key_layout() {
         let merged = match layout.width() {
             PackedKeyWidth::U64 => {
                 let tables = drivers

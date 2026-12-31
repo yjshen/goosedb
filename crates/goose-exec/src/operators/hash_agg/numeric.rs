@@ -53,8 +53,9 @@ use crate::operators::hash_agg::AggSpec;
 use crate::operators::hash_agg::DecimalAverage;
 use crate::operators::hash_agg::HashAggMode;
 use crate::operators::hash_agg::signed_sum_from_parts;
+use crate::operators::hash_agg::slot::emit::emit_average;
 use crate::operators::hash_agg::slot::emit::emit_count_col;
-use crate::operators::hash_agg::slot::emit::emit_int_avg_partial;
+use crate::operators::hash_agg::slot::emit::emit_int_avg;
 
 pub enum NumericAcc {
     DecimalSum {
@@ -1252,36 +1253,17 @@ impl NumericAcc {
                 counts,
                 scale,
                 ..
-            } => {
-                let vals: Vec<_> = range
-                    .clone()
-                    .map(|i| {
-                        DecimalAverage {
-                            total: totals[i],
-                            count: counts[i],
-                            scale: *scale,
-                        }
-                        .value()
-                        .unwrap_or_default()
-                    })
-                    .collect();
-                vec![doubles(&vals, validity(range.map(|i| counts[i] != 0)))]
-            }
-            Self::IntAvg { sums, counts } if mode == HashAggMode::Partial => {
-                emit_int_avg_partial(&sums[range.clone()], &counts[range], |sum| sum)
-            }
+            } => emit_average(&totals[range.clone()], &counts[range], |total, count| {
+                DecimalAverage {
+                    total,
+                    count,
+                    scale: *scale,
+                }
+                .value()
+                .expect("nonempty group")
+            }),
             Self::IntAvg { sums, counts } => {
-                let vals: Vec<_> = range
-                    .clone()
-                    .map(|i| {
-                        if counts[i] == 0 {
-                            0.0
-                        } else {
-                            DecimalAverage::int_value(sums[i], counts[i])
-                        }
-                    })
-                    .collect();
-                vec![doubles(&vals, validity(range.map(|i| counts[i] != 0)))]
+                emit_int_avg(&sums[range.clone()], &counts[range], mode, |sum| sum)
             }
             Self::Stddev { counts, means, m2s } if mode == HashAggMode::Partial => vec![
                 emit_count_col(&counts[range.clone()], true),

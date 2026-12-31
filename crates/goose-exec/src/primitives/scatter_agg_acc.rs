@@ -16,7 +16,6 @@ use goose_ir::AggFunc;
 use goose_ir::DataType;
 use goose_vector::AlignedBuffer;
 use goose_vector::FlatVector;
-use goose_vector::MutableBitmap;
 use goose_vector::MutableBuffer;
 use goose_vector::Vector;
 
@@ -32,8 +31,10 @@ use crate::operators::hash_agg::numeric::wide_decimal::add_extreme;
 use crate::operators::hash_agg::numeric::wide_decimal::add_sum;
 use crate::operators::hash_agg::slot::build_validity_from_flags;
 use crate::operators::hash_agg::slot::columnar::PartialRows;
+use crate::operators::hash_agg::slot::emit::emit_average;
 use crate::operators::hash_agg::slot::emit::emit_count_col;
-use crate::operators::hash_agg::slot::emit::emit_int_avg_partial;
+use crate::operators::hash_agg::slot::emit::emit_float_avg;
+use crate::operators::hash_agg::slot::emit::emit_int_avg;
 use crate::operators::hash_agg::slot::emit::emit_integer_sum;
 use crate::operators::hash_agg::slot::typed::update_float_extremum;
 use crate::operators::hash_agg::slot::typed::update_integer_extremum;
@@ -739,25 +740,13 @@ impl PrimitiveAccCol {
                 mode == HashAggMode::Partial && spec.has_signed_sum_state(),
                 Wide128::to_i128,
             ),
-            Self::SumU64 { sums, has_val } => {
-                let flags = &has_val[start..end];
-                let sums = &sums[start..end];
-                let nulls = build_validity_from_flags(flags);
-                let mut buf = MutableBuffer::<u64>::with_capacity(len);
-                for (&s, &f) in sums.iter().zip(flags) {
-                    if f != 0 {
-                        let v = u64::try_from(s.to_i128())
-                            .map_err(|_| ExecError::overflow("Unsigned SUM overflow"))?;
-                        buf.push(v);
-                    } else {
-                        buf.push(0);
-                    }
-                }
-                Ok(vec![Vector::Flat(FlatVector::UInt64 {
-                    values: buf.freeze(),
-                    nulls,
-                })])
-            }
+            Self::SumU64 { sums, has_val } => emit_integer_sum(
+                &sums[start..end],
+                &has_val[start..end],
+                &DataType::UInt64,
+                false,
+                Wide128::to_i128,
+            ),
             Self::SumDecimal {
                 sums,
                 has_val,
@@ -824,33 +813,12 @@ impl PrimitiveAccCol {
                 values: AlignedBuffer::from_slice(&sums[start..end]),
                 nulls: build_validity_from_flags(&has_val[start..end]),
             })]),
-            Self::AvgI64 { sums, counts } => {
-                let sums = &sums[start..end];
-                let counts = &counts[start..end];
-                if mode == HashAggMode::Partial {
-                    return Ok(emit_int_avg_partial(sums, counts, Wide128::to_i128));
-                }
-                let mut buf = MutableBuffer::<f64>::with_capacity(len);
-                let any_zero = counts.contains(&0);
-                let mut bm = any_zero.then(|| MutableBitmap::with_capacity(len));
-                for (&s, &c) in sums.iter().zip(counts) {
-                    if c == 0 {
-                        buf.push(0.0);
-                        if let Some(b) = bm.as_mut() {
-                            b.push(false);
-                        }
-                    } else {
-                        buf.push(DecimalAverage::int_value(s.to_i128(), c));
-                        if let Some(b) = bm.as_mut() {
-                            b.push(true);
-                        }
-                    }
-                }
-                Ok(vec![Vector::Flat(FlatVector::Float64 {
-                    values: buf.freeze(),
-                    nulls: bm.map(MutableBitmap::freeze),
-                })])
-            }
+            Self::AvgI64 { sums, counts } => Ok(emit_int_avg(
+                &sums[start..end],
+                &counts[start..end],
+                mode,
+                Wide128::to_i128,
+            )),
             Self::AvgDecimal {
                 sums,
                 counts,
@@ -887,68 +855,18 @@ impl PrimitiveAccCol {
                         }),
                     ]);
                 }
-                let mut buf = MutableBuffer::<f64>::with_capacity(len);
-                let any_zero = counts.contains(&0);
-                let mut bm = any_zero.then(|| MutableBitmap::with_capacity(len));
-                for (&s, &c) in sums.iter().zip(counts) {
-                    let val = DecimalAverage {
+                Ok(emit_average(sums, counts, |s, count| {
+                    DecimalAverage {
                         total: s.to_wide_decimal(),
-                        count: c,
+                        count,
                         scale: *scale,
                     }
-                    .value();
-                    match val {
-                        Some(v) => {
-                            buf.push(v);
-                            if let Some(b) = bm.as_mut() {
-                                b.push(true);
-                            }
-                        }
-                        None => {
-                            buf.push(0.0);
-                            if let Some(b) = bm.as_mut() {
-                                b.push(false);
-                            }
-                        }
-                    }
-                }
-                Ok(vec![Vector::Flat(FlatVector::Float64 {
-                    values: buf.freeze(),
-                    nulls: bm.map(MutableBitmap::freeze),
-                })])
+                    .value()
+                    .expect("nonempty group")
+                }))
             }
             Self::AvgF64 { sums, counts } => {
-                let sums = &sums[start..end];
-                let counts = &counts[start..end];
-                if mode == HashAggMode::Partial {
-                    return Ok(vec![
-                        Vector::Flat(FlatVector::Float64 {
-                            values: AlignedBuffer::from_slice(sums),
-                            nulls: None,
-                        }),
-                        emit_count_col(counts, true),
-                    ]);
-                }
-                let mut buf = MutableBuffer::<f64>::with_capacity(len);
-                let any_zero = counts.contains(&0);
-                let mut bm = any_zero.then(|| MutableBitmap::with_capacity(len));
-                for (&s, &c) in sums.iter().zip(counts) {
-                    if c == 0 {
-                        buf.push(0.0);
-                        if let Some(b) = bm.as_mut() {
-                            b.push(false);
-                        }
-                    } else {
-                        buf.push(s / (c as f64));
-                        if let Some(b) = bm.as_mut() {
-                            b.push(true);
-                        }
-                    }
-                }
-                Ok(vec![Vector::Flat(FlatVector::Float64 {
-                    values: buf.freeze(),
-                    nulls: bm.map(MutableBitmap::freeze),
-                })])
+                Ok(emit_float_avg(&sums[start..end], &counts[start..end], mode))
             }
             Self::ExtremumI64 {
                 vals,

@@ -186,8 +186,16 @@ impl Wide192 {
 
     #[inline]
     pub fn sub(&mut self, value: i128) {
-        // Sign-extend before negation so subtracting i128::MIN is exact.
-        self.merge(Self::from_wide128(Wide128::from_i128(value)).negated());
+        // Borrow across the sign extension, including for i128::MIN.
+        let value = Wide128::from_i128(value);
+        let (lo, borrow) = self.lo.overflowing_sub(value.lo);
+        let (mid, borrow) = self.mid.borrowing_sub(value.hi as u64, borrow);
+        self.lo = lo;
+        self.mid = mid;
+        self.hi = self
+            .hi
+            .wrapping_sub(value.hi >> 63)
+            .wrapping_sub(i64::from(borrow));
     }
 
     #[inline(always)]
@@ -197,13 +205,14 @@ impl Wide192 {
 
     #[inline(always)]
     pub fn merge(&mut self, other: Self) {
-        let (lo, c0) = self.lo.overflowing_add(other.lo);
-        let (m1, c1) = self.mid.overflowing_add(other.mid);
-        let (mid, c2) = m1.overflowing_add(c0 as u64);
-        let carry_mid = (c1 as i64) + (c2 as i64);
+        let (lo, carry) = self.lo.overflowing_add(other.lo);
+        let (mid, carry) = self.mid.carrying_add(other.mid, carry);
         self.lo = lo;
         self.mid = mid;
-        self.hi = self.hi.wrapping_add(other.hi).wrapping_add(carry_mid);
+        self.hi = self
+            .hi
+            .wrapping_add(other.hi)
+            .wrapping_add(i64::from(carry));
     }
 
     #[inline]

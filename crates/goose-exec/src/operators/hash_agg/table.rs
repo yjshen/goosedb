@@ -68,9 +68,9 @@ use crate::operators::hash_agg::slot::AggSpec;
 use crate::operators::hash_agg::slot::ColumnarAccs;
 use crate::operators::hash_agg::slot::HashAggMode;
 use crate::primitives::open_addr::EMPTY_SLOT;
+use crate::primitives::open_addr::GroupIndex;
 use crate::primitives::open_addr::LoadFactor::SevenTenths;
-use crate::primitives::open_addr::group_index;
-use crate::primitives::open_addr::probe_entry;
+use crate::primitives::open_addr::probe_group;
 use crate::primitives::open_addr::probe_slot;
 
 // Small recurring input slabs may be adopted before their distinct-key density is known.
@@ -152,7 +152,7 @@ pub fn slot_hash(hash: u64) -> u64 {
 }
 
 pub struct AggHashTable<K: GroupKeyStore> {
-    pub slots: Vec<u32>,
+    pub slots: GroupIndex,
     pub(crate) hashes: Vec<u64>,
     pub num_groups: usize,
     pub(crate) rehash_count: u64,
@@ -167,10 +167,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
     }
 
     pub fn approx_memory_bytes_dedup(&self, seen_slabs: &mut SharedSlabs) -> usize {
-        let slots_bytes = self
-            .slots
-            .capacity()
-            .saturating_mul(std::mem::size_of::<u32>());
+        let slots_bytes = self.slots.bytes();
         let hashes_bytes = self
             .hashes
             .capacity()
@@ -186,7 +183,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
     pub fn with_config(cfg: &K::Config, specs: Arc<Vec<AggSpec>>, init_cap: usize) -> Self {
         let cap = init_cap.max(16).next_power_of_two();
         Self {
-            slots: vec![EMPTY_SLOT; cap],
+            slots: GroupIndex::new(cap),
             hashes: Vec::new(),
             num_groups: 0,
             rehash_count: 0,
@@ -224,7 +221,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
     }
 
     pub(crate) fn needs_slots(&self, additional: usize) -> bool {
-        self.indexed_groups().saturating_add(additional) > SevenTenths.limit(self.slots.len())
+        self.indexed_groups().saturating_add(additional) > self.slots.limit()
     }
 
     pub(crate) fn slot_target(&self, additional: usize) -> usize {
@@ -249,17 +246,11 @@ impl<K: GroupKeyStore> AggHashTable<K> {
     pub(super) fn probe_key(
         &self,
         hash: u64,
-        mut matches: impl FnMut(usize) -> bool,
+        matches: impl FnMut(usize) -> bool,
     ) -> Result<u32, usize> {
         let key = Self::slot_key(hash);
         let (ids, tag) = Self::slot_bits(self.slots.len() - 1, key);
-        let (slot, entry) = probe_entry(&self.slots, key, |entry| {
-            entry == EMPTY_SLOT || (entry & !ids == tag && matches((entry & ids) as usize))
-        });
-        match entry {
-            EMPTY_SLOT => Err(slot),
-            entry => Ok(entry & ids),
-        }
+        probe_group(&self.slots, key, ids, tag, matches)
     }
 
     pub(crate) fn contains_key(&self, hash: u64, matches: impl Fn(usize) -> bool) -> bool {
@@ -274,7 +265,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         target: usize,
         retained: &mut crate::memory_pool::MemoryReservation,
     ) -> exn::Result<(), crate::error::ExecError> {
-        let old_bytes = size_of_val(self.slots.as_slice());
+        let old_bytes = self.slots.bytes();
         retained.try_grow(target * size_of::<u32>())?;
         self.rehash_to(target);
         retained.shrink(old_bytes);
@@ -283,7 +274,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
 
     fn rehash_to(&mut self, new_cap: usize) {
         self.rehash_count = self.rehash_count.saturating_add(1);
-        self.slots = group_index(new_cap, self.num_groups, self.keys.null_group(), |gid| {
+        self.slots = GroupIndex::rebuild(new_cap, self.num_groups, self.keys.null_group(), |gid| {
             let key = Self::slot_key(self.keys.hash_at(&self.hashes, gid));
             (key, Self::slot_bits(new_cap - 1, key).1)
         });
@@ -333,7 +324,8 @@ impl<K: GroupKeyStore> AggHashTable<K> {
             self.hashes.push(hash);
         }
         self.accs.push_group();
-        self.slots[slot] = gid | Self::slot_bits(self.slots.len() - 1, key).1;
+        self.slots
+            .insert(slot, gid, Self::slot_bits(self.slots.len() - 1, key).1);
         gid
     }
 
@@ -369,7 +361,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         let target = SevenTenths.slots_for(self.num_groups.saturating_add(extra));
         if target > self.slots.len() {
             if self.num_groups == 0 {
-                self.slots = vec![EMPTY_SLOT; target];
+                self.slots = GroupIndex::new(target);
             } else {
                 self.rehash_to(target);
             }

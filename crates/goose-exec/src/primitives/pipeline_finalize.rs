@@ -562,10 +562,7 @@ pub(crate) fn finalize_aggregate(
             merged_accs = Some(empty_accs);
         }
         if let Some(accs) = merged_accs {
-            let mut cols = Vec::with_capacity(exec.output_schema.len());
-            for (col, spec) in accs.cols.iter().zip(exec.agg_specs.iter()) {
-                cols.extend(col.emit_slice(0, 1, spec, exec.mode.clone())?);
-            }
+            let cols = accs.columns.emit_columns(0, 1, exec.mode.clone())?;
             let batch = RowVector::new_with_rows(Arc::clone(&exec.output_schema), cols, 1)
                 .map_err(ExecError::from_vector)?;
             out_batches.push(batch);

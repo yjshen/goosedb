@@ -27,6 +27,7 @@ use goose_exec::test_utils::primitives::AggregateOutcome;
 use goose_exec::test_utils::primitives::lane_ir::LaneInst;
 use goose_exec::test_utils::primitives::lane_ir::TileRegisterFile;
 use goose_exec::test_utils::primitives::lane_ir::aggregate_plan;
+use goose_exec::test_utils::primitives::scatter_agg::PrimitiveAccTable;
 use goose_ir::AggFunc;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -851,9 +852,10 @@ fn fused_agg_requires_initial_reservation() {
         sum(x + goose_ir::lit(1_i64)),
     ] {
         let agg = single_aggregate(&schema, vec![], &[expr]);
-        let state = aggregate_plan(&agg, &schema)
-            .unwrap()
-            .est_acc_bytes_per_group;
+        let state = aggregate_plan(&agg, &schema).unwrap().accumulator_bytes(1);
+        let mut table = PrimitiveAccTable::new(&agg.agg_specs, 1);
+        table.resize_groups(1);
+        assert_eq!(state, table.columns.approx_memory_bytes());
         let total = state + register_bytes(&agg, &schema);
         for limit in [total - 1, total] {
             let pool = goose_exec::MemoryPool::new(limit);
@@ -1400,7 +1402,7 @@ fn fused_agg_reports_expression_errors_before_charging_for_migration() {
     aggregates.push(sum(arg));
     let agg = single_aggregate(&schema, vec![], &aggregates);
     let plan = aggregate_plan(&agg, &schema).unwrap();
-    let bytes = plan.est_acc_bytes_per_group + register_bytes(&agg, &schema);
+    let bytes = plan.accumulator_bytes(1) + register_bytes(&agg, &schema);
     let mut values = vec![ScalarValue::Int64(1); 129];
     values[128] = ScalarValue::Int64(0);
     let batch =
@@ -2631,44 +2633,59 @@ fn stddev_and_var_decimal128_scale38_matches_scalar_single_rounding() {
 
 #[test]
 fn packed_decimal_partials_preserve_selected_limbs_and_narrow_overflow() {
-    use goose_exec::test_utils::operators::hash_agg::slot::ColumnarAccs;
-    use goose_exec::test_utils::primitives::scatter_agg::PrimitiveAccSpec;
-    use goose_exec::test_utils::primitives::scatter_agg::PrimitiveAccTable;
+    use goose_exec::test_utils::primitives::lane_ir::Reg;
+    use goose_exec::test_utils::primitives::lane_ir::TILE_LANES;
+    use goose_exec::test_utils::primitives::scatter_agg::scatter_agg;
 
     for precision in [18, 38] {
-        let ty = DataType::Decimal(precision, 2);
-        let schema = Schema::from_fields([Field::nullable("v", ty.clone())]);
+        let schema = Schema::from_fields([Field::nullable("v", DataType::Decimal(precision, 2))]);
         let arg = col_ref(schema.field(0));
-        let specs = Arc::new(
-            [
+        let agg = single_aggregate(
+            &schema,
+            vec![],
+            &[
                 sum(arg.clone()),
                 avg(arg.clone()),
                 min(arg.clone()),
                 max(arg),
-            ]
-            .iter()
-            .map(|expr| AggSpec::from_expr(expr, &schema).unwrap())
-            .collect::<Vec<_>>(),
+            ],
         );
-        let kinds = specs
-            .iter()
-            .map(|s| PrimitiveAccSpec::from_agg_spec(s).unwrap())
-            .collect::<Vec<_>>();
-        let mut source = ColumnarAccs::new(specs.clone());
-        for _ in 0..3 {
-            source.push_group();
-        }
+        let specs = &agg.agg_specs;
+        let plan = aggregate_plan(&agg, &schema).unwrap();
         // At precision 38 each nonempty group has a total outside i128.
         let limit = 10i128.pow(u32::from(precision)) - 1;
         let dec = |v| ScalarValue::Decimal128(v, precision, 2);
-        let input =
-            Vector::from_scalars(&ty, &[limit, limit, -limit, -limit, 125].map(dec)).unwrap();
-        for (col, spec) in source.cols.iter_mut().zip(specs.iter()) {
-            col.update_grouped(spec, &[0, 0, 2, 2, 2], &[], Some(&input));
-        }
-        let states = source.emit_columns(0, 3, HashAggMode::Partial).unwrap();
-        let mut packed = PrimitiveAccTable::new(&kinds, 2);
+        let mut values = [0i128; TILE_LANES];
+        values[..5].copy_from_slice(&[limit, limit, -limit, -limit, 125]);
+        values[63] = limit;
+        let regs = TileRegisterFile {
+            lo: vec![values.map(|v| v as u64)],
+            hi: vec![values.map(|v| (v >> 64) as i64)],
+            valid: vec![0b1_1111],
+        };
+        let mut source = PrimitiveAccTable::new(specs, 3);
+        source.resize_groups(3);
+        assert_eq!(
+            source.columns.approx_memory_bytes(),
+            plan.accumulator_bytes(3)
+        );
+        scatter_agg(
+            &mut source,
+            &[Some(Reg(0)); 4],
+            &regs,
+            &[0, 1, 2, 3, 4, 63],
+            &[0, 0, 2, 2, 2, 1],
+        );
+        let states = source
+            .columns
+            .emit_columns(0, 3, HashAggMode::Partial)
+            .unwrap();
+        let mut packed = PrimitiveAccTable::new(specs, 1);
         packed.resize_groups(2);
+        assert_eq!(
+            packed.columns.approx_memory_bytes(),
+            plan.accumulator_bytes(2)
+        );
         packed
             .merge_partials(&[0, 1, 0], &[2, 1, 0], &states)
             .unwrap();
@@ -2678,52 +2695,54 @@ fn packed_decimal_partials_preserve_selected_limbs_and_narrow_overflow() {
             dec(-limit),
             dec(limit),
         ];
-        for ((col, spec), value) in packed.cols.iter().zip(specs.iter()).zip(expected) {
-            let out = col.emit_slice(0, 2, spec, HashAggMode::Single).unwrap();
-            assert_eq!(out[0].get_scalar(0), value);
-            assert!(out[0].get_scalar(1).is_null());
+        let out = packed
+            .columns
+            .emit_columns(0, 2, HashAggMode::Single)
+            .unwrap();
+        assert_eq!(out.len(), expected.len());
+        for (col, value) in out.iter().zip(expected) {
+            assert_eq!(col.get_scalar(0), value);
+            assert!(col.get_scalar(1).is_null());
         }
-        // Large signed limbs have cancelled. The packed writer can now
-        // encode the high word as a constant, including the empty group.
+        // Cancellation makes the high word constant even across the empty group.
         for (index, high) in [(0, 2), (1, 1)] {
             let spec = &specs[index];
             if index == 0 && !spec.wide_decimal_sum {
                 continue;
             }
-            let partials = packed.cols[index]
+            let partials = packed.columns.cols[index]
                 .emit_slice(0, 2, spec, HashAggMode::Partial)
                 .unwrap();
             assert!(matches!(&partials[high], Vector::Constant(c)
                 if c.len == 2 && *c.value() == ScalarValue::Decimal128(0,38,0)));
-            let mut merged = NumericAcc::new(spec).unwrap();
-            merged.push();
-            merged.push();
-            merged
-                .merge_partials(&partials, [(0, 0), (1, 1)].into_iter())
-                .unwrap();
-            let out = merged.emit(0..2, spec, HashAggMode::Final).unwrap();
-            let reference = packed.cols[index]
-                .emit_slice(0, 2, spec, HashAggMode::Single)
-                .unwrap();
-            for row in 0..2 {
-                assert_eq!(out[0].get_scalar(row), reference[0].get_scalar(row));
-            }
         }
         if precision == 18 {
-            // The last negative partial brings the total back into range.
+            // Bring the prefix to the i128 boundary, scatter +limit and -limit,
+            // then cancel x. Only the first prefix fits throughout the sequence.
             let x = 10i128.pow(38) - 1;
-            let partials = Vector::from_scalars(
-                &DataType::Decimal(38, 2),
-                &[x, x, -x].map(|v| ScalarValue::Decimal128(v, 38, 2)),
-            )
-            .unwrap();
-            let mut narrow = PrimitiveAccTable::new(&kinds[..1], 1);
-            narrow.resize_groups(1);
-            narrow.merge_partials(&[0; 3], &[], &[partials]).unwrap();
-            let error = narrow.cols[0]
-                .emit_slice(0, 1, &specs[0], HashAggMode::Single)
-                .unwrap_err();
-            assert_eq!(error.code, goose_ir::ErrorCode::Overflow);
+            let exact = i128::MAX - x - limit;
+            let specs = Arc::new(vec![specs[0].clone()]);
+            for y in [exact, exact + 1, x] {
+                let partials = [Vector::from_scalars(
+                    &DataType::Decimal(38, 2),
+                    &[x, y, -x].map(|v| ScalarValue::Decimal128(v, 38, 2)),
+                )
+                .unwrap()];
+                let mut narrow = PrimitiveAccTable::new(&specs, 1);
+                narrow.resize_groups(1);
+                narrow.merge_partials(&[0, 0], &[0, 1], &partials).unwrap();
+                scatter_agg(&mut narrow, &[Some(Reg(0))], &regs, &[0, 2], &[0, 0]);
+                narrow.merge_partials(&[0], &[2], &partials).unwrap();
+                let result = narrow.columns.emit_columns(0, 1, HashAggMode::Single);
+                if y == exact {
+                    assert_eq!(
+                        result.unwrap()[0].get_scalar(0),
+                        ScalarValue::Decimal128(y, 38, 2)
+                    );
+                } else {
+                    assert_eq!(result.unwrap_err().code, goose_ir::ErrorCode::Overflow);
+                }
+            }
         }
     }
 }

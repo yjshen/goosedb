@@ -164,17 +164,73 @@ impl Groups<'_> {
     }
 }
 
-/// A narrow SUM must observe overflow of any prefix, even if later lanes
-/// cancel it. Only fold the tile when every prefix fits the destination.
+/// A reduction of one immutable register for this tile and group assignment.
+/// SUM and AVG can commit the same contribution independently, even if the
+/// prior SUM is close to its overflow boundary.
+enum DecimalDelta {
+    Dense(i64),
+    DenseWide(Wide192),
+    Small {
+        sums: [i128; SMALL_GROUP_LIMIT],
+        counts: [u64; SMALL_GROUP_LIMIT],
+    },
+    SmallWide {
+        sums: [Wide192; SMALL_GROUP_LIMIT],
+        counts: [u64; SMALL_GROUP_LIMIT],
+    },
+}
+
+impl DecimalDelta {
+    /// A narrow SUM must observe overflow of any prefix, even when later
+    /// lanes cancel it. Reject an unproven update before changing the state.
+    #[inline]
+    fn try_commit(&self, state: &mut NumericAcc, num_groups: usize) -> bool {
+        match (self, state) {
+            (Self::Dense(delta), NumericAcc::DecimalSum { sums, flags }) => {
+                if sums[0].unsigned_abs() > (i128::MAX - i128::from(i64::MAX)) as u128 {
+                    return false;
+                }
+                add_sum(&mut sums[0], &mut flags[0], i128::from(*delta));
+            }
+            (Self::Dense(delta), NumericAcc::DecimalLimbs { totals, counts, .. }) => {
+                totals[0].add_i64(*delta);
+                counts[0] += TILE_LANES as u64;
+            }
+            (Self::DenseWide(delta), NumericAcc::DecimalLimbs { totals, counts, .. }) => {
+                totals[0].merge(*delta);
+                counts[0] += TILE_LANES as u64;
+            }
+            (Self::Small { sums, counts }, state) => {
+                if !state.can_commit_small_deltas(num_groups, sums, counts, i64::MAX as u128) {
+                    return false;
+                }
+                state.commit_small_deltas(num_groups, sums, counts);
+            }
+            (
+                Self::SmallWide { sums, counts: seen },
+                NumericAcc::DecimalLimbs { totals, counts, .. },
+            ) => {
+                for g in 0..num_groups {
+                    if seen[g] != 0 {
+                        totals[g].merge(sums[g]);
+                        counts[g] += seen[g];
+                    }
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
 #[inline]
-fn try_decimal_tile(
-    state: &mut NumericAcc,
+fn decimal_tile(
     groups: Groups<'_>,
     num_groups: usize,
     valid: u64,
     lo: &[u64; TILE_LANES],
     hi: &[i64; TILE_LANES],
-) -> bool {
+) -> Option<DecimalDelta> {
     // Bound the sum of absolute coefficients in any one group by i64::MAX.
     const LIMIT: u64 = i64::MAX as u64 / TILE_LANES as u64;
     // LIMIT is a low-bit mask. Fold the sign-extension check and every
@@ -186,30 +242,24 @@ fn try_decimal_tile(
     };
     let dense_small = || (0..TILE_LANES).fold(0u64, |bits, lane| bits | excess(lane)) == 0;
     if groups.dense_global(valid) {
-        if !dense_small() {
-            return false;
+        if dense_small() {
+            let subtotal = lo.iter().map(|&v| v as i64).sum::<i64>();
+            return Some(DecimalDelta::Dense(subtotal));
         }
-        let subtotal = lo.iter().map(|&v| v as i64).sum::<i64>();
-        match state {
-            NumericAcc::DecimalSum { sums, flags } => {
-                if sums[0].unsigned_abs() > (i128::MAX - i128::from(i64::MAX)) as u128 {
-                    return false;
-                }
-                add_sum(&mut sums[0], &mut flags[0], i128::from(subtotal));
-            }
-            NumericAcc::DecimalLimbs { totals, counts, .. } => {
-                totals[0].add_i64(subtotal);
-                counts[0] += TILE_LANES as u64;
-            }
-            _ => unreachable!(),
+        let mut subtotal = Wide192::ZERO;
+        for lane in 0..TILE_LANES {
+            subtotal.add_wide128(Wide128 {
+                lo: lo[lane],
+                hi: hi[lane],
+            });
         }
-        return true;
+        return Some(DecimalDelta::DenseWide(subtotal));
     }
     let Groups::Scatter { lanes, gids, mask } = groups else {
-        return false;
+        return None;
     };
     if num_groups > SMALL_GROUP_LIMIT || mask & valid != mask {
-        return false;
+        return None;
     }
 
     let mut seen = [0u64; SMALL_GROUP_LIMIT];
@@ -224,32 +274,19 @@ fn try_decimal_tile(
             partials[g as usize][pos % PARTIALS] += lo[lane as usize] as i64;
             seen[g as usize] += 1;
         }
-        let deltas = partials.map(|parts| i128::from(parts.into_iter().sum::<i64>()));
-        if !state.can_commit_small_deltas(num_groups, &deltas, &seen, i64::MAX as u128) {
-            return false;
-        }
-        state.commit_small_deltas(num_groups, &deltas, &seen);
-        return true;
+        let sums = partials.map(|parts| i128::from(parts.into_iter().sum::<i64>()));
+        return Some(DecimalDelta::Small { sums, counts: seen });
     }
-    let NumericAcc::DecimalLimbs { totals, counts, .. } = state else {
-        return false;
-    };
-    let mut partials = [Wide192::ZERO; SMALL_GROUP_LIMIT];
+    let mut sums = [Wide192::ZERO; SMALL_GROUP_LIMIT];
     for (&lane, &g) in lanes.iter().zip(gids) {
         let lane = lane as usize;
-        partials[g as usize].add_wide128(Wide128 {
+        sums[g as usize].add_wide128(Wide128 {
             lo: lo[lane],
             hi: hi[lane],
         });
         seen[g as usize] += 1;
     }
-    for g in 0..num_groups {
-        if seen[g] != 0 {
-            totals[g].merge(partials[g]);
-            counts[g] += seen[g];
-        }
-    }
-    true
+    Some(DecimalDelta::SmallWide { sums, counts: seen })
 }
 
 // Specialize the shared column loop once per group destination.
@@ -260,6 +297,7 @@ fn reduce(
     regs: &TileRegisterFile,
     groups: Groups<'_>,
 ) {
+    let (mut decimal_reg, mut delta) = (None, None);
     let columns = &mut accs.columns;
     debug_assert_eq!(columns.cols.len(), arg_regs.len());
     for ((col, spec), &arg) in columns
@@ -336,7 +374,15 @@ fn reduce(
             TypedAccCol::Numeric(
                 state @ (NumericAcc::DecimalSum { .. } | NumericAcc::DecimalLimbs { .. }),
             ) => {
-                if try_decimal_tile(state, groups, accs.num_groups, valid, lo, &regs.hi[r]) {
+                // One register includes its validity mask. The mapping from
+                // lanes to groups is fixed for this invocation of reduce.
+                if decimal_reg != arg {
+                    delta = decimal_tile(groups, accs.num_groups, valid, lo, &regs.hi[r]);
+                    decimal_reg = arg;
+                }
+                if let Some(delta) = &delta
+                    && delta.try_commit(state, accs.num_groups)
+                {
                     continue;
                 }
                 match state {

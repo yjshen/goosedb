@@ -27,6 +27,7 @@ use goose_exec::test_utils::primitives::AggregateOutcome;
 use goose_exec::test_utils::primitives::lane_ir::LaneInst;
 use goose_exec::test_utils::primitives::lane_ir::TileRegisterFile;
 use goose_exec::test_utils::primitives::lane_ir::aggregate_plan;
+use goose_exec::test_utils::primitives::open_addr::max_groups_for_slots;
 use goose_exec::test_utils::primitives::scatter_agg::PrimitiveAccTable;
 use goose_ir::AggFunc;
 use goose_ir::DataType;
@@ -1949,10 +1950,6 @@ fn split_spill_tile_preserves_the_second_half_of_the_validity_bitmap() {
 /// A failed partition must leave no output or metrics behind before replay.
 #[test]
 fn fused_merge_charges_the_merged_tables() {
-    // Slots, keys, hashes and accumulators of a table with room for `groups` groups.
-    let table_bytes = |slots: usize, key_bytes: usize, groups: usize| {
-        slots * 4 + slots * 7 / 10 * (key_bytes + 8) + groups * (8 + 17)
-    };
     let schema = Arc::new(Schema::new(vec![
         Field::new("a", DataType::Int64, false),
         Field::new("b", DataType::Int64, false),
@@ -1989,24 +1986,25 @@ fn fused_merge_charges_the_merged_tables() {
             value
         };
         let agg = single_aggregate(&schema, group_exprs, &[count_star(), total]);
-        let largest = table_bytes(8192, key_bytes, 8192);
+        let plan = aggregate_plan(&agg, &schema).unwrap();
+        let table_bytes = |slots, groups| {
+            slots * size_of::<u32>()
+                + max_groups_for_slots(slots) as usize * (key_bytes + size_of::<u64>())
+                + plan.accumulator_bytes(groups)
+        };
+        let largest = table_bytes(8192, 8192);
         // With 8,400 input groups, at least one of the two partitions must
         // admit 4,200 entries beside the input tables and the gid index.
         let indexed = 2 * largest + 8400 * size_of::<u32>();
-        let parallel = indexed + table_bytes(8192, key_bytes, 4200);
+        let parallel = indexed + table_bytes(8192, 4200);
         for (inputs, merged_bytes) in [
             // All 200 groups exist already. The two input drivers fit exactly.
             (
                 [0..4000, 0..200],
-                table_bytes(8192, key_bytes, 4096)
-                    + table_bytes(512, key_bytes, 256)
-                    + 2 * register_bytes(&agg, &schema),
+                table_bytes(8192, 4096) + table_bytes(512, 256) + 2 * register_bytes(&agg, &schema),
             ),
             // The 200 new groups double the 4096 accumulators of the larger table.
-            (
-                [0..4000, 4000..4200],
-                largest + table_bytes(512, key_bytes, 256),
-            ),
+            ([0..4000, 4000..4200], largest + table_bytes(512, 256)),
             ([0..4200, 0..4200], parallel),
             ([0..4200, 4200..8400], parallel),
         ] {

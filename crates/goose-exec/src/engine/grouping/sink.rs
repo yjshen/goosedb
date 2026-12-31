@@ -235,24 +235,31 @@ impl AggregateDriver {
 
     pub(crate) fn flush_memory(&mut self, check: CheckCancelled<'_>) -> exn::Result<(), ExecError> {
         self.check_poison()?;
-        if self.spill.is_none() {
+        let Some(spill) = &self.spill else {
             return Ok(());
-        }
+        };
         match &self.state {
-            DriverStateKind::Ordinary(_) => self.spill_groups(None)?,
-            DriverStateKind::Primitive(inner) if inner.mode.has_groups() => {
-                return self.evict(check, None);
+            DriverStateKind::Ordinary(state) => {
+                // Explicit flush has no arbiter byte cap. Poll before taking the
+                // table and after every physical write, including split frames.
+                if let Err(error) = check() {
+                    self.fail(&error);
+                    return Err(error);
+                }
+                let mut work = SpillWork::new(u64::MAX, check);
+                if state.has_groups() {
+                    return self.spill_groups(Some(&mut work));
+                }
+                // A previous local spill can still own staged rows.
+                if let Err(error) = spill.flush_staged_with(Some(&mut work)) {
+                    self.fail(&error);
+                    return Err(error);
+                }
+                Ok(())
             }
-            _ => return Ok(()),
+            DriverStateKind::Primitive(inner) if inner.mode.has_groups() => self.evict(check, None),
+            _ => Ok(()),
         }
-        // A failed staged write may have consumed the last copy of a group.
-        if let Some(spill) = &self.spill
-            && let Err(error) = spill.flush_staged()
-        {
-            self.fail(&error);
-            return Err(error);
-        }
-        Ok(())
     }
 
     fn finish(mut self) -> exn::Result<AggregateOutcome, ExecError> {

@@ -1253,6 +1253,79 @@ fn fused_groups_replay_nulls_that_do_not_fit_the_packed_key() {
 }
 
 #[test]
+fn evicted_and_resident_groups_merge_with_a_late_null_key() {
+    use goose_exec::MemoryPool;
+    use goose_vector::SpillRuntime;
+
+    const GROUPS: i64 = 4096;
+    let schema =
+        Schema::from_fields(["k", "v"].map(|name| Field::new(name, DataType::Int64, false)))
+            .with_global_ids();
+    let agg = single_aggregate(
+        &schema,
+        vec![col_ref(schema.field(0))],
+        &[count_star(), sum(col_ref(schema.field(1)))],
+    );
+    let mut expected = std::collections::BTreeMap::new();
+    let mut batch = |keys: Vec<ScalarValue>, value| {
+        for key in &keys {
+            let (count, sum) = expected.entry(key.clone()).or_insert((0i64, 0i64));
+            *count += 1;
+            *sum += value;
+        }
+        let mut input = schema.clone();
+        input.fields[0] = schema
+            .field(0)
+            .clone()
+            .with_nullable(keys.iter().any(ScalarValue::is_null));
+        let values = vec![ScalarValue::Int64(value); keys.len()];
+        goose_test_kit::fixtures::row_batch(&input, &[keys, values])
+    };
+    let keys: Vec<_> = (0..GROUPS).map(ScalarValue::Int64).collect();
+    let first = batch(keys.clone(), 1);
+    // The first driver fills this budget. Admitting the next one evicts it.
+    let probe = MemoryPool::new(8 << 20);
+    let mut sink = agg.fused_sink(&schema, probe.clone()).unwrap();
+    sink.ingest(first.clone(), None).unwrap();
+    let pool = MemoryPool::new(probe.reserved_bytes());
+    drop(sink);
+    assert_eq!(probe.reserved_bytes(), 0);
+
+    // Driver two fills the same table. Its next tile needs one new group,
+    // then revisits zero 63 times. The following tile cannot pack its NULL.
+    // Driver three finishes with a packed zero still resident.
+    let mut second = keys;
+    second.push(ScalarValue::Int64(GROUPS));
+    second.extend(std::iter::repeat_n(ScalarValue::Int64(0), 63));
+    second.extend([ScalarValue::Null(DataType::Int64), ScalarValue::Int64(0)]);
+    let inputs = vec![
+        first,
+        batch(second, 10),
+        batch(vec![ScalarValue::Int64(0)], 100),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let disk = Arc::new(goose_io::DiskSpillRuntime::new(dir.path()));
+    let config = goose_exec::ExecutionConfig::default().with_num_drivers(3);
+    let catalog = Default::default();
+    let ctx = goose_exec::ExecutionContext::local(&config, &catalog)
+        .with_memory_pool(pool.clone())
+        .with_spill_runtime(disk.clone());
+    let op = Arc::new(agg.as_ref().clone().with_memory_pool(Some(&pool)));
+    let output = op.fused_merge(inputs, &ctx).unwrap();
+    assert!(disk.bytes_spilled() > 0);
+    for row in goose_test_kit::fixtures::batches_to_rows(&output) {
+        let (count, sum) = expected.remove(&row[0]).expect("unique input key");
+        assert_eq!(
+            row[1..],
+            [ScalarValue::Int64(count), ScalarValue::Int64(sum)]
+        );
+    }
+    assert!(expected.is_empty());
+    drop((output, op, ctx));
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
 fn fused_agg_reports_expression_errors_before_charging_for_migration() {
     let schema =
         Schema::from_fields(["x", "other"].map(|name| Field::new(name, DataType::Int64, false)))

@@ -485,7 +485,7 @@ pub(crate) fn finalize_aggregate(
                     });
                     driver.migrate_packed(plan, &mode, &chunks, &check)?;
                     drop((chunks, mode, source));
-                    if plan.key_layout.is_some() {
+                    if plan.key_layout().is_some() {
                         grouped = Some(driver);
                     } else {
                         // Preserve driver order for global floating-point sums.

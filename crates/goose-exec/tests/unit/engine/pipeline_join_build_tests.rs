@@ -153,14 +153,17 @@ fn saturated_grace_drain_avoids_single_row_slicing_and_coalesces_frames() {
 #[test]
 fn aggregate_flush_releases_staging_and_latches_failed_fallback_writes() {
     let pool = MemoryPool::new(16 << 20);
-    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let schema = Arc::new(Schema::from_fields(
+        ["k", "h"].map(|name| Field::new(name, DataType::Int64, false)),
+    ));
     let output = Arc::new(Schema::new(vec![
         schema.fields[0].clone(),
+        schema.fields[1].clone(),
         Field::new("n", DataType::Int64, false),
     ]));
     let exec = Arc::new(
         HashAggExec::new(
-            vec![col("k")],
+            vec![col("k"), col("h")],
             &[count_star()],
             &schema,
             HashAggMode::Single,
@@ -183,7 +186,7 @@ fn aggregate_flush_releases_staging_and_latches_failed_fallback_writes() {
     };
     let mut sink = AggregateSink::ordinary(exec.clone(), Some(coordinator()), Some(pool.clone()));
     let key = Vector::new_constant(ScalarValue::Int64(42), 1);
-    let input = RowVector::new(schema.clone(), vec![key]).unwrap();
+    let input = RowVector::new(schema.clone(), vec![key.clone(), key]).unwrap();
     sink.ingest_ordinary(&input, None).unwrap();
     assert!(pool.reserved_bytes() > 0);
     sink.flush_memory(&|| Ok(())).unwrap();
@@ -192,9 +195,17 @@ fn aggregate_flush_releases_staging_and_latches_failed_fallback_writes() {
     drop(sink);
 
     // A NULL that cannot fit the packed key switches to ordinary aggregation.
-    let nullable = Schema::from_fields([schema.field(0).clone().with_nullable(true)]);
-    let null =
-        goose_test_kit::fixtures::row_batch(&nullable, &[vec![ScalarValue::Null(DataType::Int64)]]);
+    let nullable = Schema::from_fields([
+        schema.field(0).clone().with_nullable(true),
+        schema.field(1).clone(),
+    ]);
+    let null = goose_test_kit::fixtures::row_batch(
+        &nullable,
+        &[
+            vec![ScalarValue::Null(DataType::Int64)],
+            vec![ScalarValue::Int64(42)],
+        ],
+    );
     enum Fault {
         BeforeTransfer,
         AfterWrite,

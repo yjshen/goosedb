@@ -107,6 +107,27 @@ pub(crate) fn probe_entry<S: Copy>(
     }
 }
 
+/// Rebuild in group order so a packed table can undo a suffix in reverse.
+/// The dedicated NULL group has no slot. Key stores choose their hash and tag.
+pub(crate) fn group_index(
+    capacity: usize,
+    groups: usize,
+    null_group: Option<u32>,
+    key_and_tag: impl Fn(usize) -> (u64, u32),
+) -> Vec<u32> {
+    let mut slots = vec![EMPTY_SLOT; capacity];
+    for group in 0..groups {
+        if null_group == Some(group as u32) {
+            continue;
+        }
+        let (hash, tag) = key_and_tag(group);
+        let pos = probe_slot(&slots, hash, |id| id == EMPTY_SLOT);
+        debug_assert_eq!(tag & group as u32, 0);
+        slots[pos] = group as u32 | tag;
+    }
+    slots
+}
+
 /// Rebuild a sentinel table. Hosts accounting for the whole accumulator externally pass
 /// no reservation. Otherwise charge both arrays until the old one is released.
 pub fn grow_slots<S: Copy>(
@@ -372,17 +393,9 @@ impl<K: Copy + Eq + Default> OpenAddrTable<K> {
         let next_slots = next_capacity::<u32>(self.slots.len(), MIN_TABLE_SLOTS)
             .expect("slot capacity overflow");
         let next_max = max_groups_for_slots(next_slots);
-        let mut new_slots = vec![EMPTY_SLOT; next_slots];
-        let ng = self.num_groups as usize;
-        for gid in 0..ng {
-            if self.null_group == Some(gid as u32) {
-                continue;
-            }
-            let h = self.hashes[gid];
-            let pos = probe_slot(&new_slots, h, |id| id == EMPTY_SLOT);
-            new_slots[pos] = gid as u32;
-        }
-        self.slots = new_slots;
+        self.slots = group_index(next_slots, self.num_groups(), self.null_group, |gid| {
+            (self.hashes[gid], 0)
+        });
         self.keys.resize(next_max as usize, K::default());
         self.hashes.resize(next_max as usize, 0);
         self.max_groups = next_max;

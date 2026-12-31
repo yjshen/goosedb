@@ -69,6 +69,7 @@ use crate::operators::hash_agg::slot::ColumnarAccs;
 use crate::operators::hash_agg::slot::HashAggMode;
 use crate::primitives::open_addr::EMPTY_SLOT;
 use crate::primitives::open_addr::LoadFactor::SevenTenths;
+use crate::primitives::open_addr::group_index;
 use crate::primitives::open_addr::probe_entry;
 use crate::primitives::open_addr::probe_slot;
 
@@ -103,17 +104,6 @@ pub(crate) fn build_nulls_from_u8(nulls: &[u8], has_null: bool) -> Option<Bitmap
         bm.push(x == 0);
     }
     Some(bm.freeze())
-}
-
-fn null_group_bitmap(null_group: Option<u32>, start: usize, len: usize) -> Option<Bitmap> {
-    null_group
-        .map(|g| g as usize)
-        .filter(|g| (start..start + len).contains(g))
-        .map(|g| {
-            let mut bits = MutableBitmap::new_all_set(len);
-            bits.unset(g - start);
-            bits.freeze()
-        })
 }
 
 /// Slot entries hold `u32` group IDs and `u32::MAX` marks an empty slot, so one
@@ -293,17 +283,10 @@ impl<K: GroupKeyStore> AggHashTable<K> {
 
     fn rehash_to(&mut self, new_cap: usize) {
         self.rehash_count = self.rehash_count.saturating_add(1);
-        let mask = new_cap - 1;
-        let mut slots = vec![EMPTY_SLOT; new_cap];
-        for group in 0..self.num_groups {
-            if self.keys.null_group() == Some(group as u32) {
-                continue;
-            }
-            let key = Self::slot_key(self.keys.hash_at(&self.hashes, group));
-            let idx = probe_slot(&slots, key, |entry| entry == EMPTY_SLOT);
-            slots[idx] = group as u32 | Self::slot_bits(mask, key).1;
-        }
-        self.slots = slots;
+        self.slots = group_index(new_cap, self.num_groups, self.keys.null_group(), |gid| {
+            let key = Self::slot_key(self.keys.hash_at(&self.hashes, gid));
+            (key, Self::slot_bits(new_cap - 1, key).1)
+        });
     }
 
     #[inline(always)]

@@ -24,6 +24,7 @@ use super::PrimitiveMode;
 use super::emit_grouped_chunks;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
+use crate::operators::hash_agg::HashAggExec;
 use crate::primitives::lane_ir::LaneLowerer;
 use crate::primitives::lane_ir::LaneProgram;
 use crate::primitives::lane_ir::Reg;
@@ -39,6 +40,7 @@ use crate::spill_arbiter::CheckCancelled;
 /// Bound once for all partitions, including recursive repartitioning.
 pub(crate) struct PackedReplay<'a> {
     plan: &'a FusedAggPlan,
+    exec: &'a HashAggExec,
     program: LaneProgram,
     key: Reg,
     hash: Reg,
@@ -46,9 +48,9 @@ pub(crate) struct PackedReplay<'a> {
 }
 
 impl<'a> PackedReplay<'a> {
-    pub(crate) fn try_new(plan: &'a FusedAggPlan) -> Option<Self> {
+    pub(crate) fn try_new(plan: &'a FusedAggPlan, exec: &'a HashAggExec) -> Option<Self> {
         let layout = plan.key_layout.as_ref()?;
-        let mut lowerer = LaneLowerer::from_schema(plan.agg_exec.partial_state_schema());
+        let mut lowerer = LaneLowerer::from_schema(exec.partial_state_schema());
         let mut values = Vec::with_capacity(layout.fields.len());
         let mut non_null = Vec::new();
         for (index, field) in layout.fields.iter().enumerate() {
@@ -65,6 +67,7 @@ impl<'a> PackedReplay<'a> {
         let (key, hash) = lowerer.emit_key_pack_and_hash(layout, &values)?;
         Some(Self {
             plan,
+            exec,
             program: lowerer.finish(),
             key,
             hash,
@@ -190,7 +193,7 @@ impl PackedPartition<'_> {
         emit: &mut dyn FnMut(RowVector) -> exn::Result<(), ExecError>,
     ) -> exn::Result<(), ExecError> {
         let plan = self.replay.plan;
-        let output = GroupedOutput::Final(batch_size);
+        let output = GroupedOutput::Final(self.replay.exec, batch_size);
         match *self.inner.into_mode() {
             PrimitiveMode::Grouped64 { table, accs } => {
                 emit_grouped_chunks(&table, &accs, plan, output, check, emit)

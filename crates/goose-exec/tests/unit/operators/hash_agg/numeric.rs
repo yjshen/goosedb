@@ -23,7 +23,7 @@ use goose_exec::test_utils::operators::hash_agg::numeric::SUM_VALID;
 use goose_exec::test_utils::operators::hash_agg::numeric::*;
 use goose_exec::test_utils::operators::hash_agg::slot::AggSpec;
 use goose_exec::test_utils::operators::hash_agg::slot::DecimalAverage;
-use goose_exec::test_utils::primitives::FusedDriverOutcome;
+use goose_exec::test_utils::primitives::AggregateOutcome;
 use goose_exec::test_utils::primitives::lane_ir::LaneInst;
 use goose_exec::test_utils::primitives::lane_ir::TileRegisterFile;
 use goose_exec::test_utils::primitives::lane_ir::aggregate_plan;
@@ -998,7 +998,7 @@ fn aggregate_filter_distinguishes_narrowed_masks_from_scalar_truth() {
                 // Replay could hide a spurious error in the second tile.
                 assert!(matches!(
                     sink.finish().unwrap(),
-                    FusedDriverOutcome::Primitive(..)
+                    AggregateOutcome::Primitive(..)
                 ));
                 let ordinary = agg.finalize_parallel(vec![state], 1, 1024).unwrap();
                 let fused = agg.fused_merge(vec![batch.clone()], &ctx).unwrap();
@@ -1113,7 +1113,7 @@ fn aggregate_filters_share_values_without_removing_groups() {
             let mut sink = agg.fused_sink(&schema, pool.clone()).unwrap();
             sink.ingest(batch.clone(), None).unwrap();
             assert_eq!(
-                matches!(sink.finish().unwrap(), FusedDriverOutcome::Fallback(..)),
+                matches!(sink.finish().unwrap(), AggregateOutcome::Ordinary(..)),
                 grouped && replay
             );
             assert_eq!(pool.reserved_bytes(), 0);
@@ -1718,7 +1718,7 @@ fn packed_groups_resume_after_writing_the_committed_prefix() {
     sink.ingest(input(65, true), None).unwrap();
     assert!(matches!(
         sink.finish().unwrap(),
-        FusedDriverOutcome::Primitive(..)
+        AggregateOutcome::Primitive(..)
     ));
     drop(spill);
     assert_eq!(pool.reserved_bytes(), 0);
@@ -1775,10 +1775,7 @@ fn split_spill_tile_preserves_the_second_half_of_the_validity_bitmap() {
     assert!(spill.has_spilled());
     drop(held);
     sink.flush_memory(&|| Ok(())).unwrap();
-    assert!(matches!(
-        sink.finish().unwrap(),
-        FusedDriverOutcome::Evicted
-    ));
+    assert!(matches!(sink.finish().unwrap(), AggregateOutcome::Evicted));
     let output = spill
         .finalize(Vec::new(), None, Some(pool.clone()), None, None)
         .unwrap();

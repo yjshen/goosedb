@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Per-driver fused aggregate sink lifecycle and generic multi-driver table merge / emission.
+//! Finalize aggregate drivers through ordinary states, packed tables, or spill replay.
 
 use std::sync::Arc;
 
@@ -20,11 +20,14 @@ use goose_ir::ErrorCode;
 #[cfg(feature = "test-utils")]
 use goose_ir::Schema;
 use goose_vector::RowVector;
-use parking_lot::Mutex;
 
 use crate::engine::ExecutionContext;
+use crate::engine::grouping::sink::AggregateOutcome;
+#[cfg(feature = "test-utils")]
+use crate::engine::grouping::sink::AggregateSink;
 use crate::engine::grouping::standard::finalize_standard_grouping_states;
 use crate::error::ExecError;
+#[cfg(feature = "test-utils")]
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::operators::hash_agg::DriverAggState;
@@ -39,8 +42,6 @@ use crate::primitives::open_addr::OpenAddrTable;
 use crate::primitives::open_addr::ProbeInput;
 use crate::primitives::open_addr::max_groups_for_slots;
 use crate::primitives::open_addr::next_capacity;
-use crate::primitives::pipeline::DriverStateKind;
-use crate::primitives::pipeline::FusedAggDriver;
 use crate::primitives::pipeline::FusedAggPlan;
 use crate::primitives::pipeline::GroupedOutput;
 use crate::primitives::pipeline::PackedReplay;
@@ -50,25 +51,8 @@ use crate::primitives::pipeline::emit_grouped_chunks;
 use crate::primitives::radix_scatter::LEVEL1_FANOUT;
 use crate::primitives::scatter_agg::PrimitiveAccTable;
 use crate::primitives::scatter_agg::probe_groups;
-use crate::spill_arbiter::CheckCancelled;
-use crate::spill_arbiter::SpillRegistration;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::SpillableBatchBuffer;
-
-/// Per-driver sink variant wired into `DriverSink::FusedPrimitives`.
-pub enum FusedAggSink {
-    // Pipeline sink construction is infallible. Report admission failure even on empty input.
-    Failed(ExecError),
-    Local(Box<FusedAggDriver>),
-    Spillable(Arc<Mutex<FusedAggDriver>>, SpillRegistration),
-}
-
-/// Finished per-driver outcome passed from pipeline execution to finalization.
-pub enum FusedDriverOutcome {
-    Primitive(Box<PrimitiveMode>, MemoryReservation),
-    Evicted,
-    Fallback(Box<DriverAggState>, MemoryReservation),
-}
 
 #[cfg(feature = "test-utils")]
 impl HashAggExec {
@@ -76,7 +60,7 @@ impl HashAggExec {
         self: &Arc<Self>,
         input: &Schema,
         pool: Arc<MemoryPool>,
-    ) -> Option<FusedAggSink> {
+    ) -> Option<AggregateSink> {
         self.fused_sink_with_spill(input, None, pool)
     }
 
@@ -85,12 +69,16 @@ impl HashAggExec {
         input: &Schema,
         spill: Option<Arc<AggSpillCoordinator>>,
         pool: Arc<MemoryPool>,
-    ) -> Option<FusedAggSink> {
+    ) -> Option<AggregateSink> {
         let host = MemoryPool::resolve_host(Some(&pool));
         let plan = FusedAggPlan::try_compile(self, input, &mut Vec::new(), 0, host)?;
-        Some(FusedAggSink::new(plan, spill, Some(pool), &|| {
-            crate::operators::hash_agg::spill::check_cancelled(None, None)
-        }))
+        Some(AggregateSink::new(
+            Arc::clone(self),
+            spill,
+            Some(plan),
+            Some(pool),
+            &|| crate::operators::hash_agg::spill::check_cancelled(None, None),
+        ))
     }
 
     /// Aggregates each element of `inputs` in a driver of its own and merges the drivers.
@@ -114,9 +102,10 @@ impl HashAggExec {
         });
         let mut sinks = Vec::with_capacity(drivers);
         for input in inputs {
-            let mut sink = FusedAggSink::new(
-                Arc::clone(&plan),
+            let mut sink = AggregateSink::new(
+                Arc::clone(self),
                 spill.clone(),
+                Some(Arc::clone(&plan)),
                 ctx.memory_pool.clone(),
                 &|| ctx.check_cancelled(),
             );
@@ -125,103 +114,10 @@ impl HashAggExec {
         }
         let outcomes = sinks
             .into_iter()
-            .map(FusedAggSink::finish)
+            .map(AggregateSink::finish)
             .collect::<Result<_, _>>()?;
-        let merged = finalize_fused_primitives(&plan, spill.as_ref(), outcomes, false, ctx)?;
+        let merged = finalize_aggregate(self, Some(&plan), spill.as_ref(), outcomes, false, ctx)?;
         std::iter::from_fn(|| merged.next_batch().transpose()).collect()
-    }
-}
-
-impl FusedAggSink {
-    pub fn new(
-        plan: Arc<FusedAggPlan>,
-        spill: Option<Arc<AggSpillCoordinator>>,
-        pool: Option<Arc<MemoryPool>>,
-        check: CheckCancelled<'_>,
-    ) -> Self {
-        let arbiter = spill.as_ref().and(pool.as_ref()).map(|p| &p.spill_arbiter);
-        let driver = match FusedAggDriver::new(plan, spill, pool.clone(), check) {
-            Ok(driver) => driver,
-            Err(err) => return Self::Failed((*err).clone()),
-        };
-        match arbiter {
-            Some(arbiter) => {
-                let state = Arc::new(Mutex::new(driver));
-                let registration = arbiter.register(&state);
-                Self::Spillable(state, registration)
-            }
-            None => Self::Local(Box::new(driver)),
-        }
-    }
-
-    #[cfg(feature = "test-utils")]
-    pub fn ingest(
-        &mut self,
-        batch: RowVector,
-        flow_bytes: Option<u64>,
-    ) -> exn::Result<(), ExecError> {
-        self.ingest_with_cancel(batch, flow_bytes, &|| {
-            crate::operators::hash_agg::spill::check_cancelled(None, None)
-        })
-    }
-
-    pub(crate) fn ingest_with_cancel(
-        &mut self,
-        batch: RowVector,
-        flow_bytes: Option<u64>,
-        check: CheckCancelled<'_>,
-    ) -> exn::Result<(), ExecError> {
-        match self {
-            Self::Failed(err) => Err(err.clone().into()),
-            Self::Local(d) => d.ingest(batch, flow_bytes, check),
-            Self::Spillable(d, _) => d.lock().ingest(batch, flow_bytes, check),
-        }
-    }
-
-    pub fn flush_memory(&mut self, check: CheckCancelled<'_>) -> exn::Result<(), ExecError> {
-        match self {
-            Self::Failed(err) => Err(err.clone().into()),
-            Self::Local(d) => d.check_poison(),
-            Self::Spillable(d, _) => {
-                let mut driver = d.lock();
-                driver.check_poison()?;
-                if matches!(&driver.state, DriverStateKind::Primitive(inner) if inner.mode.has_groups())
-                {
-                    driver.evict(check, None)?;
-                }
-                if let DriverStateKind::Fallback(ordinary) = &mut driver.state {
-                    ordinary.flush_memory()?;
-                }
-                Ok(())
-            }
-        }
-    }
-
-    pub fn finish(self) -> exn::Result<FusedDriverOutcome, ExecError> {
-        let driver = match self {
-            Self::Failed(err) => return Err(err.into()),
-            Self::Local(d) => *d,
-            Self::Spillable(d, registration) => {
-                drop(registration);
-                Arc::into_inner(d)
-                    .ok_or_else(|| {
-                        ExecError::internal("Fused aggregate driver still referenced after detach")
-                    })?
-                    .into_inner()
-            }
-        };
-        match driver.state {
-            DriverStateKind::Evicted => Ok(FusedDriverOutcome::Evicted),
-            DriverStateKind::Failed(err) => Err(err.into()),
-            DriverStateKind::Primitive(inner) => Ok(FusedDriverOutcome::Primitive(
-                inner.into_mode(),
-                driver.reservation,
-            )),
-            DriverStateKind::Fallback(ordinary) => {
-                let (state, res) = ordinary.finish()?;
-                Ok(FusedDriverOutcome::Fallback(Box::new(state), res))
-            }
-        }
     }
 }
 
@@ -271,7 +167,7 @@ fn finalize_packed_spill(
     spill: &AggSpillCoordinator,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<BatchStream, ExecError> {
-    let packed = PackedReplay::try_new(plan);
+    let packed = PackedReplay::try_new(plan, &spill.exec);
     spill.finalize_spilled(
         Vec::new(),
         None,
@@ -283,14 +179,14 @@ fn finalize_packed_spill(
 }
 
 fn spill_grouped_tables<K: PackedKey>(
-    plan: &Arc<FusedAggPlan>,
-    spill: &Arc<AggSpillCoordinator>,
+    plan: &FusedAggPlan,
+    spill: &AggSpillCoordinator,
     tables: impl IntoIterator<Item = ChargedTable<K>>,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<GroupedMergeResult, ExecError> {
     for (mut table, accs, mut charge) in tables {
         table.release_index(&mut charge);
-        let chunks = PartialChunks::new(plan, &charge, table.num_groups())?;
+        let chunks = PartialChunks::new(&spill.exec, &charge, table.num_groups())?;
         let mut hash_buf = Vec::new();
         emit_grouped_chunks(
             &table,
@@ -304,7 +200,7 @@ fn spill_grouped_tables<K: PackedKey>(
     }
     spill.flush_staged()?;
     let stream = finalize_packed_spill(plan, spill, ctx)?;
-    Ok(GroupedMergeResult::FallbackStream(stream))
+    Ok(GroupedMergeResult::Spilled(stream))
 }
 
 fn merge_bucket_batched<K: PackedKey>(
@@ -350,7 +246,7 @@ fn merge_bucket_batched<K: PackedKey>(
 
 enum GroupedMergeResult {
     Batches(Vec<RowVector>),
-    FallbackStream(BatchStream),
+    Spilled(BatchStream),
 }
 
 fn merge_slots(mut slots: usize, groups: usize) -> exn::Result<usize, ExecError> {
@@ -367,12 +263,12 @@ fn merge_grouped_partitions<K: PackedKey>(
     tables: &[ChargedTable<K>],
     total_groups: usize,
     plan: &FusedAggPlan,
-    batch_size: usize,
+    exec: &HashAggExec,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<Vec<RowVector>, ExecError> {
     let num_drivers = ctx.config.num_drivers;
     // Aim for a local L2-sized table without subdividing below an output batch.
-    let target = plan.agg_exec.local_spill_threshold.max(batch_size);
+    let target = exec.local_spill_threshold.max(ctx.config.batch_size.max(1));
     let num_parts = (total_groups / target)
         .max(num_drivers)
         .min(LEVEL1_FANOUT)
@@ -437,7 +333,7 @@ fn merge_grouped_partitions<K: PackedKey>(
                 merge_res.bytes(),
                 merged_t.approx_memory_bytes() + merged_a.approx_memory_bytes(),
             );
-            emit_grouped_batches(&merged_t, &merged_a, plan, batch_size, ctx)
+            emit_grouped_batches(&merged_t, &merged_a, plan, exec, ctx)
         },
     );
     // A denial in one partition must not hide a SQL error in another.
@@ -455,16 +351,16 @@ fn merge_grouped_partitions<K: PackedKey>(
 
 fn finalize_grouped_tables<K: PackedKey>(
     mut tables: Vec<ChargedTable<K>>,
-    plan: &Arc<FusedAggPlan>,
+    plan: &FusedAggPlan,
+    exec: &HashAggExec,
     spill_coord: Option<&Arc<AggSpillCoordinator>>,
-    batch_size: usize,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<GroupedMergeResult, ExecError> {
     let total_groups: usize = tables.iter().map(|(t, _, _)| t.num_groups()).sum();
     let num_drivers = ctx.config.num_drivers.max(1);
 
     if tables.len() > 1 && num_drivers > 1 && total_groups > 8_192 {
-        match merge_grouped_partitions(&tables, total_groups, plan, batch_size, ctx) {
+        match merge_grouped_partitions(&tables, total_groups, plan, exec, ctx) {
             Ok(batches) => return Ok(GroupedMergeResult::Batches(batches)),
             Err(err) if err.code != ErrorCode::MemoryLimitExceeded => return Err(err),
             Err(_) => {
@@ -560,33 +456,46 @@ fn finalize_grouped_tables<K: PackedKey>(
         dst_res.flush_slack();
     }
     Ok(GroupedMergeResult::Batches(emit_grouped_batches(
-        &dst_t, &dst_a, plan, batch_size, ctx,
+        &dst_t, &dst_a, plan, exec, ctx,
     )?))
 }
 
-/// Finalizes all driver outcomes from a `FusedPrimitives` pipeline run into a `BatchStream`.
-pub(crate) fn finalize_fused_primitives(
-    plan: &Arc<FusedAggPlan>,
+/// Use packed finalization only for drivers that share a compiled key and state layout.
+pub(crate) fn finalize_aggregate(
+    exec: &Arc<HashAggExec>,
+    lanes: Option<&FusedAggPlan>,
     spill_coord: Option<&Arc<AggSpillCoordinator>>,
-    outcomes: Vec<FusedDriverOutcome>,
+    outcomes: Vec<AggregateOutcome>,
     nonowner_global: bool,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<BatchStream, ExecError> {
-    let any_fallback = outcomes
+    let Some(plan) = lanes else {
+        return finalize_standard_grouping_states(
+            exec,
+            spill_coord,
+            outcomes
+                .into_iter()
+                .map(AggregateOutcome::into_ordinary)
+                .collect(),
+            nonowner_global,
+            ctx,
+        );
+    };
+    let any_ordinary = outcomes
         .iter()
-        .any(|o| matches!(o, FusedDriverOutcome::Fallback(..)));
+        .any(|o| matches!(o, AggregateOutcome::Ordinary(..)));
     // An evicted driver may have resumed and finished in packed state.
     // Finalize its committed prefix even when no table remains in memory.
     let spilled = spill_coord.filter(|spill| spill.has_spilled());
-    if any_fallback || spilled.is_some() {
+    if any_ordinary || spilled.is_some() {
         let mut pairs = Vec::with_capacity(outcomes.len());
         for outcome in outcomes {
             match outcome {
-                FusedDriverOutcome::Evicted => debug_assert!(spilled.is_some()),
-                FusedDriverOutcome::Fallback(st, res) => pairs.push((*st, res)),
-                FusedDriverOutcome::Primitive(mut mode, mut source) => {
+                AggregateOutcome::Evicted => debug_assert!(spilled.is_some()),
+                AggregateOutcome::Ordinary(st, res) => pairs.push((*st, res)),
+                AggregateOutcome::Primitive(mut mode, mut source) => {
                     mode.release_index(&mut source);
-                    let chunks = PartialChunks::new(plan, &source, mode.num_groups())?;
+                    let chunks = PartialChunks::new(exec, &source, mode.num_groups())?;
                     if let Some(spill) = spilled {
                         let mut hashes = Vec::new();
                         mode.for_each_partial_chunk(
@@ -599,14 +508,14 @@ pub(crate) fn finalize_fused_primitives(
                         continue;
                     }
                     let mut res = MemoryReservation::new(source.pool().cloned(), "HashAggExec");
-                    let mut st = plan.agg_exec.new_driver_state();
+                    let mut st = exec.new_driver_state();
                     mode.for_each_partial_chunk(
                         plan,
                         &chunks,
                         &|| ctx.check_cancelled(),
                         |chunk| {
                             ingest_partial_chunk_with_spill(
-                                &plan.agg_exec,
+                                exec,
                                 spill_coord,
                                 &mut st,
                                 &mut res,
@@ -620,70 +529,56 @@ pub(crate) fn finalize_fused_primitives(
                 }
             }
         }
-        if !any_fallback && let Some(spill) = spilled {
+        if !any_ordinary && let Some(spill) = spilled {
             return finalize_packed_spill(plan, spill, ctx);
         }
-        return finalize_standard_grouping_states(
-            &plan.agg_exec,
-            spill_coord,
-            pairs,
-            nonowner_global,
-            ctx,
-        );
+        return finalize_standard_grouping_states(exec, spill_coord, pairs, nonowner_global, ctx);
     }
 
     let t0_ns = plan.host.monotonic_ns();
-    let mut drivers = Vec::with_capacity(outcomes.len());
-    let mut reservations = Vec::with_capacity(outcomes.len());
-    for outcome in outcomes {
-        if let FusedDriverOutcome::Primitive(mode, res) = outcome {
-            drivers.push(mode);
-            reservations.push(res);
-        }
-    }
-
-    let batch_size = ctx.config.batch_size.max(1);
-    let output_schema = Arc::clone(&plan.agg_exec.output_schema);
+    let driver_count = outcomes.len();
+    let drivers = outcomes.into_iter().filter_map(|outcome| match outcome {
+        AggregateOutcome::Primitive(mode, charge) => Some((*mode, charge)),
+        AggregateOutcome::Evicted | AggregateOutcome::Ordinary(..) => None,
+    });
     let mut out_batches: Vec<RowVector> = Vec::new();
 
     if let Some(layout) = &plan.key_layout {
         let merged = match layout.width() {
             PackedKeyWidth::U64 => {
                 let tables = drivers
-                    .into_iter()
-                    .zip(reservations)
-                    .filter_map(|(d, res)| match *d {
+                    .filter_map(|(mode, res)| match mode {
                         PrimitiveMode::Grouped64 { table, accs } if table.num_groups() > 0 => {
                             Some((table, accs, res))
                         }
                         _ => None,
                     })
                     .collect();
-                finalize_grouped_tables(tables, plan, spill_coord, batch_size, ctx)?
+                finalize_grouped_tables(tables, plan, exec, spill_coord, ctx)?
             }
             PackedKeyWidth::W128 => {
                 let tables = drivers
-                    .into_iter()
-                    .zip(reservations)
-                    .filter_map(|(d, res)| match *d {
+                    .filter_map(|(mode, res)| match mode {
                         PrimitiveMode::Grouped128 { table, accs } if table.num_groups() > 0 => {
                             Some((table, accs, res))
                         }
                         _ => None,
                     })
                     .collect();
-                finalize_grouped_tables(tables, plan, spill_coord, batch_size, ctx)?
+                finalize_grouped_tables(tables, plan, exec, spill_coord, ctx)?
             }
         };
         match merged {
             GroupedMergeResult::Batches(batches) => out_batches = batches,
-            GroupedMergeResult::FallbackStream(stream) => return Ok(stream),
+            GroupedMergeResult::Spilled(stream) => return Ok(stream),
         }
     } else {
-        // Global aggregation finalization.
+        // Global output still owns the merged accumulators until emission.
+        let mut reservations = Vec::with_capacity(driver_count);
         let mut merged_accs: Option<PrimitiveAccTable> = None;
-        for d in drivers {
-            if let PrimitiveMode::Global { accs, has_rows } = *d
+        for (mode, charge) in drivers {
+            reservations.push(charge);
+            if let PrimitiveMode::Global { accs, has_rows } = mode
                 && has_rows
             {
                 match &mut merged_accs {
@@ -693,36 +588,30 @@ pub(crate) fn finalize_fused_primitives(
             }
         }
         ctx.check_cancelled()?;
-        if let Some(accs) = merged_accs {
-            let mut cols = Vec::with_capacity(output_schema.len());
-            for (col, spec) in accs.cols.iter().zip(plan.agg_exec.agg_specs.iter()) {
-                cols.extend(col.emit_slice(0, 1, spec, plan.agg_exec.mode.clone())?);
-            }
-            let batch = RowVector::new_with_rows(Arc::clone(&output_schema), cols, 1)
-                .map_err(ExecError::from_vector)?;
-            out_batches.push(batch);
-        } else if !nonowner_global {
+        if merged_accs.is_none() && !nonowner_global {
             let mut empty_accs = PrimitiveAccTable::new(&plan.agg_specs, 1);
             empty_accs.resize_groups(1);
-            let mut cols = Vec::with_capacity(output_schema.len());
-            for (col, spec) in empty_accs.cols.iter().zip(plan.agg_exec.agg_specs.iter()) {
-                cols.extend(col.emit_slice(0, 1, spec, plan.agg_exec.mode.clone())?);
+            merged_accs = Some(empty_accs);
+        }
+        if let Some(accs) = merged_accs {
+            let mut cols = Vec::with_capacity(exec.output_schema.len());
+            for (col, spec) in accs.cols.iter().zip(exec.agg_specs.iter()) {
+                cols.extend(col.emit_slice(0, 1, spec, exec.mode.clone())?);
             }
-            let batch = RowVector::new_with_rows(Arc::clone(&output_schema), cols, 1)
+            let batch = RowVector::new_with_rows(Arc::clone(&exec.output_schema), cols, 1)
                 .map_err(ExecError::from_vector)?;
             out_batches.push(batch);
         }
         drop(reservations);
     }
 
-    plan.agg_exec
-        .metrics
+    exec.metrics
         .add_wall_ns(plan.host.monotonic_ns().saturating_sub(t0_ns));
 
     let mut buffer = SpillableBatchBuffer::new(
         ctx.memory_pool.clone(),
         ctx.spill_runtime.clone(),
-        Arc::clone(&plan.agg_exec.metrics),
+        Arc::clone(&exec.metrics),
         "FusedPrimitivesOutput",
     );
     // A failed partition can discard earlier batches and replay all the original tables.
@@ -731,7 +620,7 @@ pub(crate) fn finalize_fused_primitives(
         .then(|| out_batches.iter().map(|b| b.decoded_bytes() as u64).sum());
     buffer.extend(out_batches)?;
     let stream = buffer.finish()?;
-    let metrics = &plan.agg_exec.metrics;
+    let metrics = &exec.metrics;
     metrics.add_rows_out(stream.num_rows() as u64);
     metrics.add_batches_out(stream.num_batches() as u64);
     if let Some(bytes) = output_bytes {
@@ -744,7 +633,7 @@ fn emit_grouped_batches<K: PackedKey>(
     table: &OpenAddrTable<K>,
     accs: &PrimitiveAccTable,
     plan: &FusedAggPlan,
-    batch_size: usize,
+    exec: &HashAggExec,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<Vec<RowVector>, ExecError> {
     let mut out = Vec::new();
@@ -752,7 +641,7 @@ fn emit_grouped_batches<K: PackedKey>(
         table,
         accs,
         plan,
-        GroupedOutput::Final(batch_size),
+        GroupedOutput::Final(exec, ctx.config.batch_size.max(1)),
         &|| ctx.check_cancelled(),
         &mut |batch| {
             out.push(batch);

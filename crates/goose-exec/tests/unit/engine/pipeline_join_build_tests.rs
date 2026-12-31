@@ -179,12 +179,12 @@ fn aggregate_flush_releases_staging_and_latches_failed_fallback_writes() {
         Some(&pool),
         1,
     ));
-    let mut sink = AggregateSink::new(exec.clone(), Some(spill.clone()), Some(pool.clone()));
+    let mut sink = AggregateSink::ordinary(exec.clone(), Some(spill.clone()), Some(pool.clone()));
     let key = Vector::new_constant(ScalarValue::Int64(42), 1);
     let input = RowVector::new(schema.clone(), vec![key]).unwrap();
-    sink.ingest(&input, None).unwrap();
+    sink.ingest_ordinary(&input, None).unwrap();
     assert!(pool.reserved_bytes() > 0);
-    sink.flush_memory().unwrap();
+    sink.flush_memory(&|| Ok(())).unwrap();
     assert!(runtime.files_created() > 0);
     assert_eq!(pool.reserved_bytes(), 0);
     drop(sink);

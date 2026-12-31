@@ -46,17 +46,19 @@ fn is_agg_skew_decomposable_single(expr: &goose_ir::Expr, in_schema: &goose_ir::
         && !spec.func.is_holistic()
         && matches!(
             spec.func,
-            goose_ir::AggFunc::Count
-                | goose_ir::AggFunc::Sum
-                | goose_ir::AggFunc::Avg
-                | goose_ir::AggFunc::Min
-                | goose_ir::AggFunc::Max
-                | goose_ir::AggFunc::AnyValue
-                | goose_ir::AggFunc::BitAndAgg
-                | goose_ir::AggFunc::BitOrAgg
-                | goose_ir::AggFunc::BitXorAgg
-                | goose_ir::AggFunc::BoolAnd
-                | goose_ir::AggFunc::BoolOr
+            goose_ir::AggregateFunctionRef::Builtin(
+                goose_ir::AggFunc::Count
+                    | goose_ir::AggFunc::Sum
+                    | goose_ir::AggFunc::Avg
+                    | goose_ir::AggFunc::Min
+                    | goose_ir::AggFunc::Max
+                    | goose_ir::AggFunc::AnyValue
+                    | goose_ir::AggFunc::BitAndAgg
+                    | goose_ir::AggFunc::BitOrAgg
+                    | goose_ir::AggFunc::BitXorAgg
+                    | goose_ir::AggFunc::BoolAnd
+                    | goose_ir::AggFunc::BoolOr
+            )
         )
 }
 
@@ -86,16 +88,18 @@ fn is_agg_skew_mergeable_final(
         && &spec.input_type == out_dt
         && matches!(
             spec.func,
-            goose_ir::AggFunc::Count
-                | goose_ir::AggFunc::Sum
-                | goose_ir::AggFunc::Min
-                | goose_ir::AggFunc::Max
-                | goose_ir::AggFunc::AnyValue
-                | goose_ir::AggFunc::BitAndAgg
-                | goose_ir::AggFunc::BitOrAgg
-                | goose_ir::AggFunc::BitXorAgg
-                | goose_ir::AggFunc::BoolAnd
-                | goose_ir::AggFunc::BoolOr
+            goose_ir::AggregateFunctionRef::Builtin(
+                goose_ir::AggFunc::Count
+                    | goose_ir::AggFunc::Sum
+                    | goose_ir::AggFunc::Min
+                    | goose_ir::AggFunc::Max
+                    | goose_ir::AggFunc::AnyValue
+                    | goose_ir::AggFunc::BitAndAgg
+                    | goose_ir::AggFunc::BitOrAgg
+                    | goose_ir::AggFunc::BitXorAgg
+                    | goose_ir::AggFunc::BoolAnd
+                    | goose_ir::AggFunc::BoolOr
+            )
         )
 }
 

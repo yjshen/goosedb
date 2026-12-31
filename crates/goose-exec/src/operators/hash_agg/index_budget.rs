@@ -143,6 +143,24 @@ fn admit_table<K: GroupKeyStore>(
         };
         product.saturating_mul(domain).min(rows)
     });
+    let external = tables
+        .first()
+        .map_or(0, |table| table.accs.external_group_bytes());
+    // A refusal must precede any mutation. Under pressure count unique misses,
+    // including the separate NULL bucket, before reserving the driver growth.
+    if external != 0 {
+        let upper = count.saturating_mul(external);
+        if charge.try_grow(upper).is_err() {
+            let all = SelectivityVector::all(batch.num_rows);
+            let selected = batch.selection.as_ref().unwrap_or(&all);
+            let tables = match state {
+                AdaptiveState::Local { table, .. } => std::slice::from_mut(table),
+                AdaptiveState::Partitioned { partitions, .. } => partitions.as_mut_slice(),
+            };
+            admit_selected(tables, columns, selected, count, charge, external)?;
+            return Ok(None);
+        }
+    }
     let mut peak = 0usize;
     for table in tables {
         if table.needs_slots(count) {
@@ -182,7 +200,7 @@ fn admit_table<K: GroupKeyStore>(
         AdaptiveState::Local { table, .. } => std::slice::from_mut(table),
         AdaptiveState::Partitioned { partitions, .. } => partitions.as_mut_slice(),
     };
-    admit_selected(tables, columns, selected, count, charge)?;
+    admit_selected(tables, columns, selected, count, charge, 0)?;
     Ok(None)
 }
 
@@ -194,8 +212,10 @@ fn admit_selected<K: GroupKeyStore>(
     selected: &SelectivityVector,
     upper: usize,
     retained: &mut MemoryReservation,
+    external: usize,
 ) -> exn::Result<(), ExecError> {
     const COUNTERS: usize = 64;
+    let mut growth = 0usize;
     let mask = tables.len() - 1;
     let static_layout = tables.first().and_then(|t| t.keys.static_packed_layout());
     for (block, tables) in tables.chunks_mut(COUNTERS).enumerate() {
@@ -207,6 +227,9 @@ fn admit_selected<K: GroupKeyStore>(
             let mut misses: Vec<(u64, usize)> = Vec::new();
             for row in selected.iter_selected() {
                 if K::SEPARATE_NULL && columns[0].is_null(row) {
+                    if first == 0 && tables[0].keys.null_group().is_none() {
+                        growth = external;
+                    }
                     continue;
                 }
                 let hash = match static_layout.as_ref() {
@@ -217,7 +240,7 @@ fn admit_selected<K: GroupKeyStore>(
                 let Some(table) = part.checked_sub(first).and_then(|i| tables.get(i)) else {
                     continue;
                 };
-                if !table.needs_slots(upper)
+                if (external == 0 && !table.needs_slots(upper))
                     || table.contains_key(hash, |gid| table.keys.equals_input(gid, columns, row))
                 {
                     continue;
@@ -248,10 +271,11 @@ fn admit_selected<K: GroupKeyStore>(
             }
         }
         for (table, count) in tables.iter_mut().zip(additional) {
+            growth = growth.saturating_add(external.saturating_mul(count));
             table.admit_groups(count, retained)?;
         }
     }
-    Ok(())
+    retained.try_grow(growth)
 }
 
 fn same_input(column: &Vector, a: usize, b: usize) -> bool {

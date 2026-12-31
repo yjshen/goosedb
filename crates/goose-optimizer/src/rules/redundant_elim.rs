@@ -342,9 +342,9 @@ fn sort_may_be_covered_or_redundant(
             !matches!(
                 agg,
                 Expr::Aggregate {
-                    func: goose_ir::AggFunc::Count
-                        | goose_ir::AggFunc::Min
-                        | goose_ir::AggFunc::Max,
+                    func: goose_ir::AggregateFunctionRef::Builtin(
+                        goose_ir::AggFunc::Count | goose_ir::AggFunc::Min | goose_ir::AggFunc::Max
+                    ),
                     ..
                 }
             )

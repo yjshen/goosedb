@@ -866,9 +866,10 @@ impl Coordinator {
                     job_id,
                     worker_addrs,
                     worker_addrs.len(),
-                    |_, addr| match send_rpc(
+                    |_, addr| {
+                        match send_rpc(
                         addr,
-                        &crate::distributed::cluster::scan_credit::CreditJob::open_message(
+                        &crate::distributed::cluster::scan_credit::CreditJob::open_with_requirements(
                             job_id,
                             credit_server.as_ref(),
                             addr,
@@ -882,6 +883,7 @@ impl Coordinator {
                             Ok(())
                         }
                         _ => Err(DistributedError::transport("Unexpected OpenJob response")),
+                    }
                     },
                 );
                 let open_job_ns = open_job_t0.elapsed().as_nanos() as u64;
@@ -893,7 +895,7 @@ impl Coordinator {
                     worker_addrs,
                     membership.filter(|_| !fixed),
                 )
-                .with_required_udfs(required_udfs);
+                .with_requirements(required_udfs);
                 let output_started = Arc::new(AtomicBool::new(false));
                 let guarded_output = output.map(|sink| {
                     let started = output_started.clone();

@@ -27,13 +27,16 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::UserErrorDetail;
 use goose_ir::Volatility;
+use goose_plan::ExpectedField;
 use goose_plan::ExprId;
 use goose_plan::ExprNode;
 use goose_plan::NodeId;
 use goose_plan::PLAN_PROTOCOL_VERSION;
+use goose_plan::PlanAggExpr;
 use goose_plan::PlanBinaryOp;
 use goose_plan::PlanEnvelope;
 use goose_plan::PlanField;
+use goose_plan::PlanGroupExpr;
 use goose_plan::PlanLiteral;
 use goose_plan::PlanNode;
 use goose_plan::PlanOptions;
@@ -42,6 +45,7 @@ use goose_plan::PlanType;
 use goose_plan::ProjectItem;
 use goose_plan::ScanBinding;
 use goose_vector::RowVector;
+use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
 /// Test UDF simulating `spark.raise_error(x)`: raises non-try-recoverable `ErrorCode::UserError`
@@ -683,4 +687,806 @@ fn embedded_structured_user_error_try_and_guard_dominance() {
     };
     let mut stream = session.execute_plan(&and_guarded).unwrap();
     assert_eq!(collect_i64_col(&mut stream), Vec::<Option<i64>>::new());
+}
+
+/// Latching i64 sum UDAF: accumulates `(sum, has_val, overflowed)` across `update_batch` and
+/// `merge_batch` without failing early, exports state via `emit_state` (including on spill),
+/// and only checks the overflow latch in `evaluate`:
+/// - `payload = [1]` (strict): raises structured `ARITHMETIC_OVERFLOW` `UserErrorDetail`
+/// - `payload = [0]` (try): returns `NULL` for overflowed groups
+struct LatchSumUdaf;
+
+impl AggregateUdf for LatchSumUdaf {
+    fn id(&self) -> FunctionId {
+        FunctionId::new("spark", "LATCH_SUM", 1)
+    }
+
+    fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+        if req.argument_types.len() == 1
+            && matches!(
+                req.argument_types[0],
+                DataType::Int32 | DataType::Int64 | DataType::Null
+            )
+        {
+            Ok(ResolvedSignature {
+                argument_types: vec![DataType::Int64],
+            })
+        } else {
+            Err(UdfValueError::InvalidCast("expected single integer argument".into()).into())
+        }
+    }
+
+    fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+        Ok(vec![1])
+    }
+
+    fn restore(
+        &self,
+        arg_types: &[DataType],
+        payload: &[u8],
+    ) -> Result<(AggregateFacts, Arc<dyn BoundAggregate>), UdfError> {
+        if arg_types != [DataType::Int64] || payload.len() != 1 || payload[0] > 1 {
+            return Err(UdfFatalError::InvalidPayload("payload must be [0] or [1]".into()).into());
+        }
+        let strict = payload[0] == 1;
+        Ok((
+            AggregateFacts {
+                return_type: DataType::Int64,
+                nullable: true,
+                state_fields: vec![
+                    StateField {
+                        name: "sum".into(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    },
+                    StateField {
+                        name: "has_val".into(),
+                        data_type: DataType::Boolean,
+                        nullable: false,
+                    },
+                    StateField {
+                        name: "overflowed".into(),
+                        data_type: DataType::Boolean,
+                        nullable: false,
+                    },
+                ],
+                bytes_per_group: 64,
+            },
+            Arc::new(LatchSumBound { strict }),
+        ))
+    }
+}
+
+struct LatchSumBound {
+    strict: bool,
+}
+
+impl BoundAggregate for LatchSumBound {
+    fn create_accumulator(&self) -> Box<dyn GroupsAccumulator> {
+        Box::new(LatchSumAcc {
+            strict: self.strict,
+            sums: Vec::new(),
+            has_val: Vec::new(),
+            overflowed: Vec::new(),
+        })
+    }
+}
+
+struct LatchSumAcc {
+    strict: bool,
+    sums: Vec<i64>,
+    has_val: Vec<bool>,
+    overflowed: Vec<bool>,
+}
+
+impl GroupsAccumulator for LatchSumAcc {
+    fn resize(&mut self, total_groups: usize) {
+        self.sums.resize(total_groups, 0);
+        self.has_val.resize(total_groups, false);
+        self.overflowed.resize(total_groups, false);
+    }
+
+    fn update_batch(
+        &mut self,
+        args: &[&Vector],
+        group_ids: &[u32],
+        active: Option<&SelectivityVector>,
+        _ctx: &EvalContext<'_>,
+    ) -> Result<(), UdfError> {
+        let input = args[0];
+        for (row, &gid) in group_ids.iter().enumerate() {
+            if active.is_some_and(|m| !m.is_selected(row)) {
+                continue;
+            }
+            if let ScalarValue::Int64(v) = input.get_scalar(row) {
+                let g = gid as usize;
+                self.has_val[g] = true;
+                if !self.overflowed[g] {
+                    match self.sums[g].checked_add(v) {
+                        Some(s) => self.sums[g] = s,
+                        None => self.overflowed[g] = true,
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn merge_batch(
+        &mut self,
+        states: &[&Vector],
+        group_ids: &[u32],
+        active: Option<&SelectivityVector>,
+        _ctx: &EvalContext<'_>,
+    ) -> Result<(), UdfError> {
+        let sums = states[0];
+        let has_vals = states[1];
+        let overflows = states[2];
+        for (row, &gid) in group_ids.iter().enumerate() {
+            if active.is_some_and(|m| !m.is_selected(row)) {
+                continue;
+            }
+            let ScalarValue::Int64(s) = sums.get_scalar(row) else {
+                unreachable!()
+            };
+            let ScalarValue::Boolean(hv) = has_vals.get_scalar(row) else {
+                unreachable!()
+            };
+            let ScalarValue::Boolean(ov) = overflows.get_scalar(row) else {
+                unreachable!()
+            };
+            if !hv {
+                continue;
+            }
+            let g = gid as usize;
+            self.has_val[g] = true;
+            if self.overflowed[g] || ov {
+                self.overflowed[g] = true;
+            } else {
+                match self.sums[g].checked_add(s) {
+                    Some(sum) => self.sums[g] = sum,
+                    None => self.overflowed[g] = true,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_state(&self, _ctx: &EvalContext<'_>) -> Result<Vec<Vector>, UdfError> {
+        let sum_scalars: Vec<ScalarValue> =
+            self.sums.iter().copied().map(ScalarValue::Int64).collect();
+        let hv_scalars: Vec<ScalarValue> = self
+            .has_val
+            .iter()
+            .copied()
+            .map(ScalarValue::Boolean)
+            .collect();
+        let ov_scalars: Vec<ScalarValue> = self
+            .overflowed
+            .iter()
+            .copied()
+            .map(ScalarValue::Boolean)
+            .collect();
+        Ok(vec![
+            Vector::from_scalars(&DataType::Int64, &sum_scalars)
+                .map_err(|e| UdfFatalError::ContractViolation(e.to_string()))?,
+            Vector::from_scalars(&DataType::Boolean, &hv_scalars)
+                .map_err(|e| UdfFatalError::ContractViolation(e.to_string()))?,
+            Vector::from_scalars(&DataType::Boolean, &ov_scalars)
+                .map_err(|e| UdfFatalError::ContractViolation(e.to_string()))?,
+        ])
+    }
+
+    fn evaluate(&self, _ctx: &EvalContext<'_>) -> Result<Vector, UdfError> {
+        let mut out = Vec::with_capacity(self.sums.len());
+        for i in 0..self.sums.len() {
+            if self.overflowed[i] {
+                if self.strict {
+                    return Err(UdfValueError::Structured {
+                        code: ErrorCode::Overflow,
+                        message: "LATCH_SUM overflow".into(),
+                        detail: UserErrorDetail {
+                            error_class: "ARITHMETIC_OVERFLOW".into(),
+                            sqlstate: Some("22003".into()),
+                            exception_kind: Some("SparkArithmeticException".into()),
+                            parameters: vec![("op".into(), "LATCH_SUM".into())],
+                        },
+                    }
+                    .into());
+                }
+                out.push(ScalarValue::Null(DataType::Int64));
+            } else if self.has_val[i] {
+                out.push(ScalarValue::Int64(self.sums[i]));
+            } else {
+                out.push(ScalarValue::Null(DataType::Int64));
+            }
+        }
+        Vector::from_scalars(&DataType::Int64, &out)
+            .map_err(|e| UdfFatalError::ContractViolation(e.to_string()).into())
+    }
+
+    fn memory_bytes(&self) -> usize {
+        self.sums.capacity() * size_of::<i64>()
+            + self.has_val.capacity()
+            + self.overflowed.capacity()
+    }
+}
+
+fn collect_all_rows(stream: &mut goose_dataframe::QueryStream) -> Vec<Vec<ScalarValue>> {
+    let mut rows = Vec::new();
+    while let Some(batch) = stream.next_batch().unwrap() {
+        let batch = batch.into_compact();
+        for r in 0..batch.num_rows {
+            rows.push(
+                batch
+                    .columns
+                    .iter()
+                    .map(|c| c.get_scalar(r))
+                    .collect::<Vec<_>>(),
+            );
+        }
+    }
+    rows
+}
+
+#[test]
+fn embedded_aggregate_udaf_filter_empty_spill_parquet_iceberg_and_deep_plan() {
+    let mut builder = UdfRegistry::builder();
+    builder.register_scalar(Arc::new(CheckedDoubleUdf)).unwrap();
+    builder.register_aggregate(Arc::new(LatchSumUdaf)).unwrap();
+    let registry = Arc::new(builder.build());
+
+    let db = Database::open(
+        ":memory:",
+        DatabaseOptions::new()
+            .with_num_threads(2)
+            .with_allow_local_paths(true)
+            .with_udf_registry(Arc::clone(&registry)),
+    )
+    .unwrap();
+    let session = db.session(SessionOptions::new()).unwrap();
+
+    // 1. Mixed builtin (COUNT/MIN/MAX) + external UDAF with FILTER, including an all-filtered group.
+    let grouped_plan = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(2),
+        nodes: vec![
+            PlanNode::Values {
+                schema: vec![
+                    PlanField {
+                        name: "grp".into(),
+                        data_type: PlanType::Int64,
+                        nullable: false,
+                    },
+                    PlanField {
+                        name: "val".into(),
+                        data_type: PlanType::Int64,
+                        nullable: true,
+                    },
+                    PlanField {
+                        name: "keep".into(),
+                        data_type: PlanType::Boolean,
+                        nullable: false,
+                    },
+                ],
+                rows: vec![
+                    vec![
+                        PlanLiteral::Int64(1),
+                        PlanLiteral::Int64(10),
+                        PlanLiteral::Boolean(true),
+                    ],
+                    vec![
+                        PlanLiteral::Int64(1),
+                        PlanLiteral::Int64(25),
+                        PlanLiteral::Boolean(true),
+                    ],
+                    vec![
+                        PlanLiteral::Int64(1),
+                        PlanLiteral::Int64(999),
+                        PlanLiteral::Boolean(false),
+                    ],
+                    vec![
+                        PlanLiteral::Int64(2),
+                        PlanLiteral::Int64(7),
+                        PlanLiteral::Boolean(false),
+                    ],
+                ],
+            },
+            PlanNode::Aggregate {
+                input: NodeId(0),
+                group_exprs: vec![PlanGroupExpr {
+                    expr: ExprId(0),
+                    alias: "grp".into(),
+                }],
+                aggr_exprs: vec![
+                    PlanAggExpr::Builtin {
+                        func: "COUNT".into(),
+                        args: vec![],
+                        distinct: false,
+                        filter: None,
+                        ignore_nulls: false,
+                        alias: "cnt".into(),
+                    },
+                    PlanAggExpr::Builtin {
+                        func: "MIN".into(),
+                        args: vec![ExprId(1)],
+                        distinct: false,
+                        filter: None,
+                        ignore_nulls: false,
+                        alias: "min_v".into(),
+                    },
+                    PlanAggExpr::Builtin {
+                        func: "MAX".into(),
+                        args: vec![ExprId(1)],
+                        distinct: false,
+                        filter: None,
+                        ignore_nulls: false,
+                        alias: "max_v".into(),
+                    },
+                    PlanAggExpr::External {
+                        namespace: "spark".into(),
+                        name: "LATCH_SUM".into(),
+                        version: 1,
+                        payload: vec![1],
+                        args: vec![ExprId(1)],
+                        distinct: false,
+                        filter: Some(ExprId(2)),
+                        alias: "filtered_sum".into(),
+                    },
+                ],
+                grouping_sets: vec![],
+                default_groups: vec![],
+            },
+            PlanNode::Sort {
+                input: NodeId(1),
+                exprs: vec![PlanSortExpr {
+                    expr: ExprId(0),
+                    asc: true,
+                    nulls_first: false,
+                }],
+            },
+        ],
+        exprs: vec![
+            ExprNode::Column { index: 0 },
+            ExprNode::Column { index: 1 },
+            ExprNode::Column { index: 2 },
+        ],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    let mut stream = session.execute_plan(&grouped_plan).unwrap();
+    let rows = collect_all_rows(&mut stream);
+    assert_eq!(
+        rows,
+        vec![
+            vec![
+                ScalarValue::Int64(1),
+                ScalarValue::Int64(3),
+                ScalarValue::Int64(10),
+                ScalarValue::Int64(999),
+                ScalarValue::Int64(35),
+            ],
+            vec![
+                ScalarValue::Int64(2),
+                ScalarValue::Int64(1),
+                ScalarValue::Int64(7),
+                ScalarValue::Int64(7),
+                ScalarValue::Null(DataType::Int64),
+            ],
+        ]
+    );
+
+    // 2. Empty input: global aggregate emits 1 row; grouped aggregate emits 0 rows.
+    let empty_global = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(1),
+        nodes: vec![
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "val".into(),
+                    data_type: PlanType::Int64,
+                    nullable: true,
+                }],
+                rows: vec![],
+            },
+            PlanNode::Aggregate {
+                input: NodeId(0),
+                group_exprs: vec![],
+                aggr_exprs: vec![
+                    PlanAggExpr::Builtin {
+                        func: "COUNT".into(),
+                        args: vec![],
+                        distinct: false,
+                        filter: None,
+                        ignore_nulls: false,
+                        alias: "cnt".into(),
+                    },
+                    PlanAggExpr::External {
+                        namespace: "spark".into(),
+                        name: "LATCH_SUM".into(),
+                        version: 1,
+                        payload: vec![1],
+                        args: vec![ExprId(0)],
+                        distinct: false,
+                        filter: None,
+                        alias: "sum_v".into(),
+                    },
+                ],
+                grouping_sets: vec![],
+                default_groups: vec![],
+            },
+        ],
+        exprs: vec![ExprNode::Column { index: 0 }],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    let mut stream = session.execute_plan(&empty_global).unwrap();
+    assert_eq!(
+        collect_all_rows(&mut stream),
+        vec![vec![
+            ScalarValue::Int64(0),
+            ScalarValue::Null(DataType::Int64),
+        ]]
+    );
+
+    let empty_grouped = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(1),
+        nodes: vec![
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "val".into(),
+                    data_type: PlanType::Int64,
+                    nullable: false,
+                }],
+                rows: vec![],
+            },
+            PlanNode::Aggregate {
+                input: NodeId(0),
+                group_exprs: vec![PlanGroupExpr {
+                    expr: ExprId(0),
+                    alias: "val".into(),
+                }],
+                aggr_exprs: vec![PlanAggExpr::External {
+                    namespace: "spark".into(),
+                    name: "LATCH_SUM".into(),
+                    version: 1,
+                    payload: vec![1],
+                    args: vec![ExprId(0)],
+                    distinct: false,
+                    filter: None,
+                    alias: "sum_v".into(),
+                }],
+                grouping_sets: vec![],
+                default_groups: vec![],
+            },
+        ],
+        exprs: vec![ExprNode::Column { index: 0 }],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    let mut stream = session.execute_plan(&empty_grouped).unwrap();
+    assert!(collect_all_rows(&mut stream).is_empty());
+
+    // 3. Forced tight-memory spill with latching UDAF:
+    //    - TRY mode (payload [0]) spills via emit_state/merge_batch and evaluates overflow to NULL.
+    //    - STRICT mode (payload [1]) spills cleanly and raises structured ARITHMETIC_OVERFLOW on evaluate().
+    let spill_dir = tempfile::tempdir().unwrap();
+    let spill_db = Database::open(
+        ":memory:",
+        DatabaseOptions::new()
+            .with_num_threads(2)
+            .with_scratch_dir(spill_dir.path())
+            .with_memory_limit_bytes(256 * 1024)
+            .with_udf_registry(Arc::clone(&registry)),
+    )
+    .unwrap();
+    let spill_session = spill_db
+        .session(
+            SessionOptions::new()
+                .with_memory_limit_bytes(256 * 1024)
+                .with_num_threads(2),
+        )
+        .unwrap();
+
+    let make_spill_plan = |strict: bool| {
+        let mut rows = Vec::with_capacity(4004);
+        for g in 0..2000_i64 {
+            rows.push(vec![PlanLiteral::Int64(g), PlanLiteral::Int64(g)]);
+            rows.push(vec![PlanLiteral::Int64(g), PlanLiteral::Int64(10)]);
+        }
+        // Group 0 also gets i64::MAX + 10 -> overflows!
+        rows.push(vec![PlanLiteral::Int64(0), PlanLiteral::Int64(i64::MAX)]);
+        PlanEnvelope {
+            protocol_version: PLAN_PROTOCOL_VERSION,
+            root: NodeId(2),
+            nodes: vec![
+                PlanNode::Values {
+                    schema: vec![
+                        PlanField {
+                            name: "g".into(),
+                            data_type: PlanType::Int64,
+                            nullable: false,
+                        },
+                        PlanField {
+                            name: "v".into(),
+                            data_type: PlanType::Int64,
+                            nullable: false,
+                        },
+                    ],
+                    rows,
+                },
+                PlanNode::Aggregate {
+                    input: NodeId(0),
+                    group_exprs: vec![PlanGroupExpr {
+                        expr: ExprId(0),
+                        alias: "g".into(),
+                    }],
+                    aggr_exprs: vec![PlanAggExpr::External {
+                        namespace: "spark".into(),
+                        name: "LATCH_SUM".into(),
+                        version: 1,
+                        payload: vec![u8::from(strict)],
+                        args: vec![ExprId(1)],
+                        distinct: false,
+                        filter: None,
+                        alias: "s".into(),
+                    }],
+                    grouping_sets: vec![],
+                    default_groups: vec![],
+                },
+                PlanNode::Sort {
+                    input: NodeId(1),
+                    exprs: vec![PlanSortExpr {
+                        expr: ExprId(0),
+                        asc: true,
+                        nulls_first: false,
+                    }],
+                },
+            ],
+            exprs: vec![ExprNode::Column { index: 0 }, ExprNode::Column { index: 1 }],
+            scans: vec![],
+            options: PlanOptions::default(),
+        }
+    };
+
+    let mut try_stream = spill_session.execute_plan(&make_spill_plan(false)).unwrap();
+    let try_rows = collect_all_rows(&mut try_stream);
+    assert_eq!(try_rows.len(), 2000);
+    assert_eq!(
+        try_rows[0],
+        vec![ScalarValue::Int64(0), ScalarValue::Null(DataType::Int64)]
+    );
+    assert_eq!(
+        try_rows[1],
+        vec![ScalarValue::Int64(1), ScalarValue::Int64(11)]
+    );
+    assert_eq!(
+        try_rows[1999],
+        vec![ScalarValue::Int64(1999), ScalarValue::Int64(2009)]
+    );
+
+    let mut strict_stream = spill_session.execute_plan(&make_spill_plan(true)).unwrap();
+    let mut err = None;
+    loop {
+        match strict_stream.next_batch() {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
+        }
+    }
+    let err = err.expect("strict LATCH_SUM must fail with overflow");
+    assert_eq!(err.code, ErrorCode::Overflow);
+    let detail = err
+        .error_report()
+        .user_error
+        .expect("structured UserErrorDetail must survive spill and finalize");
+    assert_eq!(detail.error_class, "ARITHMETIC_OVERFLOW");
+    assert_eq!(detail.sqlstate.as_deref(), Some("22003"));
+
+    // 4. Multi-file ParquetFiles scan with column projection & expected_schema + IcebergTable scan.
+    let tmp = tempfile::tempdir().unwrap();
+    let pq_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("grp", DataType::Int64, false),
+        Field::new("amount", DataType::Int64, false),
+    ]));
+    let write_part = |name: &str, ids: &[i64], grps: &[i64], amts: &[i64]| -> String {
+        let p = tmp.path().join(name);
+        let batch = RowVector::new(
+            pq_schema.clone(),
+            vec![
+                Vector::from_scalars(
+                    &DataType::Int64,
+                    &ids.iter().copied().map(ScalarValue::Int64).collect::<Vec<_>>(),
+                )
+                .unwrap(),
+                Vector::from_scalars(
+                    &DataType::Int64,
+                    &grps.iter().copied().map(ScalarValue::Int64).collect::<Vec<_>>(),
+                )
+                .unwrap(),
+                Vector::from_scalars(
+                    &DataType::Int64,
+                    &amts.iter().copied().map(ScalarValue::Int64).collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        goose_io::write_parquet_file(&p, &pq_schema, &[batch], 1024).unwrap();
+        p.to_string_lossy().into_owned()
+    };
+    let f1 = write_part("part0.parquet", &[1, 2], &[10, 20], &[5, 7]);
+    let f2 = write_part("part1.parquet", &[3, 4], &[10, 20], &[15, 23]);
+
+    let pq_plan = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(2),
+        nodes: vec![
+            PlanNode::TableScan {
+                scan_id: 0,
+                projection: Some(vec![2, 1]),
+                expected_schema: Some(vec![
+                    ExpectedField {
+                        name: "amount".into(),
+                        data_type: PlanType::Int64,
+                        nullable: true,
+                    },
+                    ExpectedField {
+                        name: "grp".into(),
+                        data_type: PlanType::Int64,
+                        nullable: true,
+                    },
+                ]),
+            },
+            PlanNode::Aggregate {
+                input: NodeId(0),
+                group_exprs: vec![PlanGroupExpr {
+                    expr: ExprId(1),
+                    alias: "grp".into(),
+                }],
+                aggr_exprs: vec![PlanAggExpr::External {
+                    namespace: "spark".into(),
+                    name: "LATCH_SUM".into(),
+                    version: 1,
+                    payload: vec![1],
+                    args: vec![ExprId(0)],
+                    distinct: false,
+                    filter: None,
+                    alias: "total".into(),
+                }],
+                grouping_sets: vec![],
+                default_groups: vec![],
+            },
+            PlanNode::Sort {
+                input: NodeId(1),
+                exprs: vec![PlanSortExpr {
+                    expr: ExprId(0),
+                    asc: true,
+                    nulls_first: false,
+                }],
+            },
+        ],
+        exprs: vec![ExprNode::Column { index: 0 }, ExprNode::Column { index: 1 }],
+        scans: vec![ScanBinding::ParquetFiles {
+            locations: vec![f1.clone(), f2.clone()],
+        }],
+        options: PlanOptions::default(),
+    };
+    let mut pq_stream = session.execute_plan(&pq_plan).unwrap();
+    assert_eq!(
+        collect_all_rows(&mut pq_stream),
+        vec![
+            vec![ScalarValue::Int64(10), ScalarValue::Int64(20)],
+            vec![ScalarValue::Int64(20), ScalarValue::Int64(30)],
+        ]
+    );
+
+    // Create a local Iceberg table via SQL COPY and read it via ScanBinding::IcebergTable with projection.
+    let ice_dir = tmp.path().join("iceberg_tbl");
+    let copy_sql = format!(
+        "COPY (SELECT 1::BIGINT AS id, 10::BIGINT AS grp, 100::BIGINT AS amount \
+         UNION ALL SELECT 2::BIGINT, 10::BIGINT, 250::BIGINT) \
+         TO '{}' WITH (FORMAT ICEBERG)",
+        ice_dir.display()
+    );
+    let mut copy_stream = session.query(&copy_sql, &[]).unwrap();
+    while copy_stream.next_batch().unwrap().is_some() {}
+
+    let ice_plan = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(1),
+        nodes: vec![
+            PlanNode::TableScan {
+                scan_id: 0,
+                projection: Some(vec![2, 1]),
+                expected_schema: Some(vec![
+                    ExpectedField {
+                        name: "amount".into(),
+                        data_type: PlanType::Int64,
+                        nullable: true,
+                    },
+                    ExpectedField {
+                        name: "grp".into(),
+                        data_type: PlanType::Int64,
+                        nullable: true,
+                    },
+                ]),
+            },
+            PlanNode::Aggregate {
+                input: NodeId(0),
+                group_exprs: vec![PlanGroupExpr {
+                    expr: ExprId(1),
+                    alias: "grp".into(),
+                }],
+                aggr_exprs: vec![PlanAggExpr::External {
+                    namespace: "spark".into(),
+                    name: "LATCH_SUM".into(),
+                    version: 1,
+                    payload: vec![1],
+                    args: vec![ExprId(0)],
+                    distinct: false,
+                    filter: None,
+                    alias: "total".into(),
+                }],
+                grouping_sets: vec![],
+                default_groups: vec![],
+            },
+        ],
+        exprs: vec![ExprNode::Column { index: 0 }, ExprNode::Column { index: 1 }],
+        scans: vec![ScanBinding::IcebergTable {
+            location: ice_dir.to_string_lossy().into_owned(),
+            snapshot_id: None,
+        }],
+        options: PlanOptions::default(),
+    };
+    let mut ice_stream = session.execute_plan(&ice_plan).unwrap();
+    assert_eq!(
+        collect_all_rows(&mut ice_stream),
+        vec![vec![ScalarValue::Int64(10), ScalarValue::Int64(350)]]
+    );
+
+    // 5. Deep linear chain of 220 Project nodes with ExternalScalar executes cleanly.
+    let mut nodes = vec![PlanNode::Values {
+        schema: vec![PlanField {
+            name: "x".into(),
+            data_type: PlanType::Int64,
+            nullable: false,
+        }],
+        rows: vec![vec![PlanLiteral::Int64(0)]],
+    }];
+    let mut exprs = Vec::new();
+    for step in 0..220u32 {
+        let col_id = ExprId(exprs.len() as u32);
+        exprs.push(ExprNode::Column { index: 0 });
+        let udf_id = ExprId(exprs.len() as u32);
+        exprs.push(ExprNode::ExternalScalar {
+            namespace: "spark".into(),
+            name: "CHECKED_DOUBLE".into(),
+            version: 1,
+            payload: vec![],
+            args: vec![col_id],
+        });
+        nodes.push(PlanNode::Project {
+            input: NodeId(step),
+            items: vec![ProjectItem {
+                expr: udf_id,
+                alias: "x".into(),
+            }],
+        });
+    }
+    let deep_plan = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(220),
+        nodes,
+        exprs,
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    let mut deep_stream = session.execute_plan(&deep_plan).unwrap();
+    assert_eq!(collect_i64_col(&mut deep_stream), vec![Some(0)]);
 }

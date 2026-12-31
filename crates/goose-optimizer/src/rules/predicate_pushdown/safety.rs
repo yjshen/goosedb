@@ -782,7 +782,7 @@ pub(crate) fn aggr_exprs_safe_for_pushdown(
     let mut max_rows = None;
     exprs.iter().enumerate().all(|(i, e)| {
         let Expr::Aggregate {
-            func,
+            func: goose_ir::AggregateFunctionRef::Builtin(func),
             args,
             filter,
             order_by,

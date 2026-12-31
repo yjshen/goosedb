@@ -205,7 +205,7 @@ fn branch(p: &LogicalPlan) -> Option<Branch> {
         .iter()
         .map(|agg| {
             let Expr::Aggregate {
-                func,
+                func: goose_ir::AggregateFunctionRef::Builtin(func),
                 args,
                 distinct,
                 filter: None,
@@ -544,8 +544,8 @@ fn fused(
             let arg_dt = arguments[i].get_type();
             let out_dt = fields.get(aggs.len())?.data_type.clone();
             aggs.push(Expr::Aggregate {
-                order_by: Vec::new(),
-                func,
+                order_by: Box::default(),
+                func: func.into(),
                 args: vec![col_with_id(
                     arg_ids[i],
                     None,

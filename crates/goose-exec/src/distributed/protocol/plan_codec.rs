@@ -42,8 +42,163 @@ use crate::metrics::ExecutionProfileNode;
 use crate::operators::hash_agg::HashAggMode;
 use crate::planner::PhysicalPlan;
 
-const MAX_ARCHIVE_DEPTH: usize = 256;
+const MAX_ARCHIVE_DEPTH: usize = 2048;
 const MAX_TREE_DEPTH: usize = 96;
+const MAX_PLAN_NODES: usize = 8192;
+
+/// `rkyv` wrapper for recursive `Box<T>` fields (such as `PhysicalPlan` children) that grows the
+/// stack dynamically via `stacksafe` during serialization, bytecheck, and deserialization.
+pub(crate) struct StackSafeBox;
+
+#[repr(transparent)]
+#[derive(rkyv::Portable)]
+pub(crate) struct ArchivedStackSafeBox<T: rkyv::Archive>(pub rkyv::boxed::ArchivedBox<T::Archived>);
+
+impl<T: rkyv::Archive> rkyv::with::ArchiveWith<Box<T>> for StackSafeBox {
+    type Archived = ArchivedStackSafeBox<T>;
+    type Resolver = rkyv::boxed::BoxResolver;
+
+    fn resolve_with(field: &Box<T>, resolver: Self::Resolver, out: rkyv::Place<Self::Archived>) {
+        // SAFETY: `ArchivedStackSafeBox` is `#[repr(transparent)]` over `ArchivedBox<T::Archived>`.
+        let inner = unsafe { out.cast_unchecked::<rkyv::boxed::ArchivedBox<T::Archived>>() };
+        rkyv::boxed::ArchivedBox::resolve_from_ref(field.as_ref(), resolver, inner);
+    }
+}
+
+impl<T, S> rkyv::with::SerializeWith<Box<T>, S> for StackSafeBox
+where
+    T: rkyv::Serialize<S>,
+    S: rkyv::rancor::Fallible + rkyv::ser::Writer + ?Sized,
+{
+    #[stacksafe::stacksafe]
+    fn serialize_with(field: &Box<T>, serializer: &mut S) -> Result<Self::Resolver, S::Error> {
+        rkyv::boxed::ArchivedBox::serialize_from_ref(field.as_ref(), serializer)
+    }
+}
+
+impl<T, D> rkyv::with::DeserializeWith<ArchivedStackSafeBox<T>, Box<T>, D> for StackSafeBox
+where
+    T: rkyv::Archive,
+    T::Archived: rkyv::Deserialize<T, D>,
+    D: rkyv::rancor::Fallible + ?Sized,
+    D::Error: rkyv::rancor::Source,
+{
+    #[stacksafe::stacksafe]
+    fn deserialize_with(
+        field: &ArchivedStackSafeBox<T>,
+        deserializer: &mut D,
+    ) -> Result<Box<T>, D::Error> {
+        <rkyv::boxed::ArchivedBox<T::Archived> as rkyv::Deserialize<Box<T>, D>>::deserialize(
+            &field.0,
+            deserializer,
+        )
+    }
+}
+
+#[stacksafe::stacksafe]
+fn check_archived_box<T, C>(
+    value: *const rkyv::boxed::ArchivedBox<T::Archived>,
+    context: &mut C,
+) -> Result<(), C::Error>
+where
+    T: rkyv::Archive,
+    rkyv::boxed::ArchivedBox<T::Archived>: rkyv::bytecheck::CheckBytes<C>,
+    C: rkyv::rancor::Fallible + ?Sized,
+{
+    unsafe {
+        <rkyv::boxed::ArchivedBox<T::Archived> as rkyv::bytecheck::CheckBytes<C>>::check_bytes(
+            value, context,
+        )
+    }
+}
+
+unsafe impl<T, C> rkyv::bytecheck::CheckBytes<C> for ArchivedStackSafeBox<T>
+where
+    T: rkyv::Archive,
+    rkyv::boxed::ArchivedBox<T::Archived>: rkyv::bytecheck::CheckBytes<C>,
+    C: rkyv::rancor::Fallible + ?Sized,
+{
+    unsafe fn check_bytes(value: *const Self, context: &mut C) -> Result<(), C::Error> {
+        check_archived_box::<T, C>(value.cast(), context)
+    }
+}
+
+/// `rkyv` wrapper for recursive `Vec<T>` fields (such as `ExecutionProfileNode::children`) that
+/// grows the stack dynamically via `stacksafe` during serialization, bytecheck, and deserialization.
+pub(crate) struct StackSafeVec;
+
+#[repr(transparent)]
+#[derive(rkyv::Portable)]
+pub(crate) struct ArchivedStackSafeVec<T: rkyv::Archive>(pub rkyv::vec::ArchivedVec<T::Archived>);
+
+impl<T: rkyv::Archive> rkyv::with::ArchiveWith<Vec<T>> for StackSafeVec {
+    type Archived = ArchivedStackSafeVec<T>;
+    type Resolver = rkyv::vec::VecResolver;
+
+    fn resolve_with(field: &Vec<T>, resolver: Self::Resolver, out: rkyv::Place<Self::Archived>) {
+        // SAFETY: `ArchivedStackSafeVec` is `#[repr(transparent)]` over `ArchivedVec<T::Archived>`.
+        let inner = unsafe { out.cast_unchecked::<rkyv::vec::ArchivedVec<T::Archived>>() };
+        rkyv::vec::ArchivedVec::resolve_from_slice(field.as_slice(), resolver, inner);
+    }
+}
+
+impl<T, S> rkyv::with::SerializeWith<Vec<T>, S> for StackSafeVec
+where
+    T: rkyv::Serialize<S>,
+    S: rkyv::rancor::Fallible + rkyv::ser::Writer + rkyv::ser::Allocator + ?Sized,
+{
+    #[stacksafe::stacksafe]
+    fn serialize_with(field: &Vec<T>, serializer: &mut S) -> Result<Self::Resolver, S::Error> {
+        rkyv::vec::ArchivedVec::serialize_from_slice(field.as_slice(), serializer)
+    }
+}
+
+impl<T, D> rkyv::with::DeserializeWith<ArchivedStackSafeVec<T>, Vec<T>, D> for StackSafeVec
+where
+    T: rkyv::Archive,
+    T::Archived: rkyv::Deserialize<T, D>,
+    D: rkyv::rancor::Fallible + ?Sized,
+    D::Error: rkyv::rancor::Source,
+{
+    #[stacksafe::stacksafe]
+    fn deserialize_with(
+        field: &ArchivedStackSafeVec<T>,
+        deserializer: &mut D,
+    ) -> Result<Vec<T>, D::Error> {
+        <rkyv::vec::ArchivedVec<T::Archived> as rkyv::Deserialize<Vec<T>, D>>::deserialize(
+            &field.0,
+            deserializer,
+        )
+    }
+}
+
+#[stacksafe::stacksafe]
+fn check_archived_vec<T, C>(
+    value: *const rkyv::vec::ArchivedVec<T::Archived>,
+    context: &mut C,
+) -> Result<(), C::Error>
+where
+    T: rkyv::Archive,
+    rkyv::vec::ArchivedVec<T::Archived>: rkyv::bytecheck::CheckBytes<C>,
+    C: rkyv::rancor::Fallible + ?Sized,
+{
+    unsafe {
+        <rkyv::vec::ArchivedVec<T::Archived> as rkyv::bytecheck::CheckBytes<C>>::check_bytes(
+            value, context,
+        )
+    }
+}
+
+unsafe impl<T, C> rkyv::bytecheck::CheckBytes<C> for ArchivedStackSafeVec<T>
+where
+    T: rkyv::Archive,
+    rkyv::vec::ArchivedVec<T::Archived>: rkyv::bytecheck::CheckBytes<C>,
+    C: rkyv::rancor::Fallible + ?Sized,
+{
+    unsafe fn check_bytes(value: *const Self, context: &mut C) -> Result<(), C::Error> {
+        check_archived_vec::<T, C>(value.cast(), context)
+    }
+}
 
 pub(crate) fn encode_rkyv_bytes<T>(value: &T) -> Vec<u8>
 where
@@ -225,6 +380,12 @@ fn validate_expr(
             filter,
             data_type,
         } => {
+            let goose_ir::AggregateFunctionRef::Builtin(func) = func else {
+                exn::bail!(DistributedError::new(
+                    goose_ir::ErrorCode::NotSupported,
+                    "External aggregate requires HashAggExec"
+                ));
+            };
             if !order_by.is_empty() && (*distinct || !func.accepts_order_by()) {
                 exn::bail!(DistributedError::data_corruption(
                     "Invalid ordered aggregate"
@@ -235,7 +396,7 @@ fn validate_expr(
                     "Invalid IGNORE NULLS aggregate"
                 ));
             }
-            if limit.is_some() && !func.supports_limit() || *limit == Some(0) {
+            if limit.is_some() && !func.supports_limit() {
                 exn::bail!(DistributedError::data_corruption("Invalid aggregate LIMIT"));
             }
             if !func.valid_ordered_set(args, order_by) {
@@ -515,428 +676,483 @@ pub(crate) fn validate_sink_spec(spec: &SinkSpec) -> exn::Result<(), Distributed
         .map_err(|e| DistributedError::data_corruption(e.to_string()).into())
 }
 
+#[derive(Default)]
+struct Requirements {
+    scalars: BTreeSet<FunctionId>,
+    aggregates: BTreeSet<goose_ir::ExternalAggregateRef>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct JobRequirements {
+    pub scalars: Arc<[FunctionId]>,
+    pub aggregates: Arc<[goose_ir::ExternalAggregateRef]>,
+}
+
+impl JobRequirements {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.scalars.is_empty() && self.aggregates.is_empty()
+    }
+}
+
 /// Every accepted external placement contributes its exact ID to OpenJob.
+///
+/// Traverses the physical plan iteratively with an explicit stack and node budget so
+/// deep linear chains of `Project`/`Filter` operators do not hit expression recursion limits.
 pub(crate) fn validate_physical_plan(
     plan: &PhysicalPlan,
-    depth: usize,
-) -> exn::Result<Arc<[FunctionId]>, DistributedError> {
-    let mut required = BTreeSet::new();
-    validate_plan_node(plan, depth, &mut required)?;
-    Ok(required.into_iter().collect())
-}
+    _depth: usize,
+) -> exn::Result<JobRequirements, DistributedError> {
+    let mut required = Requirements::default();
+    let mut stack = vec![plan];
+    let mut visited = 0usize;
 
-#[stacksafe::stacksafe]
-fn validate_plan_node(
-    plan: &PhysicalPlan,
-    depth: usize,
-    required: &mut BTreeSet<FunctionId>,
-) -> exn::Result<(), DistributedError> {
-    if depth >= MAX_TREE_DEPTH {
-        exn::bail!(DistributedError::data_corruption(
-            "Wire nesting depth exceeds the decode limit"
-        ));
-    }
-    let next = depth + 1;
-    match plan {
-        PhysicalPlan::Scan { spec } => {
-            validate_schema(&spec.schema)?;
-            if let Some(projection) = &spec.projection {
-                for &idx in projection {
-                    if idx >= spec.schema.len() {
-                        exn::bail!(DistributedError::data_corruption(format!(
-                            "Invalid TableScan projection index {idx} for schema of width {}",
-                            spec.schema.len()
-                        )));
+    while let Some(node) = stack.pop() {
+        visited += 1;
+        if visited > MAX_PLAN_NODES {
+            exn::bail!(DistributedError::data_corruption(
+                "Wire physical plan node count exceeds the decode limit"
+            ));
+        }
+        match node {
+            PhysicalPlan::Scan { spec } => {
+                validate_schema(&spec.schema)?;
+                if let Some(projection) = &spec.projection {
+                    for &idx in projection {
+                        if idx >= spec.schema.len() {
+                            exn::bail!(DistributedError::data_corruption(format!(
+                                "Invalid TableScan projection index {idx} for schema of width {}",
+                                spec.schema.len()
+                            )));
+                        }
+                    }
+                }
+                for filter in &spec.filters {
+                    validate_builtin_expr(filter, 0)?;
+                }
+                validate_scan_key_sets(&spec.key_sets, &spec.schema)?;
+            }
+            PhysicalPlan::Values { schema, rows } => {
+                validate_schema(schema)?;
+                for row in rows {
+                    for sv in row {
+                        validate_scalar(sv)?;
                     }
                 }
             }
-            for filter in &spec.filters {
-                validate_builtin_expr(filter, next)?;
+            PhysicalPlan::EmptyRelation { schema, .. } => validate_schema(schema)?,
+            PhysicalPlan::Filter { input, predicate } => {
+                validate_expr(predicate, 0, Some(&mut required.scalars), false)?;
+                stack.push(input);
             }
-            validate_scan_key_sets(&spec.key_sets, &spec.schema)
-        }
-        PhysicalPlan::Values { schema, rows } => {
-            validate_schema(schema)?;
-            for row in rows {
-                for sv in row {
-                    validate_scalar(sv)?;
+            PhysicalPlan::Project {
+                input,
+                exprs,
+                schema,
+            } => {
+                for expr in exprs {
+                    validate_expr(expr, 0, Some(&mut required.scalars), true)?;
                 }
+                validate_schema(schema)?;
+                stack.push(input);
             }
-            Ok(())
-        }
-        PhysicalPlan::EmptyRelation { schema, .. } => validate_schema(schema),
-        PhysicalPlan::Filter { input, predicate } => {
-            validate_plan_node(input, next, required)?;
-            validate_expr(predicate, next, Some(required), false)
-        }
-        PhysicalPlan::Project {
-            input,
-            exprs,
-            schema,
-        } => {
-            validate_plan_node(input, next, required)?;
-            for expr in exprs {
-                validate_expr(expr, next, Some(required), true)?;
-            }
-            validate_schema(schema)
-        }
-        PhysicalPlan::Unnest {
-            mode,
-            outer_on,
-            input,
-            exprs,
-            fields,
-        } => {
-            validate_plan_node(input, next, required)?;
-            for field in fields {
-                validate_datatype(&field.data_type)?;
-            }
-            for expr in exprs {
-                validate_builtin_expr(expr, next)?;
-            }
-            if let Some(on) = outer_on {
-                validate_builtin_expr(on, next)?;
-            }
-            goose_ir::plan::validate_unnest(
-                &input.schema(),
+            PhysicalPlan::Unnest {
+                mode,
+                outer_on,
+                input,
                 exprs,
                 fields,
-                outer_on.as_ref(),
-                *mode,
-            )
-            .map_err(|e| DistributedError::data_corruption(e.to_string()).into())
-        }
-        PhysicalPlan::Expand {
-            input,
-            projections,
-            schema,
-        } => {
-            validate_plan_node(input, next, required)?;
-            validate_schema(schema)?;
-            for set in projections {
-                for expr in set {
-                    validate_builtin_expr(expr, next)?;
+            } => {
+                for field in fields {
+                    validate_datatype(&field.data_type)?;
                 }
-            }
-            goose_ir::plan::validate_expand_schema(&input.schema(), projections, schema)
-                .map_err(|e| DistributedError::data_corruption(e.to_string()).into())
-        }
-        PhysicalPlan::HashAgg {
-            default_key_positions,
-            default_groups,
-            input,
-            group_exprs,
-            aggr_exprs,
-            mode,
-            schema,
-        } => {
-            validate_plan_node(input, next, required)?;
-            for group in default_groups {
-                for sv in group {
-                    validate_scalar(sv)?;
+                for expr in exprs {
+                    validate_builtin_expr(expr, 0)?;
                 }
-            }
-            for expr in group_exprs {
-                validate_builtin_expr(expr, next)?;
-            }
-            for expr in aggr_exprs {
-                validate_builtin_expr(expr, next)?;
-            }
-            match mode {
-                HashAggMode::RollupPartial(types) => {
-                    if types.len() != aggr_exprs.len() {
-                        exn::bail!(DistributedError::data_corruption(
-                            "Rollup result type count mismatch"
-                        ));
-                    }
-                    for dt in types {
-                        validate_datatype(dt)?;
-                    }
+                if let Some(on) = outer_on {
+                    validate_builtin_expr(on, 0)?;
                 }
-                HashAggMode::RollupPrunedPartial(spec) => {
-                    validate_schema(&spec.final_schema)?;
-                    if spec.final_schema.len() != group_exprs.len() + aggr_exprs.len() {
-                        exn::bail!(DistributedError::data_corruption(
-                            "Pruned rollup final schema column count mismatch"
-                        ));
-                    }
-                    for w in &spec.window_exprs {
-                        validate_window(w, next)?;
-                    }
-                    if spec.complete_levels == 0
-                        || spec.partition_limit == 0
-                        || spec.window_exprs.is_empty()
-                        || !spec.window_exprs.iter().all(|w| {
-                            w.func.is_rank() && !w.order_by.is_empty() && w.filter.is_none()
-                        })
-                        || WindowExpr::prefix_function(&spec.window_exprs).is_none()
-                    {
-                        exn::bail!(DistributedError::data_corruption(
-                            "Invalid pruned partial rollup window specification"
-                        ));
-                    }
-                }
-                _ => {}
+                goose_ir::plan::validate_unnest(
+                    &input.schema(),
+                    exprs,
+                    fields,
+                    outer_on.as_ref(),
+                    *mode,
+                )
+                .map_err(|e| DistributedError::data_corruption(e.to_string()))?;
+                stack.push(input);
             }
-            validate_schema(schema)?;
-            goose_ir::plan::validate_default_groups(
-                default_groups,
-                group_exprs,
-                &input.schema(),
+            PhysicalPlan::Expand {
+                input,
+                projections,
                 schema,
-            )
-            .map_err(|e| DistributedError::data_corruption(e.to_string()))?;
-            if matches!(
-                mode,
-                HashAggMode::Rollup
-                    | HashAggMode::RollupPartial(_)
-                    | HashAggMode::RollupPrunedPartial(_)
-            ) && !matches!(
-                input.as_ref(),
-                PhysicalPlan::Expand { projections, .. }
-                    if crate::operators::hash_agg::rollup::prefix_chain(projections, group_exprs.len())
-                        && match mode {
-                            HashAggMode::RollupPrunedPartial(spec) => {
-                                spec.complete_levels < projections.len()
-                                    && schema.len() >= group_exprs.len()
-                                    && spec.final_schema.fields[..group_exprs.len()]
-                                        .iter()
-                                        .zip(&schema.fields[..group_exprs.len()])
-                                        .all(|(a, b)| a.data_type == b.data_type)
-                            }
-                            _ => true,
-                        }
-            ) {
-                exn::bail!(DistributedError::data_corruption(
-                    "Invalid prefix rollup layout"
-                ));
+            } => {
+                validate_schema(schema)?;
+                for set in projections {
+                    for expr in set {
+                        validate_builtin_expr(expr, 0)?;
+                    }
+                }
+                goose_ir::plan::validate_expand_schema(&input.schema(), projections, schema)
+                    .map_err(|e| DistributedError::data_corruption(e.to_string()))?;
+                stack.push(input);
             }
-            if !default_groups.is_empty()
-                && matches!(
+            PhysicalPlan::HashAgg {
+                default_key_positions,
+                default_groups,
+                input,
+                group_exprs,
+                aggr_exprs,
+                mode,
+                schema,
+            } => {
+                for group in default_groups {
+                    for sv in group {
+                        validate_scalar(sv)?;
+                    }
+                }
+                for expr in group_exprs {
+                    validate_builtin_expr(expr, 0)?;
+                }
+                for expr in aggr_exprs {
+                    if let Expr::Aggregate {
+                        func: goose_ir::AggregateFunctionRef::External(call),
+                        args,
+                        filter,
+                        distinct,
+                        ignore_nulls,
+                        order_by,
+                        limit,
+                        data_type,
+                    } = expr
+                    {
+                        if *distinct
+                            || *ignore_nulls
+                            || !order_by.is_empty()
+                            || limit.is_some()
+                            || matches!(mode, HashAggMode::RollupPrunedPartial(_))
+                        {
+                            exn::bail!(DistributedError::new(
+                                goose_ir::ErrorCode::NotSupported,
+                                "Unsupported external aggregate modifier or rollup"
+                            ));
+                        }
+                        for arg in args.iter().chain(filter.as_deref()) {
+                            validate_builtin_expr(arg, 0)?;
+                        }
+                        if !call.valid() || !call.accepts(args) || *data_type != call.return_type {
+                            exn::bail!(DistributedError::data_corruption(
+                                "Invalid external aggregate descriptor"
+                            ));
+                        }
+                        required.aggregates.insert((**call).clone());
+                    } else {
+                        validate_builtin_expr(expr, 0)?;
+                    }
+                }
+                match mode {
+                    HashAggMode::RollupPartial(types) => {
+                        if types.len() != aggr_exprs.len() {
+                            exn::bail!(DistributedError::data_corruption(
+                                "Rollup result type count mismatch"
+                            ));
+                        }
+                        for dt in types {
+                            validate_datatype(dt)?;
+                        }
+                    }
+                    HashAggMode::RollupPrunedPartial(spec) => {
+                        validate_schema(&spec.final_schema)?;
+                        if spec.final_schema.len() != group_exprs.len() + aggr_exprs.len() {
+                            exn::bail!(DistributedError::data_corruption(
+                                "Pruned rollup final schema column count mismatch"
+                            ));
+                        }
+                        for w in &spec.window_exprs {
+                            validate_window(w, 0)?;
+                        }
+                        if spec.complete_levels == 0
+                            || spec.partition_limit == 0
+                            || spec.window_exprs.is_empty()
+                            || !spec.window_exprs.iter().all(|w| {
+                                w.func.is_rank() && !w.order_by.is_empty() && w.filter.is_none()
+                            })
+                            || WindowExpr::prefix_function(&spec.window_exprs).is_none()
+                        {
+                            exn::bail!(DistributedError::data_corruption(
+                                "Invalid pruned partial rollup window specification"
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+                validate_schema(schema)?;
+                goose_ir::plan::validate_default_groups(
+                    default_groups,
+                    group_exprs,
+                    &input.schema(),
+                    schema,
+                )
+                .map_err(|e| DistributedError::data_corruption(e.to_string()))?;
+                if matches!(
                     mode,
-                    HashAggMode::Partial
+                    HashAggMode::Rollup
                         | HashAggMode::RollupPartial(_)
                         | HashAggMode::RollupPrunedPartial(_)
-                )
-            {
-                exn::bail!(DistributedError::data_corruption(
-                    "Partial aggregate cannot synthesize default groups"
-                ));
-            }
-            if default_key_positions
-                .iter()
-                .any(|i| *i >= group_exprs.len())
-            {
-                exn::bail!(DistributedError::data_corruption(
-                    "Default group hash key out of bounds"
-                ));
-            }
-            Ok(())
-        }
-        PhysicalPlan::HashJoin {
-            left,
-            right,
-            on,
-            null_equals_null,
-            filter,
-            schema,
-            ..
-        } => {
-            validate_plan_node(left, next, required)?;
-            validate_plan_node(right, next, required)?;
-            for (l, r) in on {
-                validate_builtin_expr(l, next)?;
-                validate_builtin_expr(r, next)?;
-            }
-            if let Some(f) = filter {
-                validate_builtin_expr(f, next)?;
-            }
-            validate_schema(schema)?;
-            if !null_equals_null.is_empty() && null_equals_null.len() != on.len() {
-                exn::bail!(DistributedError::data_corruption(
-                    "Invalid null-safe hash join keys"
-                ));
-            }
-            Ok(())
-        }
-        PhysicalPlan::AsofJoin {
-            left,
-            right,
-            join_type,
-            on,
-            left_time,
-            right_time,
-            schema,
-            output_projection,
-            ..
-        } => {
-            validate_plan_node(left, next, required)?;
-            validate_plan_node(right, next, required)?;
-            for (l, r) in on {
-                validate_builtin_expr(l, next)?;
-                validate_builtin_expr(r, next)?;
-            }
-            validate_builtin_expr(left_time, next)?;
-            validate_builtin_expr(right_time, next)?;
-            validate_schema(schema)?;
-            let mut left_schema = left.schema();
-            let mut right_schema = right.schema();
-            if let Some((l_idxs, r_idxs)) = output_projection {
-                left_schema = left_schema
-                    .project(l_idxs)
-                    .map_err(|err| DistributedError::data_corruption(err.to_string()))?;
-                right_schema = right_schema
-                    .project(r_idxs)
-                    .map_err(|err| DistributedError::data_corruption(err.to_string()))?;
-            }
-            let expected = left_schema.fields.iter().chain(&right_schema.fields);
-            if schema.len() != left_schema.len() + right_schema.len()
-                || schema
-                    .fields
-                    .iter()
-                    .zip(expected)
-                    .enumerate()
-                    .any(|(index, (field, source))| {
-                        field.data_type != source.data_type
-                            || (*join_type == AsofJoinType::Left
-                                && index >= left_schema.len()
-                                && !field.nullable)
-                    })
-            {
-                exn::bail!(DistributedError::data_corruption(
-                    "Invalid ASOF output schema"
-                ));
-            }
-            Ok(())
-        }
-        PhysicalPlan::Sort { input, exprs } | PhysicalPlan::TopN { input, exprs, .. } => {
-            validate_plan_node(input, next, required)?;
-            for sort in exprs {
-                validate_builtin_expr(&sort.expr, next)?;
-            }
-            Ok(())
-        }
-        PhysicalPlan::Limit { input, .. }
-        | PhysicalPlan::Distinct { input, .. }
-        | PhysicalPlan::OrderedProducer { input } => validate_plan_node(input, next, required),
-        PhysicalPlan::Union { inputs, schema } => {
-            for input in inputs {
-                validate_plan_node(input, next, required)?;
-            }
-            validate_schema(schema)
-        }
-        PhysicalPlan::Exchange {
-            input,
-            partitioning,
-        } => {
-            validate_plan_node(input, next, required)?;
-            validate_partitioning(partitioning)
-        }
-        PhysicalPlan::ExchangeSource { schema, .. } => validate_schema(schema),
-        PhysicalPlan::Sink { input, spec } => {
-            validate_plan_node(input, next, required)?;
-            validate_sink_spec(spec)
-        }
-        PhysicalPlan::Window {
-            input,
-            window_exprs,
-            partition_limit,
-            partial,
-            schema,
-        } => {
-            validate_plan_node(input, next, required)?;
-            for w in window_exprs {
-                validate_window(w, next)?;
-            }
-            if *partial
-                && (partition_limit.is_none_or(|k| k == 0)
-                    || window_exprs.is_empty()
-                    || !window_exprs
-                        .iter()
-                        .all(|w| w.func.is_rank() && !w.order_by.is_empty() && w.filter.is_none()))
-            {
-                exn::bail!(DistributedError::data_corruption(
-                    "Partial Window requires a non-zero partition_limit and ordered unfiltered ranking functions"
-                ));
-            }
-            validate_schema(schema)?;
-            let in_schema = input.schema();
-            let out_names: Vec<&str> = schema
-                .fields
-                .get(in_schema.len()..)
-                .unwrap_or(&[])
-                .iter()
-                .map(|f| f.name.as_str())
-                .collect();
-            let expected =
-                WindowExpr::stage_schema(window_exprs, &out_names, *partition_limit, &in_schema)
-                    .map_err(|e| DistributedError::data_corruption(e.to_string()))?;
-            if schema.len() != expected.len()
-                || schema
-                    .fields
-                    .iter()
-                    .zip(&expected.fields)
-                    .any(|(a, b)| a.data_type != b.data_type)
-            {
-                exn::bail!(DistributedError::data_corruption(
-                    "Window schema does not match stage window expressions"
-                ));
-            }
-            Ok(())
-        }
-        PhysicalPlan::WithCtes { ctes, body } => {
-            for cte in ctes {
-                validate_plan_node(&cte.plan, next, required)?;
-            }
-            validate_plan_node(body, next, required)
-        }
-        PhysicalPlan::RecursiveUnion {
-            base, step, schema, ..
-        } => {
-            validate_schema(schema)?;
-            for branch in [base, step] {
-                validate_plan_node(branch, next, required)?;
-                let produced = branch.schema();
-                if produced.len() != schema.len()
-                    || produced
-                        .fields
-                        .iter()
-                        .zip(&schema.fields)
-                        .any(|(from, to)| from.data_type != to.data_type)
-                {
+                ) && !matches!(
+                    input.as_ref(),
+                    PhysicalPlan::Expand { projections, .. }
+                        if crate::operators::hash_agg::rollup::prefix_chain(projections, group_exprs.len())
+                            && match mode {
+                                HashAggMode::RollupPrunedPartial(spec) => {
+                                    spec.complete_levels < projections.len()
+                                        && schema.len() >= group_exprs.len()
+                                        && spec.final_schema.fields[..group_exprs.len()]
+                                            .iter()
+                                            .zip(&schema.fields[..group_exprs.len()])
+                                            .all(|(a, b)| a.data_type == b.data_type)
+                                }
+                                _ => true,
+                            }
+                ) {
                     exn::bail!(DistributedError::data_corruption(
-                        "Invalid recursive union schema"
+                        "Invalid prefix rollup layout"
                     ));
                 }
+                if !default_groups.is_empty()
+                    && matches!(
+                        mode,
+                        HashAggMode::Partial
+                            | HashAggMode::RollupPartial(_)
+                            | HashAggMode::RollupPrunedPartial(_)
+                    )
+                {
+                    exn::bail!(DistributedError::data_corruption(
+                        "Partial aggregate cannot synthesize default groups"
+                    ));
+                }
+                if default_key_positions
+                    .iter()
+                    .any(|i| *i >= group_exprs.len())
+                {
+                    exn::bail!(DistributedError::data_corruption(
+                        "Default group hash key out of bounds"
+                    ));
+                }
+                stack.push(input);
             }
-            Ok(())
-        }
-        PhysicalPlan::CteRef {
-            schema,
-            partitioning,
-            ..
-        } => {
-            validate_schema(schema)?;
-            if let Some(p) = partitioning {
-                validate_partitioning(p)?;
+            PhysicalPlan::HashJoin {
+                left,
+                right,
+                on,
+                null_equals_null,
+                filter,
+                schema,
+                ..
+            } => {
+                for (l, r) in on {
+                    validate_builtin_expr(l, 0)?;
+                    validate_builtin_expr(r, 0)?;
+                }
+                if let Some(f) = filter {
+                    validate_builtin_expr(f, 0)?;
+                }
+                validate_schema(schema)?;
+                if !null_equals_null.is_empty() && null_equals_null.len() != on.len() {
+                    exn::bail!(DistributedError::data_corruption(
+                        "Invalid null-safe hash join keys"
+                    ));
+                }
+                stack.push(right);
+                stack.push(left);
             }
-            Ok(())
+            PhysicalPlan::AsofJoin {
+                left,
+                right,
+                join_type,
+                on,
+                left_time,
+                right_time,
+                schema,
+                output_projection,
+                ..
+            } => {
+                for (l, r) in on {
+                    validate_builtin_expr(l, 0)?;
+                    validate_builtin_expr(r, 0)?;
+                }
+                validate_builtin_expr(left_time, 0)?;
+                validate_builtin_expr(right_time, 0)?;
+                validate_schema(schema)?;
+                let mut left_schema = left.schema();
+                let mut right_schema = right.schema();
+                if let Some((l_idxs, r_idxs)) = output_projection {
+                    left_schema = left_schema
+                        .project(l_idxs)
+                        .map_err(|err| DistributedError::data_corruption(err.to_string()))?;
+                    right_schema = right_schema
+                        .project(r_idxs)
+                        .map_err(|err| DistributedError::data_corruption(err.to_string()))?;
+                }
+                let expected = left_schema.fields.iter().chain(&right_schema.fields);
+                if schema.len() != left_schema.len() + right_schema.len()
+                    || schema
+                        .fields
+                        .iter()
+                        .zip(expected)
+                        .enumerate()
+                        .any(|(index, (field, source))| {
+                            field.data_type != source.data_type
+                                || (*join_type == AsofJoinType::Left
+                                    && index >= left_schema.len()
+                                    && !field.nullable)
+                        })
+                {
+                    exn::bail!(DistributedError::data_corruption(
+                        "Invalid ASOF output schema"
+                    ));
+                }
+                stack.push(right);
+                stack.push(left);
+            }
+            PhysicalPlan::Sort { input, exprs } | PhysicalPlan::TopN { input, exprs, .. } => {
+                for sort in exprs {
+                    validate_builtin_expr(&sort.expr, 0)?;
+                }
+                stack.push(input);
+            }
+            PhysicalPlan::Limit { input, .. }
+            | PhysicalPlan::Distinct { input, .. }
+            | PhysicalPlan::OrderedProducer { input } => stack.push(input),
+            PhysicalPlan::Union { inputs, schema } => {
+                validate_schema(schema)?;
+                for input in inputs.iter().rev() {
+                    stack.push(input);
+                }
+            }
+            PhysicalPlan::Exchange {
+                input,
+                partitioning,
+            } => {
+                validate_partitioning(partitioning)?;
+                stack.push(input);
+            }
+            PhysicalPlan::ExchangeSource { schema, .. } => validate_schema(schema)?,
+            PhysicalPlan::Sink { input, spec } => {
+                validate_sink_spec(spec)?;
+                stack.push(input);
+            }
+            PhysicalPlan::Window {
+                input,
+                window_exprs,
+                partition_limit,
+                partial,
+                schema,
+            } => {
+                for w in window_exprs {
+                    validate_window(w, 0)?;
+                }
+                if *partial
+                    && (partition_limit.is_none_or(|k| k == 0)
+                        || window_exprs.is_empty()
+                        || !window_exprs.iter().all(|w| {
+                            w.func.is_rank() && !w.order_by.is_empty() && w.filter.is_none()
+                        }))
+                {
+                    exn::bail!(DistributedError::data_corruption(
+                        "Partial Window requires a non-zero partition_limit and ordered unfiltered ranking functions"
+                    ));
+                }
+                validate_schema(schema)?;
+                let in_schema = input.schema();
+                let out_names: Vec<&str> = schema
+                    .fields
+                    .get(in_schema.len()..)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|f| f.name.as_str())
+                    .collect();
+                let expected = WindowExpr::stage_schema(
+                    window_exprs,
+                    &out_names,
+                    *partition_limit,
+                    &in_schema,
+                )
+                .map_err(|e| DistributedError::data_corruption(e.to_string()))?;
+                if schema.len() != expected.len()
+                    || schema
+                        .fields
+                        .iter()
+                        .zip(&expected.fields)
+                        .any(|(a, b)| a.data_type != b.data_type)
+                {
+                    exn::bail!(DistributedError::data_corruption(
+                        "Window schema does not match stage window expressions"
+                    ));
+                }
+                stack.push(input);
+            }
+            PhysicalPlan::WithCtes { ctes, body } => {
+                stack.push(body);
+                for cte in ctes.iter().rev() {
+                    stack.push(&cte.plan);
+                }
+            }
+            PhysicalPlan::RecursiveUnion {
+                base, step, schema, ..
+            } => {
+                validate_schema(schema)?;
+                for branch in [base, step] {
+                    let produced = branch.schema();
+                    if produced.len() != schema.len()
+                        || produced
+                            .fields
+                            .iter()
+                            .zip(&schema.fields)
+                            .any(|(from, to)| from.data_type != to.data_type)
+                    {
+                        exn::bail!(DistributedError::data_corruption(
+                            "Invalid recursive union schema"
+                        ));
+                    }
+                }
+                stack.push(step);
+                stack.push(base);
+            }
+            PhysicalPlan::CteRef {
+                schema,
+                partitioning,
+                ..
+            } => {
+                validate_schema(schema)?;
+                if let Some(p) = partitioning {
+                    validate_partitioning(p)?;
+                }
+            }
         }
     }
+
+    Ok(JobRequirements {
+        scalars: required.scalars.into_iter().collect(),
+        aggregates: required.aggregates.into_iter().collect(),
+    })
 }
 
-#[stacksafe::stacksafe]
 pub(crate) fn validate_profile_node(
     node: &ExecutionProfileNode,
-    depth: usize,
+    _depth: usize,
 ) -> exn::Result<(), DistributedError> {
-    if depth >= MAX_TREE_DEPTH {
-        exn::bail!(DistributedError::data_corruption(
-            "Wire nesting depth exceeds the decode limit"
-        ));
-    }
-    for child in &node.children {
-        validate_profile_node(child, depth + 1)?;
+    let mut stack = vec![node];
+    let mut visited = 0usize;
+    while let Some(cur) = stack.pop() {
+        visited += 1;
+        if visited > MAX_PLAN_NODES {
+            exn::bail!(DistributedError::data_corruption(
+                "Wire execution profile node count exceeds the decode limit"
+            ));
+        }
+        for child in cur.children.iter().rev() {
+            stack.push(child);
+        }
     }
     Ok(())
 }

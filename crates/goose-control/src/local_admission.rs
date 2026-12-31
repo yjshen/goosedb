@@ -72,7 +72,11 @@ pub fn materializes(plan: &LogicalPlan) -> bool {
 fn aggregate_state_grows(expr: &Expr) -> bool {
     expr.any_expr(&mut |child| match child {
         Expr::Aggregate { func, distinct, .. } => {
-            *distinct || func.is_holistic() || func.accepts_order_by()
+            *distinct
+                || func.is_holistic()
+                || func
+                    .builtin()
+                    .is_some_and(goose_ir::AggFunc::accepts_order_by)
         }
         _ => false,
     })

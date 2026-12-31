@@ -844,10 +844,10 @@ mod tests {
                             };
                             let spec = AggSpec::from_expr(
                                 &Expr::Aggregate {
-                                    func,
+                                    func: func.into(),
                                     args: vec![case.clone()],
 
-                                    order_by: Vec::new(),
+                                    order_by: Box::default(),
                                     distinct: false,
                                     filter: None,
                                     data_type: DataType::Null,

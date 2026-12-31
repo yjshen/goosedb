@@ -563,9 +563,9 @@ fn validate_exploratory_key(
 fn summary_agg(func: AggFunc, args: Vec<Expr>, data_type: DataType, label: &str) -> (Expr, String) {
     (
         Expr::Aggregate {
-            func,
+            func: func.into(),
             args,
-            order_by: Vec::new(),
+            order_by: Box::default(),
             distinct: false,
             ignore_nulls: false,
             limit: None,

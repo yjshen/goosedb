@@ -152,6 +152,7 @@ pub(crate) fn apply(
                 spec.arg_expr
                     .iter()
                     .chain(&spec.extra_arg)
+                    .chain(&spec.external_args)
                     .chain(&spec.filter_expr)
                     .chain(spec.order_by.iter().map(|sort| &sort.expr))
             }));

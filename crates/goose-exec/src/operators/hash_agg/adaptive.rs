@@ -286,19 +286,24 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
         }
     }
 
-    pub fn promote_if_needed(&mut self, num_partitions: usize, threshold: usize) {
+    pub fn promote_if_needed(
+        &mut self,
+        num_partitions: usize,
+        threshold: usize,
+    ) -> exn::Result<(), ExecError> {
         if num_partitions <= 1 {
-            return;
+            return Ok(());
         }
         if matches!(self, Self::Local { table, .. } if table.num_groups > threshold || table.approx_memory_bytes() > TARGET_LOCAL_L2_BYTES)
         {
-            self.force_promote(num_partitions);
+            self.force_promote(num_partitions)?;
         }
+        Ok(())
     }
 
-    pub fn force_promote(&mut self, num_partitions: usize) {
+    pub fn force_promote(&mut self, num_partitions: usize) -> exn::Result<(), ExecError> {
         if self.is_partitioned() {
-            return;
+            return Ok(());
         }
         let dummy = Self::Partitioned {
             partitions: Vec::new(),
@@ -316,7 +321,7 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
         } = std::mem::replace(self, dummy)
         {
             *self = Self::Partitioned {
-                partitions: table.split_into_partitions(num_partitions),
+                partitions: table.split_into_partitions(num_partitions)?,
                 hash_buf,
                 part_rows: vec![Vec::new(); num_partitions],
                 part_gids: vec![Vec::new(); num_partitions],
@@ -324,12 +329,13 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
                 radix_decided: false,
             };
         }
+        Ok(())
     }
 
     /// Expands an already-`Partitioned` state to a larger power-of-two `target_partitions`
     /// by splitting each existing partition independently into `target_partitions / old_parts`
     /// sub-partitions, dropping each old partition immediately to bound peak memory.
-    pub fn repartition_to(&mut self, target_partitions: usize) {
+    pub fn repartition_to(&mut self, target_partitions: usize) -> exn::Result<(), ExecError> {
         let Self::Partitioned {
             partitions,
             part_rows,
@@ -337,12 +343,12 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
             ..
         } = self
         else {
-            self.force_promote(target_partitions);
-            return;
+            self.force_promote(target_partitions)?;
+            return Ok(());
         };
         let old_parts = partitions.len();
         if old_parts >= target_partitions {
-            return;
+            return Ok(());
         }
         debug_assert!(old_parts.is_power_of_two() && target_partitions.is_power_of_two());
         let old = std::mem::take(partitions);
@@ -350,7 +356,7 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
             (0..target_partitions).map(|_| None).collect();
         for (p, tbl) in old.into_iter().enumerate() {
             for (sub, sub_tbl) in tbl
-                .split_into_sub_partitions(old_parts, target_partitions)
+                .split_into_sub_partitions(old_parts, target_partitions)?
                 .into_iter()
                 .enumerate()
             {
@@ -360,16 +366,18 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
         *partitions = new_parts.into_iter().map(Option::unwrap).collect();
         part_rows.resize_with(target_partitions, Vec::new);
         part_gids.resize_with(target_partitions, Vec::new);
+        Ok(())
     }
 
-    fn ensure_partitioned(&mut self, target_partitions: usize) {
+    fn ensure_partitioned(&mut self, target_partitions: usize) -> exn::Result<(), ExecError> {
         match self {
-            Self::Local { .. } => self.force_promote(target_partitions),
+            Self::Local { .. } => self.force_promote(target_partitions)?,
             Self::Partitioned { partitions, .. } if partitions.len() < target_partitions => {
-                self.repartition_to(target_partitions);
+                self.repartition_to(target_partitions)?;
             }
             Self::Partitioned { .. } => {}
         }
+        Ok(())
     }
 
     pub fn mark_radix_decided(&mut self) {
@@ -439,13 +447,13 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
         let locked: Vec<_> = states.into_iter().map(|s| Mutex::new(Some(s))).collect();
         let promoted = MorselThreadPool::global().map(locked.len(), num_drivers, |i| {
             let mut st = locked[i].lock().take().unwrap();
-            st.ensure_partitioned(target_parts);
-            st
+            st.ensure_partitioned(target_parts)?;
+            Ok::<_, exn::Exn<ExecError>>(st)
         });
         let mut per_part: Vec<Vec<AggHashTable<K>>> =
             (0..target_parts).map(|_| Vec::new()).collect();
         for st in promoted {
-            let Self::Partitioned { partitions, .. } = st else {
+            let Self::Partitioned { partitions, .. } = st? else {
                 unreachable!()
             };
             for (p, tbl) in partitions.into_iter().enumerate() {
@@ -522,9 +530,9 @@ fn merge_or_spill<K: GroupKeyStore>(
     charge: &mut MemoryReservation,
     spill: Option<&crate::operators::hash_agg::spill::AggSpillCoordinator>,
 ) -> exn::Result<bool, ExecError> {
-    match base.merge_from(&mut donor, charge) {
-        Ok(()) => Ok(false),
-        Err(error) => {
+    match base.try_merge_from(&mut donor, charge)? {
+        super::Ingest::Applied => Ok(false),
+        super::Ingest::Denied(error) => {
             let Some(spill) =
                 spill.filter(|_| error.code == goose_ir::ErrorCode::MemoryLimitExceeded)
             else {
@@ -725,23 +733,27 @@ impl DriverAggState {
         }
     }
 
-    pub fn promote_if_needed(&mut self, num_partitions: usize, threshold: usize) {
+    pub fn promote_if_needed(
+        &mut self,
+        num_partitions: usize,
+        threshold: usize,
+    ) -> exn::Result<(), ExecError> {
         match self {
-            Self::Global { .. } | Self::Perfect(_) | Self::Radix(_) => {}
+            Self::Global { .. } | Self::Perfect(_) | Self::Radix(_) => Ok(()),
             other => on_adaptive!(other, s => s.promote_if_needed(num_partitions, threshold)),
         }
     }
 
-    pub fn force_promote(&mut self, num_partitions: usize) {
+    pub fn force_promote(&mut self, num_partitions: usize) -> exn::Result<(), ExecError> {
         match self {
-            Self::Global { .. } | Self::Perfect(_) | Self::Radix(_) => {}
+            Self::Global { .. } | Self::Perfect(_) | Self::Radix(_) => Ok(()),
             other => on_adaptive!(other, s => s.force_promote(num_partitions)),
         }
     }
 
-    pub fn repartition_to(&mut self, target_partitions: usize) {
+    pub fn repartition_to(&mut self, target_partitions: usize) -> exn::Result<(), ExecError> {
         match self {
-            Self::Global { .. } | Self::Perfect(_) | Self::Radix(_) => {}
+            Self::Global { .. } | Self::Perfect(_) | Self::Radix(_) => Ok(()),
             other => on_adaptive!(other, s => s.repartition_to(target_partitions)),
         }
     }

@@ -77,7 +77,7 @@ pub struct PhysicalCteDef {
 
 /// A physical operator and its inputs. Workers receive these trees in archived stage plans.
 /// Keep existing variants in declaration order to preserve their rkyv tags.
-#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[derive(Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 #[rkyv(
     serialize_bounds(
         __S: rkyv::ser::Writer + rkyv::ser::Allocator + rkyv::ser::Sharing,
@@ -97,19 +97,19 @@ pub enum PhysicalPlan {
         mode: goose_ir::UnnestMode,
         /// LEFT UNNEST join condition, evaluated on each expanded row.
         outer_on: Option<Expr>,
-        #[rkyv(omit_bounds)]
+        #[rkyv(omit_bounds, with = crate::distributed::protocol::plan_codec::StackSafeBox)]
         input: Box<Self>,
         exprs: Vec<Expr>,
         fields: Vec<goose_ir::Field>,
     },
     Expand {
-        #[rkyv(omit_bounds)]
+        #[rkyv(omit_bounds, with = crate::distributed::protocol::plan_codec::StackSafeBox)]
         input: Box<Self>,
         projections: Vec<Vec<Expr>>,
         schema: Schema,
     },
     Window {
-        #[rkyv(omit_bounds)]
+        #[rkyv(omit_bounds, with = crate::distributed::protocol::plan_codec::StackSafeBox)]
         input: Box<Self>,
         window_exprs: Vec<goose_ir::WindowExpr>,
         #[rkyv(with = rkyv::with::Map<goose_ir::rkyv_ext::UsizeAsU64>)]
@@ -121,7 +121,7 @@ pub enum PhysicalPlan {
     WithCtes {
         #[rkyv(omit_bounds)]
         ctes: Vec<PhysicalCteDef>,
-        #[rkyv(omit_bounds)]
+        #[rkyv(omit_bounds, with = crate::distributed::protocol::plan_codec::StackSafeBox)]
         body: Box<PhysicalPlan>,
     },
     CteRef {
@@ -143,12 +143,12 @@ pub enum PhysicalPlan {
     },
 
     Filter {
-        #[rkyv(omit_bounds)]
+        #[rkyv(omit_bounds, with = crate::distributed::protocol::plan_codec::StackSafeBox)]
         input: Box<PhysicalPlan>,
         predicate: Expr,
     },
     Project {
-        #[rkyv(omit_bounds)]
+        #[rkyv(omit_bounds, with = crate::distributed::protocol::plan_codec::StackSafeBox)]
         input: Box<PhysicalPlan>,
         exprs: Vec<Expr>,
         schema: Schema,
@@ -158,7 +158,7 @@ pub enum PhysicalPlan {
         default_key_positions: Vec<usize>,
         default_groups: Vec<Vec<ScalarValue>>,
 
-        #[rkyv(omit_bounds)]
+        #[rkyv(omit_bounds, with = crate::distributed::protocol::plan_codec::StackSafeBox)]
         input: Box<PhysicalPlan>,
         group_exprs: Vec<Expr>,
         aggr_exprs: Vec<Expr>,
@@ -173,9 +173,9 @@ pub enum PhysicalPlan {
     HashJoin {
         #[rkyv(with = rkyv::with::Skip)]
         build_side: BuildSide,
-        #[rkyv(omit_bounds)]
+        #[rkyv(omit_bounds, with = crate::distributed::protocol::plan_codec::StackSafeBox)]
         left: Box<PhysicalPlan>,
-        #[rkyv(omit_bounds)]
+        #[rkyv(omit_bounds, with = crate::distributed::protocol::plan_codec::StackSafeBox)]
         right: Box<PhysicalPlan>,
 
         join_type: JoinType,
@@ -188,9 +188,9 @@ pub enum PhysicalPlan {
         output_projection: Option<(Vec<usize>, Vec<usize>)>,
     },
     AsofJoin {
-        #[rkyv(omit_bounds)]
+        #[rkyv(omit_bounds, with = crate::distributed::protocol::plan_codec::StackSafeBox)]
         left: Box<PhysicalPlan>,
-        #[rkyv(omit_bounds)]
+        #[rkyv(omit_bounds, with = crate::distributed::protocol::plan_codec::StackSafeBox)]
         right: Box<PhysicalPlan>,
 
         join_type: AsofJoinType,
@@ -204,19 +204,19 @@ pub enum PhysicalPlan {
     },
 
     Sort {
-        #[rkyv(omit_bounds)]
+        #[rkyv(omit_bounds, with = crate::distributed::protocol::plan_codec::StackSafeBox)]
         input: Box<PhysicalPlan>,
         exprs: Vec<SortExpr>,
     },
     TopN {
-        #[rkyv(omit_bounds)]
+        #[rkyv(omit_bounds, with = crate::distributed::protocol::plan_codec::StackSafeBox)]
         input: Box<PhysicalPlan>,
         exprs: Vec<SortExpr>,
         #[rkyv(with = goose_ir::rkyv_ext::UsizeAsU64)]
         fetch: usize,
     },
     Limit {
-        #[rkyv(omit_bounds)]
+        #[rkyv(omit_bounds, with = crate::distributed::protocol::plan_codec::StackSafeBox)]
         input: Box<PhysicalPlan>,
         #[rkyv(with = goose_ir::rkyv_ext::UsizeAsU64)]
         skip: usize,
@@ -226,24 +226,24 @@ pub enum PhysicalPlan {
 
     Distinct {
         partial: bool,
-        #[rkyv(omit_bounds)]
+        #[rkyv(omit_bounds, with = crate::distributed::protocol::plan_codec::StackSafeBox)]
         input: Box<PhysicalPlan>,
     },
     Union {
-        #[rkyv(omit_bounds)]
+        #[rkyv(omit_bounds, with = crate::distributed::protocol::plan_codec::StackSafeVec)]
         inputs: Vec<PhysicalPlan>,
         schema: Schema,
     },
 
     Exchange {
-        #[rkyv(omit_bounds)]
+        #[rkyv(omit_bounds, with = crate::distributed::protocol::plan_codec::StackSafeBox)]
         input: Box<PhysicalPlan>,
         partitioning: Partitioning,
     },
     /// Complete, locally planned input whose original row order is observable.
     /// Its exchange has one producer and one writer, regardless of the target layout.
     OrderedProducer {
-        #[rkyv(omit_bounds)]
+        #[rkyv(omit_bounds, with = crate::distributed::protocol::plan_codec::StackSafeBox)]
         input: Box<Self>,
     },
     /// Synthetic source representing pre-shuffled batches delivered to a distributed stage.
@@ -258,7 +258,7 @@ pub enum PhysicalPlan {
     /// Streaming parallel table/file sink operator (Parquet / Hive-partitioned Parquet / Iceberg
     /// v3/v2).
     Sink {
-        #[rkyv(omit_bounds)]
+        #[rkyv(omit_bounds, with = crate::distributed::protocol::plan_codec::StackSafeBox)]
         input: Box<PhysicalPlan>,
         spec: SinkSpec,
     },
@@ -268,9 +268,9 @@ pub enum PhysicalPlan {
     /// defined outside this node.
     RecursiveUnion {
         id: u64,
-        #[rkyv(omit_bounds)]
+        #[rkyv(omit_bounds, with = crate::distributed::protocol::plan_codec::StackSafeBox)]
         base: Box<PhysicalPlan>,
-        #[rkyv(omit_bounds)]
+        #[rkyv(omit_bounds, with = crate::distributed::protocol::plan_codec::StackSafeBox)]
         step: Box<PhysicalPlan>,
         distinct: bool,
         max_iterations: u64,
@@ -442,5 +442,211 @@ impl PhysicalPlan {
 
     pub fn schema(&self) -> Schema {
         self.schema_ref().into_owned()
+    }
+}
+
+impl Clone for PhysicalPlan {
+    #[stacksafe::stacksafe]
+    fn clone(&self) -> Self {
+        match self {
+            Self::Unnest {
+                mode,
+                outer_on,
+                input,
+                exprs,
+                fields,
+            } => Self::Unnest {
+                mode: *mode,
+                outer_on: outer_on.clone(),
+                input: input.clone(),
+                exprs: exprs.clone(),
+                fields: fields.clone(),
+            },
+            Self::Expand {
+                input,
+                projections,
+                schema,
+            } => Self::Expand {
+                input: input.clone(),
+                projections: projections.clone(),
+                schema: schema.clone(),
+            },
+            Self::Window {
+                input,
+                window_exprs,
+                partition_limit,
+                partial,
+                schema,
+            } => Self::Window {
+                input: input.clone(),
+                window_exprs: window_exprs.clone(),
+                partition_limit: *partition_limit,
+                partial: *partial,
+                schema: schema.clone(),
+            },
+            Self::WithCtes { ctes, body } => Self::WithCtes {
+                ctes: ctes.clone(),
+                body: body.clone(),
+            },
+            Self::CteRef {
+                id,
+                schema,
+                partitioning,
+            } => Self::CteRef {
+                id: *id,
+                schema: schema.clone(),
+                partitioning: partitioning.clone(),
+            },
+            Self::Scan { spec } => Self::Scan { spec: spec.clone() },
+            Self::Values { schema, rows } => Self::Values {
+                schema: schema.clone(),
+                rows: rows.clone(),
+            },
+            Self::EmptyRelation {
+                produce_one_row,
+                schema,
+            } => Self::EmptyRelation {
+                produce_one_row: *produce_one_row,
+                schema: schema.clone(),
+            },
+            Self::Filter { input, predicate } => Self::Filter {
+                input: input.clone(),
+                predicate: predicate.clone(),
+            },
+            Self::Project {
+                input,
+                exprs,
+                schema,
+            } => Self::Project {
+                input: input.clone(),
+                exprs: exprs.clone(),
+                schema: schema.clone(),
+            },
+            Self::HashAgg {
+                default_key_positions,
+                default_groups,
+                input,
+                group_exprs,
+                aggr_exprs,
+                mode,
+                schema,
+            } => Self::HashAgg {
+                default_key_positions: default_key_positions.clone(),
+                default_groups: default_groups.clone(),
+                input: input.clone(),
+                group_exprs: group_exprs.clone(),
+                aggr_exprs: aggr_exprs.clone(),
+                mode: mode.clone(),
+                schema: schema.clone(),
+            },
+            Self::HashJoin {
+                build_side,
+                left,
+                right,
+                join_type,
+                on,
+                null_equals_null,
+                filter,
+                schema,
+                output_projection,
+            } => Self::HashJoin {
+                build_side: build_side.clone(),
+                left: left.clone(),
+                right: right.clone(),
+                join_type: *join_type,
+                on: on.clone(),
+                null_equals_null: null_equals_null.clone(),
+                filter: filter.clone(),
+                schema: schema.clone(),
+                output_projection: output_projection.clone(),
+            },
+            Self::AsofJoin {
+                left,
+                right,
+                join_type,
+                on,
+                left_time,
+                right_time,
+                match_op,
+                schema,
+                output_projection,
+            } => Self::AsofJoin {
+                left: left.clone(),
+                right: right.clone(),
+                join_type: *join_type,
+                on: on.clone(),
+                left_time: left_time.clone(),
+                right_time: right_time.clone(),
+                match_op: *match_op,
+                schema: schema.clone(),
+                output_projection: output_projection.clone(),
+            },
+            Self::Sort { input, exprs } => Self::Sort {
+                input: input.clone(),
+                exprs: exprs.clone(),
+            },
+            Self::TopN {
+                input,
+                exprs,
+                fetch,
+            } => Self::TopN {
+                input: input.clone(),
+                exprs: exprs.clone(),
+                fetch: *fetch,
+            },
+            Self::Limit { input, skip, fetch } => Self::Limit {
+                input: input.clone(),
+                skip: *skip,
+                fetch: *fetch,
+            },
+            Self::Distinct { partial, input } => Self::Distinct {
+                partial: *partial,
+                input: input.clone(),
+            },
+            Self::Union { inputs, schema } => Self::Union {
+                inputs: inputs.clone(),
+                schema: schema.clone(),
+            },
+            Self::Exchange {
+                input,
+                partitioning,
+            } => Self::Exchange {
+                input: input.clone(),
+                partitioning: partitioning.clone(),
+            },
+            Self::OrderedProducer { input } => Self::OrderedProducer {
+                input: input.clone(),
+            },
+            Self::ExchangeSource {
+                has_filter_or_reduction,
+                estimated_base_rows,
+                exchange_id,
+                schema,
+            } => Self::ExchangeSource {
+                has_filter_or_reduction: *has_filter_or_reduction,
+                estimated_base_rows: *estimated_base_rows,
+                exchange_id: *exchange_id,
+                schema: schema.clone(),
+            },
+            Self::Sink { input, spec } => Self::Sink {
+                input: input.clone(),
+                spec: spec.clone(),
+            },
+            Self::RecursiveUnion {
+                id,
+                base,
+                step,
+                distinct,
+                max_iterations,
+                schema,
+            } => Self::RecursiveUnion {
+                id: *id,
+                base: base.clone(),
+                step: step.clone(),
+                distinct: *distinct,
+                max_iterations: *max_iterations,
+                schema: schema.clone(),
+            },
+        }
     }
 }

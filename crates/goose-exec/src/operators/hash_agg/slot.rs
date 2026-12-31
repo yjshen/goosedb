@@ -23,6 +23,7 @@
 
 pub mod columnar;
 pub mod emit;
+pub(crate) mod external;
 pub(crate) mod partial_state;
 pub mod scalar;
 pub mod spec;

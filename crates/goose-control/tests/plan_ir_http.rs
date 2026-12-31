@@ -32,20 +32,25 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::UserErrorDetail;
 use goose_ir::Volatility;
+use goose_plan::ExpectedField;
 use goose_plan::ExprId;
 use goose_plan::ExprNode;
 use goose_plan::NodeId;
 use goose_plan::PLAN_PROTOCOL_VERSION;
+use goose_plan::PlanAggExpr;
 use goose_plan::PlanBinaryOp;
 use goose_plan::PlanEnvelope;
 use goose_plan::PlanField;
+use goose_plan::PlanGroupExpr;
 use goose_plan::PlanLiteral;
 use goose_plan::PlanNode;
 use goose_plan::PlanOptions;
+use goose_plan::PlanSortExpr;
 use goose_plan::PlanType;
 use goose_plan::ProjectItem;
 use goose_plan::ScanBinding;
 use goose_vector::RowVector;
+use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 use serde_json::Value;
 use serde_json::json;
@@ -133,7 +138,219 @@ fn build_udf_registry() -> Arc<UdfRegistry> {
     builder
         .register_scalar(Arc::new(RaiseOnNegativeUdf))
         .unwrap();
+    builder
+        .register_aggregate(Arc::new(DistLatchSumUdaf))
+        .unwrap();
     Arc::new(builder.build())
+}
+
+struct DistLatchSumUdaf;
+
+impl AggregateUdf for DistLatchSumUdaf {
+    fn id(&self) -> FunctionId {
+        FunctionId::new("spark", "DIST_LATCH_SUM", 1)
+    }
+
+    fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+        if req.argument_types.len() == 1
+            && matches!(req.argument_types[0], DataType::Int64 | DataType::Null)
+        {
+            Ok(ResolvedSignature {
+                argument_types: vec![DataType::Int64],
+            })
+        } else {
+            Err(UdfValueError::InvalidCast("expected (Int64)".into()).into())
+        }
+    }
+
+    fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+        Ok(vec![1])
+    }
+
+    fn restore(
+        &self,
+        arg_types: &[DataType],
+        payload: &[u8],
+    ) -> Result<(AggregateFacts, Arc<dyn BoundAggregate>), UdfError> {
+        if arg_types != [DataType::Int64] || payload.len() != 1 || payload[0] > 1 {
+            return Err(UdfFatalError::InvalidPayload("payload must be [0] or [1]".into()).into());
+        }
+        Ok((
+            AggregateFacts {
+                return_type: DataType::Int64,
+                nullable: true,
+                state_fields: vec![
+                    StateField {
+                        name: "sum".into(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    },
+                    StateField {
+                        name: "has_val".into(),
+                        data_type: DataType::Boolean,
+                        nullable: false,
+                    },
+                    StateField {
+                        name: "overflowed".into(),
+                        data_type: DataType::Boolean,
+                        nullable: false,
+                    },
+                ],
+                bytes_per_group: 64,
+            },
+            Arc::new(DistLatchSumBound {
+                strict: payload[0] == 1,
+            }),
+        ))
+    }
+}
+
+struct DistLatchSumBound {
+    strict: bool,
+}
+
+impl BoundAggregate for DistLatchSumBound {
+    fn create_accumulator(&self) -> Box<dyn GroupsAccumulator> {
+        Box::new(DistLatchSumAcc {
+            strict: self.strict,
+            sums: Vec::new(),
+            has_val: Vec::new(),
+            overflowed: Vec::new(),
+        })
+    }
+}
+
+struct DistLatchSumAcc {
+    strict: bool,
+    sums: Vec<i64>,
+    has_val: Vec<bool>,
+    overflowed: Vec<bool>,
+}
+
+impl GroupsAccumulator for DistLatchSumAcc {
+    fn resize(&mut self, total_groups: usize) {
+        self.sums.resize(total_groups, 0);
+        self.has_val.resize(total_groups, false);
+        self.overflowed.resize(total_groups, false);
+    }
+
+    fn update_batch(
+        &mut self,
+        args: &[&Vector],
+        group_ids: &[u32],
+        active: Option<&SelectivityVector>,
+        _ctx: &EvalContext<'_>,
+    ) -> Result<(), UdfError> {
+        let input = args[0];
+        for (row, &gid) in group_ids.iter().enumerate() {
+            if active.is_some_and(|m| !m.is_selected(row)) {
+                continue;
+            }
+            if let ScalarValue::Int64(v) = input.get_scalar(row) {
+                let g = gid as usize;
+                self.has_val[g] = true;
+                if !self.overflowed[g] {
+                    match self.sums[g].checked_add(v) {
+                        Some(s) => self.sums[g] = s,
+                        None => self.overflowed[g] = true,
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn merge_batch(
+        &mut self,
+        states: &[&Vector],
+        group_ids: &[u32],
+        active: Option<&SelectivityVector>,
+        _ctx: &EvalContext<'_>,
+    ) -> Result<(), UdfError> {
+        let sums = states[0];
+        let has_vals = states[1];
+        let overflows = states[2];
+        for (row, &gid) in group_ids.iter().enumerate() {
+            if active.is_some_and(|m| !m.is_selected(row)) {
+                continue;
+            }
+            let ScalarValue::Int64(s) = sums.get_scalar(row) else {
+                unreachable!()
+            };
+            let ScalarValue::Boolean(hv) = has_vals.get_scalar(row) else {
+                unreachable!()
+            };
+            let ScalarValue::Boolean(ov) = overflows.get_scalar(row) else {
+                unreachable!()
+            };
+            if !hv {
+                continue;
+            }
+            let g = gid as usize;
+            self.has_val[g] = true;
+            if self.overflowed[g] || ov {
+                self.overflowed[g] = true;
+            } else {
+                match self.sums[g].checked_add(s) {
+                    Some(sum) => self.sums[g] = sum,
+                    None => self.overflowed[g] = true,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_state(&self, _ctx: &EvalContext<'_>) -> Result<Vec<Vector>, UdfError> {
+        let s: Vec<_> = self.sums.iter().copied().map(ScalarValue::Int64).collect();
+        let hv: Vec<_> = self
+            .has_val
+            .iter()
+            .copied()
+            .map(ScalarValue::Boolean)
+            .collect();
+        let ov: Vec<_> = self
+            .overflowed
+            .iter()
+            .copied()
+            .map(ScalarValue::Boolean)
+            .collect();
+        Ok(vec![
+            Vector::from_scalars(&DataType::Int64, &s)
+                .map_err(|e| UdfFatalError::ContractViolation(e.to_string()))?,
+            Vector::from_scalars(&DataType::Boolean, &hv)
+                .map_err(|e| UdfFatalError::ContractViolation(e.to_string()))?,
+            Vector::from_scalars(&DataType::Boolean, &ov)
+                .map_err(|e| UdfFatalError::ContractViolation(e.to_string()))?,
+        ])
+    }
+
+    fn evaluate(&self, _ctx: &EvalContext<'_>) -> Result<Vector, UdfError> {
+        let mut out = Vec::with_capacity(self.sums.len());
+        for i in 0..self.sums.len() {
+            if self.overflowed[i] {
+                if self.strict {
+                    return Err(UdfValueError::Structured {
+                        code: ErrorCode::Overflow,
+                        message: "DIST_LATCH_SUM overflow".into(),
+                        detail: UserErrorDetail {
+                            error_class: "ARITHMETIC_OVERFLOW".into(),
+                            sqlstate: Some("22003".into()),
+                            exception_kind: Some("SparkArithmeticException".into()),
+                            parameters: vec![("op".into(), "DIST_LATCH_SUM".into())],
+                        },
+                    }
+                    .into());
+                }
+                out.push(ScalarValue::Null(DataType::Int64));
+            } else if self.has_val[i] {
+                out.push(ScalarValue::Int64(self.sums[i]));
+            } else {
+                out.push(ScalarValue::Null(DataType::Int64));
+            }
+        }
+        Vector::from_scalars(&DataType::Int64, &out)
+            .map_err(|e| UdfFatalError::ContractViolation(e.to_string()).into())
+    }
 }
 
 struct ServerGuard {
@@ -536,4 +753,316 @@ async fn distributed_multi_worker_plan_execution_and_user_error_propagation() {
 
     drop(w1);
     drop(w2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn distributed_and_http_udaf_aggregate_parquet_user_error_and_deep_plan() {
+    let registry = build_udf_registry();
+    let mut cfg = ControlPlaneConfig {
+        num_threads: 2,
+        mode: "coordinator".into(),
+        scale_out_threshold_bytes: 1,
+        udf_registry: Arc::clone(&registry),
+        ..Default::default()
+    };
+    cfg.allow_local_paths = true;
+    let control = ControlPlane::new(cfg);
+
+    let make_worker = |reg: Arc<UdfRegistry>| {
+        let mut wcfg = ExecutionConfig::default().with_num_drivers(2);
+        wcfg.udf_registry = reg;
+        WorkerNode::start_with_storage("127.0.0.1:0", wcfg, goose_io::io_storage_provider())
+            .unwrap()
+    };
+    let w1 = make_worker(Arc::clone(&registry));
+    let w2 = make_worker(Arc::clone(&registry));
+    control
+        .register_worker("w1".into(), w1.addr(), None, 2)
+        .unwrap();
+    control
+        .register_worker("w2".into(), w2.addr(), None, 2)
+        .unwrap();
+
+    // Write 2 Parquet files so distributed workers execute Partial -> Exchange -> Final UDAF.
+    let tmp = tempfile::tempdir().unwrap();
+    let pq_schema = Arc::new(Schema::new(vec![
+        Field::new("ignored", DataType::Int64, false),
+        Field::new("grp", DataType::Int64, false),
+        Field::new("amt", DataType::Int64, false),
+    ]));
+    let write_part = |name: &str, rows: &[(i64, i64, i64)]| -> String {
+        let path = tmp.path().join(name);
+        let c0: Vec<_> = rows.iter().map(|r| ScalarValue::Int64(r.0)).collect();
+        let c1: Vec<_> = rows.iter().map(|r| ScalarValue::Int64(r.1)).collect();
+        let c2: Vec<_> = rows.iter().map(|r| ScalarValue::Int64(r.2)).collect();
+        let batch = RowVector::new(
+            pq_schema.clone(),
+            vec![
+                Vector::from_scalars(&DataType::Int64, &c0).unwrap(),
+                Vector::from_scalars(&DataType::Int64, &c1).unwrap(),
+                Vector::from_scalars(&DataType::Int64, &c2).unwrap(),
+            ],
+        )
+        .unwrap();
+        goose_io::write_parquet_file(&path, &pq_schema, &[batch], 1024).unwrap();
+        path.to_string_lossy().into_owned()
+    };
+
+    let p1 = write_part("part0.parquet", &[(0, 1, 100), (0, 2, 50), (0, 3, 7)]);
+    let p2 = write_part("part1.parquet", &[(0, 1, 250), (0, 2, 75), (0, 3, 3)]);
+
+    // 1. Distributed 2-worker multi-file Parquet scan + projection + Partial->Exchange->Final UDAF.
+    let dist_agg_plan = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(2),
+        nodes: vec![
+            PlanNode::TableScan {
+                scan_id: 0,
+                projection: Some(vec![1, 2]),
+                expected_schema: Some(vec![
+                    ExpectedField {
+                        name: "grp".into(),
+                        data_type: PlanType::Int64,
+                        nullable: true,
+                    },
+                    ExpectedField {
+                        name: "amt".into(),
+                        data_type: PlanType::Int64,
+                        nullable: true,
+                    },
+                ]),
+            },
+            PlanNode::Aggregate {
+                input: NodeId(0),
+                group_exprs: vec![PlanGroupExpr {
+                    expr: ExprId(0),
+                    alias: "grp".into(),
+                }],
+                aggr_exprs: vec![
+                    PlanAggExpr::Builtin {
+                        func: "COUNT".into(),
+                        args: vec![],
+                        distinct: false,
+                        filter: None,
+                        ignore_nulls: false,
+                        alias: "cnt".into(),
+                    },
+                    PlanAggExpr::External {
+                        namespace: "spark".into(),
+                        name: "DIST_LATCH_SUM".into(),
+                        version: 1,
+                        payload: vec![1],
+                        args: vec![ExprId(1)],
+                        distinct: false,
+                        filter: None,
+                        alias: "total".into(),
+                    },
+                ],
+                grouping_sets: vec![],
+                default_groups: vec![],
+            },
+            PlanNode::Sort {
+                input: NodeId(1),
+                exprs: vec![PlanSortExpr {
+                    expr: ExprId(0),
+                    asc: true,
+                    nulls_first: false,
+                }],
+            },
+        ],
+        exprs: vec![ExprNode::Column { index: 0 }, ExprNode::Column { index: 1 }],
+        scans: vec![ScanBinding::ParquetFiles {
+            locations: vec![p1, p2],
+        }],
+        options: PlanOptions::default(),
+    };
+    let resp = control.execute_plan(&dist_agg_plan, None).unwrap();
+    assert_eq!(resp.routing_mode, RoutingMode::DistributedCluster);
+    assert_eq!(resp.total_rows, 3);
+    let rows: Vec<(ScalarValue, ScalarValue, ScalarValue)> = resp
+        .batches
+        .into_iter()
+        .flat_map(|b| {
+            let b = b.into_compact();
+            (0..b.num_rows)
+                .map(|r| {
+                    (
+                        b.columns[0].get_scalar(r),
+                        b.columns[1].get_scalar(r),
+                        b.columns[2].get_scalar(r),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (
+                ScalarValue::Int64(1),
+                ScalarValue::Int64(2),
+                ScalarValue::Int64(350)
+            ),
+            (
+                ScalarValue::Int64(2),
+                ScalarValue::Int64(2),
+                ScalarValue::Int64(125)
+            ),
+            (
+                ScalarValue::Int64(3),
+                ScalarValue::Int64(2),
+                ScalarValue::Int64(10)
+            ),
+        ]
+    );
+
+    // 2. Distributed UDAF overflow in Final evaluate() propagates structured UserErrorDetail
+    //    both directly via ControlPlane and over HTTP POST /api/v1/plan!
+    let ov1 = write_part("ov0.parquet", &[(0, 1, i64::MAX), (0, 2, 10)]);
+    let ov2 = write_part("ov1.parquet", &[(0, 1, 5), (0, 2, 20)]);
+    let mut overflow_plan = dist_agg_plan.clone();
+    overflow_plan.scans = vec![ScanBinding::ParquetFiles {
+        locations: vec![ov1, ov2],
+    }];
+
+    let err = control.execute_plan(&overflow_plan, None).unwrap_err();
+    assert_eq!(err.code, ErrorCode::Overflow);
+    let detail = err
+        .error_report()
+        .user_error
+        .expect("distributed UDAF evaluate() overflow must preserve UserErrorDetail");
+    assert_eq!(detail.error_class, "ARITHMETIC_OVERFLOW");
+    assert_eq!(detail.sqlstate.as_deref(), Some("22003"));
+
+    // Verify HTTP POST /api/v1/plan serves both the distributed UDAF success and structured error!
+    let server = ServerGuard::start(control.clone()).await;
+    let base = &server.url;
+
+    let ok_body = serde_json::to_vec(&json!({ "plan": dist_agg_plan, "wait_ms": 5000 })).unwrap();
+    let ok_http = http_request(
+        "POST",
+        &format!("{base}/api/v1/plan"),
+        Some(&ok_body),
+        &[
+            ("Content-Type", "application/json"),
+            ("Accept", "application/vnd.apache.arrow.stream"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok_http.status, 200);
+    let (_, http_batches) =
+        decode_batches_from_arrow_ipc(std::io::Cursor::new(&ok_http.body)).unwrap();
+    let total_rows: usize = http_batches.iter().map(|b| b.num_rows).sum();
+    assert_eq!(total_rows, 3);
+
+    let err_body = serde_json::to_vec(&json!({ "plan": overflow_plan, "wait_ms": 5000 })).unwrap();
+    let err_http = http_request(
+        "POST",
+        &format!("{base}/api/v1/plan"),
+        Some(&err_body),
+        &[
+            ("Content-Type", "application/json"),
+            ("Accept", "application/vnd.apache.arrow.stream"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(err_http.status, 400);
+    let err_json: Value = serde_json::from_slice(&err_http.body).unwrap();
+    assert_eq!(err_json["error"]["code"], "overflow");
+    assert_eq!(
+        err_json["error"]["detail"]["user_error"]["error_class"],
+        "ARITHMETIC_OVERFLOW"
+    );
+
+    // 3. Deep linear chain of 210 Project nodes with ExternalScalar runs across 2 workers!
+    let mut nodes = vec![
+        PlanNode::TableScan {
+            scan_id: 0,
+            projection: None,
+            expected_schema: None,
+        },
+        PlanNode::Filter {
+            input: NodeId(0),
+            predicate: ExprId(2),
+        },
+    ];
+    let mut exprs = vec![
+        ExprNode::Column { index: 0 },
+        ExprNode::Literal {
+            value: PlanLiteral::Int64(5),
+        },
+        ExprNode::Binary {
+            left: ExprId(0),
+            op: PlanBinaryOp::Lt,
+            right: ExprId(1),
+        },
+    ];
+    for step in 0..210u32 {
+        let col_id = ExprId(exprs.len() as u32);
+        exprs.push(ExprNode::Column { index: 0 });
+        let lit_zero = ExprId(exprs.len() as u32);
+        exprs.push(ExprNode::Literal {
+            value: PlanLiteral::Int64(0),
+        });
+        let zeroed = ExprId(exprs.len() as u32);
+        exprs.push(ExprNode::Binary {
+            left: col_id,
+            op: PlanBinaryOp::Mul,
+            right: lit_zero,
+        });
+        let udf_id = ExprId(exprs.len() as u32);
+        exprs.push(ExprNode::ExternalScalar {
+            namespace: "spark".into(),
+            name: "CHECK_NON_NEG".into(),
+            version: 1,
+            payload: vec![],
+            args: vec![zeroed],
+        });
+        nodes.push(PlanNode::Project {
+            input: NodeId(1 + step),
+            items: vec![ProjectItem {
+                expr: udf_id,
+                alias: "x".into(),
+            }],
+        });
+    }
+    let deep_plan = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(211),
+        nodes,
+        exprs,
+        scans: vec![ScanBinding::Range {
+            start: 0,
+            end: 1000,
+            step: 1,
+        }],
+        options: PlanOptions::default(),
+    };
+    let deep_resp = control.execute_plan(&deep_plan, None).unwrap();
+    assert_eq!(deep_resp.routing_mode, RoutingMode::DistributedCluster);
+    assert_eq!(deep_resp.total_rows, 5);
+
+    server.stop().await;
+    drop(w1);
+    drop(w2);
+
+    // 4. Worker missing required UDAF is rejected cleanly at OpenJob handshake with Conflict.
+    let mut bad_cfg = ControlPlaneConfig {
+        num_threads: 2,
+        mode: "coordinator".into(),
+        scale_out_threshold_bytes: 1,
+        udf_registry: Arc::clone(&registry),
+        ..Default::default()
+    };
+    bad_cfg.allow_local_paths = true;
+    let bad_control = ControlPlane::new(bad_cfg);
+    let empty_worker = make_worker(Arc::new(UdfRegistry::default()));
+    bad_control
+        .register_worker("empty-w".into(), empty_worker.addr(), None, 2)
+        .unwrap();
+    let mismatch_err = bad_control.execute_plan(&dist_agg_plan, None).unwrap_err();
+    assert_eq!(mismatch_err.code, ErrorCode::Conflict);
+    drop(empty_worker);
 }

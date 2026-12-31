@@ -67,32 +67,36 @@ impl PrimitiveAccSpec {
             return None;
         }
         match spec.func {
-            AggFunc::Count => {
+            goose_ir::AggregateFunctionRef::Builtin(AggFunc::Count) => {
                 if spec.arg_expr.is_none() {
                     Some(Self::CountStar)
                 } else {
                     Some(Self::CountCol)
                 }
             }
-            AggFunc::Sum => match (&spec.input_type, &spec.output_type) {
-                (DataType::Decimal(_, s), DataType::Decimal(..)) => Some(Self::SumDecimal {
-                    scale: *s,
-                    wide: spec.wide_decimal_sum,
-                }),
-                (
-                    DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64,
-                    DataType::Int32 | DataType::Int64,
-                ) => Some(Self::SumI64 {
-                    output_type: spec.output_type.clone(),
-                }),
-                (
-                    DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64,
-                    DataType::UInt64,
-                ) => Some(Self::SumU64),
-                (DataType::Float32 | DataType::Float64, DataType::Float64) => Some(Self::SumF64),
-                _ => None,
-            },
-            AggFunc::Avg => match &spec.input_type {
+            goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum) => {
+                match (&spec.input_type, &spec.output_type) {
+                    (DataType::Decimal(_, s), DataType::Decimal(..)) => Some(Self::SumDecimal {
+                        scale: *s,
+                        wide: spec.wide_decimal_sum,
+                    }),
+                    (
+                        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64,
+                        DataType::Int32 | DataType::Int64,
+                    ) => Some(Self::SumI64 {
+                        output_type: spec.output_type.clone(),
+                    }),
+                    (
+                        DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64,
+                        DataType::UInt64,
+                    ) => Some(Self::SumU64),
+                    (DataType::Float32 | DataType::Float64, DataType::Float64) => {
+                        Some(Self::SumF64)
+                    }
+                    _ => None,
+                }
+            }
+            goose_ir::AggregateFunctionRef::Builtin(AggFunc::Avg) => match &spec.input_type {
                 DataType::Decimal(_, s) => Some(Self::AvgDecimal { scale: *s }),
                 DataType::Int8
                 | DataType::Int16
@@ -108,7 +112,7 @@ impl PrimitiveAccSpec {
                 DataType::Float32 | DataType::Float64 | DataType::UInt64 => Some(Self::AvgF64),
                 _ => None,
             },
-            AggFunc::Min => match &spec.output_type {
+            goose_ir::AggregateFunctionRef::Builtin(AggFunc::Min) => match &spec.output_type {
                 DataType::Int8
                 | DataType::Int16
                 | DataType::Int32
@@ -131,7 +135,7 @@ impl PrimitiveAccSpec {
                 }),
                 _ => None,
             },
-            AggFunc::Max => match &spec.output_type {
+            goose_ir::AggregateFunctionRef::Builtin(AggFunc::Max) => match &spec.output_type {
                 DataType::Int8
                 | DataType::Int16
                 | DataType::Int32

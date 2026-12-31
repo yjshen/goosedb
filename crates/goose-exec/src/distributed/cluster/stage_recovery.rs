@@ -225,7 +225,7 @@ struct InFlight {
 }
 
 pub struct StageRoster<'a> {
-    required_udfs: Arc<[goose_ir::FunctionId]>,
+    required_udfs: crate::distributed::protocol::plan_codec::JobRequirements,
     pub(crate) restart_required: AtomicBool,
     membership: Option<StageMembership<'a>>,
     pub members: Mutex<Members>,
@@ -239,7 +239,7 @@ pub struct StageRoster<'a> {
 impl<'a> StageRoster<'a> {
     pub fn new(initial: &[String], membership: Option<StageMembership<'a>>) -> Self {
         Self {
-            required_udfs: Arc::default(),
+            required_udfs: Default::default(),
             restart_required: AtomicBool::new(false),
             membership,
             members: Mutex::new(Members {
@@ -380,8 +380,24 @@ impl<'a> StageRoster<'a> {
     }
 
     pub fn with_required_udfs(mut self, required: Arc<[goose_ir::FunctionId]>) -> Self {
-        self.required_udfs = required;
+        self.required_udfs.scalars = required;
         self
+    }
+
+    pub fn with_required_aggregates(
+        mut self,
+        calls: Arc<[goose_ir::ExternalAggregateRef]>,
+    ) -> Self {
+        self.required_udfs.aggregates = calls;
+        self
+    }
+
+    pub(crate) fn with_requirements(
+        self,
+        required: crate::distributed::protocol::plan_codec::JobRequirements,
+    ) -> Self {
+        self.with_required_udfs(required.scalars)
+            .with_required_aggregates(required.aggregates)
     }
 
     pub fn discovers_members(&self) -> bool {
@@ -465,12 +481,13 @@ impl<'a> StageRoster<'a> {
                 !self.required_udfs.is_empty() && !m.instances.contains_key(&addr);
             if replacement || unverified_instance || !m.opened.contains(&addr) {
                 let previous = m.instances.get(&addr).copied();
-                let open = crate::distributed::cluster::scan_credit::CreditJob::open_message(
-                    job,
-                    credit_job,
-                    &addr,
-                    &self.required_udfs,
-                )?;
+                let open =
+                    crate::distributed::cluster::scan_credit::CreditJob::open_with_requirements(
+                        job,
+                        credit_job,
+                        &addr,
+                        &self.required_udfs,
+                    )?;
                 let reply = parking_lot::MutexGuard::unlocked(&mut m, || send_rpc(&addr, &open));
                 match reply {
                     Ok(WireMessage::Ack) => {

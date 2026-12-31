@@ -244,9 +244,9 @@ impl SlidingSegmentTree {
             selected.is_none_or(|m| m.is_selected(r)) && nulls.is_none_or(|bm| bm.is_set(r))
         };
 
-        let storage = match spec.func {
+        let storage = match spec.func.builtin().expect("builtin window aggregate") {
             AggFunc::BitAndAgg | AggFunc::BitOrAgg | AggFunc::BitXorAgg => {
-                let op = match spec.func {
+                let op = match spec.func.builtin().expect("builtin window aggregate") {
                     AggFunc::BitAndAgg => BitOp::And,
                     AggFunc::BitOrAgg => BitOp::Or,
                     AggFunc::BitXorAgg => BitOp::Xor,
@@ -490,7 +490,7 @@ impl SlidingSegmentTree {
                 } else {
                     10f64.powi(i32::from(*scale))
                 };
-                let out = match spec.func {
+                let out = match spec.func.builtin().expect("builtin window aggregate") {
                     f if f.uses_higher_moments() => res.higher.finish(f, res.count, res.m2),
                     AggFunc::VarPop => (res.count >= 1).then(|| {
                         crate::operators::hash_agg::numeric::nonnegative_variance(

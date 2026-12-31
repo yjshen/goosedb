@@ -431,9 +431,9 @@ fn q01_fused_decimal_skips_dynamic_dict_perfect_hash_and_matches_oracle() {
         aggr_exprs: vec![
             count_star(),
             Expr::Aggregate {
-                func: AggFunc::Sum,
+                func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum),
                 args: vec![disc_price],
-                order_by: vec![],
+                order_by: Box::default(),
                 distinct: false,
                 filter: None,
                 data_type: DataType::Decimal(38, 4),

@@ -37,11 +37,11 @@ mod slot_tests {
         let v = goose_ir::col_ref(&schema.fields[0]);
         let q = ScalarValue::Float64(0.5);
         let expr = Expr::Aggregate {
-            func: AggFunc::PercentileDisc,
+            func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::PercentileDisc),
             args: vec![v.clone(), Expr::Literal(q.clone())],
             distinct: true,
             filter: None,
-            order_by: vec![goose_ir::SortExpr::new(v, true, false)],
+            order_by: vec![goose_ir::SortExpr::new(v, true, false)].into(),
             data_type: DataType::Int64,
             ignore_nulls: false,
             limit: None,
@@ -71,11 +71,11 @@ mod slot_tests {
         // Non-distinct integer centered stddev uses columnar flat arrays (no Box<ExtendedAgg>).
         let int_schema = Schema::new(vec![Field::new("v", DataType::Int64, true)]);
         let expr_int = Expr::Aggregate {
-            func: AggFunc::StddevSampCentered,
+            func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::StddevSampCentered),
             args: vec![goose_ir::col("v")],
             distinct: false,
             filter: None,
-            order_by: vec![],
+            order_by: Box::default(),
             data_type: DataType::Float64,
             ignore_nulls: false,
             limit: None,
@@ -104,11 +104,11 @@ mod slot_tests {
         ] {
             let schema = Schema::new(vec![Field::new("v", dt, true)]);
             let expr = Expr::Aggregate {
-                func: AggFunc::StddevSampCentered,
+                func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::StddevSampCentered),
                 args: vec![goose_ir::col("v")],
                 distinct,
                 filter: None,
-                order_by: vec![],
+                order_by: Box::default(),
                 data_type: DataType::Float64,
                 ignore_nulls: false,
                 limit: None,
@@ -170,8 +170,12 @@ mod slot_tests {
                             total.merge(&parts[index]);
                         }
                         let expected = match spec.func {
-                            AggFunc::Sum => ScalarValue::Decimal128(values[1], 38, 0),
-                            AggFunc::Avg => ScalarValue::Float64(values[1] as f64 / 3.0),
+                            goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum) => {
+                                ScalarValue::Decimal128(values[1], 38, 0)
+                            }
+                            goose_ir::AggregateFunctionRef::Builtin(AggFunc::Avg) => {
+                                ScalarValue::Float64(values[1] as f64 / 3.0)
+                            }
                             _ => unreachable!(),
                         };
                         assert_eq!(total.finalize(&spec.output_type).unwrap(), expected);
@@ -277,7 +281,9 @@ mod slot_tests {
     #[test]
     fn merge_partials_rejects_negative_count() {
         let specs = Arc::new(vec![AggSpec {
-            func: AggFunc::Count,
+            func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Count),
+            external_args: Vec::new(),
+            runtime: None,
             arg_expr: None,
             extra_arg: None,
             extra_type: DataType::Null,
@@ -301,7 +307,9 @@ mod slot_tests {
     #[test]
     fn signed_sum_emits_its_declared_width() {
         let spec = AggSpec {
-            func: AggFunc::Sum,
+            func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum),
+            external_args: Vec::new(),
+            runtime: None,
             arg_expr: Some(goose_ir::col("v")),
             extra_arg: None,
             extra_type: DataType::Null,
@@ -346,7 +354,9 @@ mod slot_tests {
     #[test]
     fn signed_sum_partial_emits_constant_high_and_validates_null_consistency() {
         let spec = AggSpec {
-            func: AggFunc::Sum,
+            func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum),
+            external_args: Vec::new(),
+            runtime: None,
             arg_expr: Some(goose_ir::col("v")),
             extra_arg: None,
             extra_type: DataType::Null,
@@ -397,7 +407,9 @@ mod slot_tests {
     #[test]
     fn finalize_partial_column_fast_paths_handle_constant_high_and_count() {
         let dec_spec = AggSpec {
-            func: AggFunc::Sum,
+            func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum),
+            external_args: Vec::new(),
+            runtime: None,
             arg_expr: Some(goose_ir::col("v")),
             extra_arg: None,
             extra_type: DataType::Null,
@@ -479,7 +491,9 @@ mod slot_tests {
         // Signed SUM fast path reuses flat low zero-copy for matching constant high limb (0 or -1)
         // and still rejects sign-mismatch overflows.
         let i64_spec = AggSpec {
-            func: AggFunc::Sum,
+            func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum),
+            external_args: Vec::new(),
+            runtime: None,
             arg_expr: Some(goose_ir::col("v")),
             extra_arg: None,
             extra_type: DataType::Null,
@@ -562,11 +576,11 @@ mod typed_tests {
     fn spec(func: AggFunc, distinct: bool) -> AggSpec {
         let schema = Schema::new(vec![Field::new("v", DataType::Utf8, true)]);
         let expr = Expr::Aggregate {
-            func,
+            func: func.into(),
             args: vec![goose_ir::col("v")],
             distinct,
             filter: None,
-            order_by: vec![],
+            order_by: Box::default(),
             data_type: DataType::Utf8,
             ignore_nulls: false,
             limit: None,

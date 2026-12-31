@@ -188,6 +188,63 @@ pub struct PlanSortExpr {
     pub nulls_first: bool,
 }
 
+/// One grouping key expression and its output column alias in [`PlanNode::Aggregate`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanGroupExpr {
+    pub expr: ExprId,
+    pub alias: String,
+}
+
+/// One grouping set selecting 0-based indices into `group_exprs` with its stable `Int64` id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanGroupingSet {
+    pub id: i64,
+    pub keys: Vec<usize>,
+}
+
+/// One aggregate expression in [`PlanNode::Aggregate::aggr_exprs`].
+///
+/// Output data type, partial state schema, and nullability are never accepted from the wire and
+/// are always derived authoritatively on the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PlanAggExpr {
+    Builtin {
+        func: String,
+        #[serde(default)]
+        args: Vec<ExprId>,
+        #[serde(default)]
+        distinct: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filter: Option<ExprId>,
+        #[serde(default)]
+        ignore_nulls: bool,
+        alias: String,
+    },
+    External {
+        namespace: String,
+        name: String,
+        version: u32,
+        #[serde(default, with = "bytes_serde")]
+        payload: Vec<u8>,
+        #[serde(default)]
+        args: Vec<ExprId>,
+        #[serde(default)]
+        distinct: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filter: Option<ExprId>,
+        alias: String,
+    },
+}
+
+impl PlanAggExpr {
+    pub fn alias(&self) -> &str {
+        match self {
+            Self::Builtin { alias, .. } | Self::External { alias, .. } => alias,
+        }
+    }
+}
+
 /// Lossless JSON-compatible representation of an IEEE 754 `f32`, preserving `NaN`, `±Inf`,
 /// and `-0.0`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -427,6 +484,17 @@ pub enum PlanNode {
     Project {
         input: NodeId,
         items: Vec<ProjectItem>,
+    },
+    Aggregate {
+        input: NodeId,
+        #[serde(default)]
+        group_exprs: Vec<PlanGroupExpr>,
+        #[serde(default)]
+        aggr_exprs: Vec<PlanAggExpr>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        grouping_sets: Vec<PlanGroupingSet>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        default_groups: Vec<Vec<PlanLiteral>>,
     },
 
     Limit {

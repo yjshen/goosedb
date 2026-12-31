@@ -15,18 +15,26 @@
 use std::sync::Arc;
 
 use goose_common::ErrorCode;
+use goose_function::AggregateFacts;
+use goose_function::AggregateUdf;
+use goose_function::BoundAggregate;
 use goose_function::BoundUdf;
 use goose_function::DriverContext;
 use goose_function::EvalContext;
+use goose_function::GroupsAccumulator;
+use goose_function::ResolveRequest;
 use goose_function::ResolvedSignature;
 use goose_function::ScalarBatch;
 use goose_function::ScalarUdf;
+use goose_function::StateField;
 use goose_function::UdfArg;
 use goose_function::UdfError;
 use goose_function::UdfFacts;
 use goose_function::UdfFatalError;
 use goose_function::UdfRegistry;
 use goose_function::UdfState;
+use goose_function::UdfValueError;
+use goose_ir::AggregateFunctionRef;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Fallibility;
@@ -43,6 +51,7 @@ use goose_plan::ExprNode;
 use goose_plan::MAX_PLAN_NODES;
 use goose_plan::NodeId;
 use goose_plan::PLAN_PROTOCOL_VERSION;
+use goose_plan::PlanAggExpr;
 use goose_plan::PlanBinaryOp;
 use goose_plan::PlanBindContext;
 use goose_plan::PlanBindError;
@@ -50,6 +59,8 @@ use goose_plan::PlanEnvelope;
 use goose_plan::PlanField;
 use goose_plan::PlanFloat32;
 use goose_plan::PlanFloat64;
+use goose_plan::PlanGroupExpr;
+use goose_plan::PlanGroupingSet;
 use goose_plan::PlanLiteral;
 use goose_plan::PlanNode;
 use goose_plan::PlanOptions;
@@ -58,6 +69,7 @@ use goose_plan::PlanType;
 use goose_plan::ProjectItem;
 use goose_plan::ScanBinding;
 use goose_plan::bind_plan;
+use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
 struct MockBindCtx {
@@ -618,5 +630,382 @@ fn external_scalar_is_rebound_authoritatively_via_host_udf_registry() {
             .unwrap_err()
             .code,
         ErrorCode::DataCorruption
+    );
+}
+
+struct StrictLatchSumUdaf;
+
+impl AggregateUdf for StrictLatchSumUdaf {
+    fn id(&self) -> FunctionId {
+        FunctionId::new("spark", "LATCH_SUM", 1)
+    }
+
+    fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+        if req.argument_types.len() == 1
+            && matches!(
+                req.argument_types[0],
+                DataType::Int32 | DataType::Int64 | DataType::Null
+            )
+        {
+            Ok(ResolvedSignature {
+                argument_types: vec![DataType::Int64],
+            })
+        } else {
+            Err(UdfValueError::InvalidCast("expected single integer argument".into()).into())
+        }
+    }
+
+    fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+        Ok(vec![1])
+    }
+
+    fn restore(
+        &self,
+        arg_types: &[DataType],
+        payload: &[u8],
+    ) -> Result<(AggregateFacts, Arc<dyn BoundAggregate>), UdfError> {
+        if arg_types != [DataType::Int64] || payload.len() != 1 || payload[0] > 1 {
+            return Err(UdfFatalError::InvalidPayload("payload must be [0] or [1]".into()).into());
+        }
+        Ok((
+            AggregateFacts {
+                return_type: DataType::Int64,
+                nullable: true,
+                state_fields: vec![
+                    StateField {
+                        name: "sum".into(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    },
+                    StateField {
+                        name: "has_val".into(),
+                        data_type: DataType::Boolean,
+                        nullable: false,
+                    },
+                    StateField {
+                        name: "overflow".into(),
+                        data_type: DataType::Boolean,
+                        nullable: false,
+                    },
+                ],
+                bytes_per_group: 24,
+            },
+            Arc::new(NoopBoundAgg),
+        ))
+    }
+}
+
+struct NoopBoundAgg;
+
+impl BoundAggregate for NoopBoundAgg {
+    fn create_accumulator(&self) -> Box<dyn GroupsAccumulator> {
+        Box::new(NoopAcc)
+    }
+}
+
+struct NoopAcc;
+
+impl GroupsAccumulator for NoopAcc {
+    fn resize(&mut self, _total_groups: usize) {}
+
+    fn update_batch(
+        &mut self,
+        _args: &[&Vector],
+        _group_ids: &[u32],
+        _active: Option<&SelectivityVector>,
+        _ctx: &EvalContext<'_>,
+    ) -> Result<(), UdfError> {
+        Ok(())
+    }
+
+    fn merge_batch(
+        &mut self,
+        _states: &[&Vector],
+        _group_ids: &[u32],
+        _active: Option<&SelectivityVector>,
+        _ctx: &EvalContext<'_>,
+    ) -> Result<(), UdfError> {
+        Ok(())
+    }
+
+    fn emit_state(&self, _ctx: &EvalContext<'_>) -> Result<Vec<Vector>, UdfError> {
+        Ok(vec![])
+    }
+
+    fn evaluate(&self, _ctx: &EvalContext<'_>) -> Result<Vector, UdfError> {
+        Ok(Vector::new_null(DataType::Int64, 0))
+    }
+}
+
+#[test]
+fn aggregate_json_round_trip_rebind_and_rejections() {
+    let mut builder = UdfRegistry::builder();
+    builder
+        .register_aggregate(Arc::new(StrictLatchSumUdaf))
+        .unwrap();
+    let mut ctx = MockBindCtx {
+        registry: builder.build(),
+        table_schema: Schema::new(vec![
+            Field::new("grp", DataType::Utf8, true),
+            Field::new("val", DataType::Int32, false),
+            Field::new("flag", DataType::Boolean, false),
+        ]),
+    };
+
+    // 1. Grouped aggregate with builtin COUNT/MIN + external UDAF with FILTER + JSON round-trip.
+    let grouped = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(1),
+        nodes: vec![
+            PlanNode::TableScan {
+                scan_id: 0,
+                projection: None,
+                expected_schema: None,
+            },
+            PlanNode::Aggregate {
+                input: NodeId(0),
+                group_exprs: vec![PlanGroupExpr {
+                    expr: ExprId(0),
+                    alias: "grp".into(),
+                }],
+                aggr_exprs: vec![
+                    PlanAggExpr::Builtin {
+                        func: "COUNT".into(),
+                        args: vec![],
+                        distinct: false,
+                        filter: None,
+                        ignore_nulls: false,
+                        alias: "cnt".into(),
+                    },
+                    PlanAggExpr::Builtin {
+                        func: "min".into(),
+                        args: vec![ExprId(1)],
+                        distinct: false,
+                        filter: None,
+                        ignore_nulls: false,
+                        alias: "min_val".into(),
+                    },
+                    PlanAggExpr::External {
+                        namespace: "spark".into(),
+                        name: "LATCH_SUM".into(),
+                        version: 1,
+                        payload: vec![1],
+                        args: vec![ExprId(1)],
+                        distinct: false,
+                        filter: Some(ExprId(2)),
+                        alias: "latch_sum".into(),
+                    },
+                ],
+                grouping_sets: vec![],
+                default_groups: vec![],
+            },
+        ],
+        exprs: vec![
+            ExprNode::Column { index: 0 },
+            ExprNode::Column { index: 1 },
+            ExprNode::Column { index: 2 },
+        ],
+        scans: vec![ScanBinding::CatalogTable { name: "t".into() }],
+        options: PlanOptions::default(),
+    };
+
+    let json = serde_json::to_string(&grouped).unwrap();
+    let decoded: PlanEnvelope = serde_json::from_str(&json).unwrap();
+    assert_eq!(decoded, grouped);
+
+    let bound = bind_plan(&decoded, &mut ctx).unwrap();
+    let out = bound.schema();
+    assert_eq!(out.len(), 4);
+    assert_eq!(out.field(0).name, "grp");
+    assert_eq!(out.field(1).name, "cnt");
+    assert_eq!(out.field(1).data_type, DataType::Int64);
+    assert!(!out.field(1).nullable);
+    assert_eq!(out.field(2).name, "min_val");
+    assert_eq!(out.field(2).data_type, DataType::Int32);
+    // Grouped unfiltered MIN over NOT NULL input is non-null.
+    assert!(!out.field(2).nullable);
+    assert_eq!(out.field(3).name, "latch_sum");
+    assert_eq!(out.field(3).data_type, DataType::Int64);
+    assert!(out.field(3).nullable);
+
+    // Verify authoritative host re-binding coerced Int32 -> Int64 and attached state_fields.
+    let LogicalPlan::Aggregate { aggr_exprs, .. } = &bound else {
+        panic!("expected Aggregate");
+    };
+    let Expr::Aggregate {
+        func: AggregateFunctionRef::External(call),
+        args,
+        filter,
+        ..
+    } = &aggr_exprs[2]
+    else {
+        panic!("expected external aggregate");
+    };
+    assert_eq!(call.argument_types, vec![DataType::Int64]);
+    assert_eq!(call.state_fields.len(), 3);
+    assert_eq!(call.bytes_per_group, 24);
+    assert_eq!(args[0].get_type(), DataType::Int64);
+    assert!(filter.is_some());
+
+    // 2. Global aggregate (no group_exprs) + grouping_sets also pass Phase::Bound verification.
+    let global = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(1),
+        nodes: vec![
+            PlanNode::TableScan {
+                scan_id: 0,
+                projection: None,
+                expected_schema: None,
+            },
+            PlanNode::Aggregate {
+                input: NodeId(0),
+                group_exprs: vec![],
+                aggr_exprs: vec![
+                    PlanAggExpr::Builtin {
+                        func: "MAX".into(),
+                        args: vec![ExprId(0)],
+                        distinct: false,
+                        filter: None,
+                        ignore_nulls: false,
+                        alias: "max_v".into(),
+                    },
+                    PlanAggExpr::External {
+                        namespace: "spark".into(),
+                        name: "LATCH_SUM".into(),
+                        version: 1,
+                        payload: vec![0],
+                        args: vec![ExprId(0)],
+                        distinct: false,
+                        filter: None,
+                        alias: "try_sum".into(),
+                    },
+                ],
+                grouping_sets: vec![],
+                default_groups: vec![],
+            },
+        ],
+        exprs: vec![ExprNode::Column { index: 1 }],
+        scans: vec![ScanBinding::CatalogTable { name: "t".into() }],
+        options: PlanOptions::default(),
+    };
+    let bound_global = bind_plan(&global, &mut ctx).unwrap();
+    // Global MAX is nullable because empty input yields NULL.
+    assert!(bound_global.schema().field(0).nullable);
+
+    let with_sets = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(1),
+        nodes: vec![
+            PlanNode::TableScan {
+                scan_id: 0,
+                projection: None,
+                expected_schema: None,
+            },
+            PlanNode::Aggregate {
+                input: NodeId(0),
+                group_exprs: vec![PlanGroupExpr {
+                    expr: ExprId(0),
+                    alias: "grp".into(),
+                }],
+                aggr_exprs: vec![PlanAggExpr::Builtin {
+                    func: "COUNT".into(),
+                    args: vec![],
+                    distinct: false,
+                    filter: None,
+                    ignore_nulls: false,
+                    alias: "cnt".into(),
+                }],
+                grouping_sets: vec![
+                    PlanGroupingSet {
+                        id: 0,
+                        keys: vec![0],
+                    },
+                    PlanGroupingSet {
+                        id: 1,
+                        keys: vec![],
+                    },
+                ],
+                default_groups: vec![vec![
+                    PlanLiteral::Null(PlanType::Utf8),
+                    PlanLiteral::Int64(1),
+                ]],
+            },
+        ],
+        exprs: vec![ExprNode::Column { index: 0 }],
+        scans: vec![ScanBinding::CatalogTable { name: "t".into() }],
+        options: PlanOptions::default(),
+    };
+    let bound_sets = bind_plan(&with_sets, &mut ctx).unwrap();
+    assert_eq!(bound_sets.schema().field(1).name, "grouping_set_id");
+
+    // 3. Rejections: unknown UDAF, bad payload, DISTINCT on external UDAF, unknown builtin.
+    let mut unknown_udaf = global.clone();
+    if let PlanNode::Aggregate { aggr_exprs, .. } = &mut unknown_udaf.nodes[1] {
+        aggr_exprs[1] = PlanAggExpr::External {
+            namespace: "spark".into(),
+            name: "MISSING_UDAF".into(),
+            version: 1,
+            payload: vec![],
+            args: vec![ExprId(0)],
+            distinct: false,
+            filter: None,
+            alias: "bad".into(),
+        };
+    }
+    assert_eq!(
+        bind_plan(&unknown_udaf, &mut ctx).unwrap_err().code,
+        ErrorCode::InvalidSql
+    );
+
+    let mut bad_payload = global.clone();
+    if let PlanNode::Aggregate { aggr_exprs, .. } = &mut bad_payload.nodes[1] {
+        aggr_exprs[1] = PlanAggExpr::External {
+            namespace: "spark".into(),
+            name: "LATCH_SUM".into(),
+            version: 1,
+            payload: vec![9, 9],
+            args: vec![ExprId(0)],
+            distinct: false,
+            filter: None,
+            alias: "bad".into(),
+        };
+    }
+    assert_eq!(
+        bind_plan(&bad_payload, &mut ctx).unwrap_err().code,
+        ErrorCode::DataCorruption
+    );
+
+    let mut distinct_udaf = global.clone();
+    if let PlanNode::Aggregate { aggr_exprs, .. } = &mut distinct_udaf.nodes[1] {
+        aggr_exprs[1] = PlanAggExpr::External {
+            namespace: "spark".into(),
+            name: "LATCH_SUM".into(),
+            version: 1,
+            payload: vec![1],
+            args: vec![ExprId(0)],
+            distinct: true,
+            filter: None,
+            alias: "bad".into(),
+        };
+    }
+    assert_eq!(
+        bind_plan(&distinct_udaf, &mut ctx).unwrap_err().code,
+        ErrorCode::NotSupported
+    );
+
+    let mut unknown_builtin = global;
+    if let PlanNode::Aggregate { aggr_exprs, .. } = &mut unknown_builtin.nodes[1] {
+        aggr_exprs[0] = PlanAggExpr::Builtin {
+            func: "NO_SUCH_AGG".into(),
+            args: vec![],
+            distinct: false,
+            filter: None,
+            ignore_nulls: false,
+            alias: "bad".into(),
+        };
+    }
+    assert_eq!(
+        bind_plan(&unknown_builtin, &mut ctx).unwrap_err().code,
+        ErrorCode::InvalidRequest
     );
 }

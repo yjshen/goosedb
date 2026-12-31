@@ -472,6 +472,22 @@ fn execute_cascading_rollup(
             "Cascading rollup requires a HashAgg plan",
         )));
     };
+    if matches!(mode, HashAggMode::RollupPrunedPartial(_))
+        && aggr_exprs.iter().any(|expr| {
+            matches!(
+                expr,
+                Expr::Aggregate {
+                    func: goose_ir::AggregateFunctionRef::External(_),
+                    ..
+                }
+            )
+        })
+    {
+        exn::bail!(ExecError::new(
+            goose_ir::ErrorCode::NotSupported,
+            "External aggregates do not support pruned rollup"
+        ));
+    }
     let PhysicalPlan::Expand {
         input, projections, ..
     } = expand_input.as_ref()

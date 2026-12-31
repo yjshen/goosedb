@@ -84,7 +84,7 @@ pub(crate) fn pair_distinct_spec(
     let mut count_only = true;
     for (i, agg) in aggregates.iter().enumerate() {
         let Expr::Aggregate {
-            func,
+            func: goose_ir::AggregateFunctionRef::Builtin(func),
             args,
             distinct: true,
             filter,
@@ -189,13 +189,13 @@ pub(crate) fn plan_pair_distinct(
         .aggs
         .iter()
         .map(|(func, data_type)| Expr::Aggregate {
-            func: *func,
+            func: (*func).into(),
             args: vec![key_col.clone()],
             distinct: false,
             ignore_nulls: false,
             limit: None,
             filter: None,
-            order_by: vec![],
+            order_by: Box::default(),
             data_type: data_type.clone(),
         })
         .collect();
@@ -279,7 +279,7 @@ pub(crate) struct NonDistinctAggSpec {
     pub(crate) func: AggFunc,
     args: Vec<PlainAggArg>,
     ignore_nulls: bool,
-    limit: Option<u64>,
+    limit: Option<std::num::NonZeroU64>,
     filter_idx: Option<usize>,
     data_type: DataType,
 }
@@ -335,7 +335,7 @@ pub(crate) fn analyze_distributed_distinct(
 
     for (i, inner) in aggr_exprs.iter().enumerate() {
         let Expr::Aggregate {
-            func,
+            func: goose_ir::AggregateFunctionRef::Builtin(func),
             args,
             distinct,
             ignore_nulls,
@@ -620,13 +620,13 @@ pub(crate) fn plan_distributed_distinct(
                 .map(|idx| col_ref(&plain_filter_fields[idx]))
                 .unwrap_or_else(|| col_ref(is_plain_field.as_ref().expect("has_plain")));
             Expr::Aggregate {
-                func: plain.func,
+                func: plain.func.into(),
                 args,
                 distinct: false,
                 ignore_nulls: plain.ignore_nulls,
                 limit: plain.limit,
                 filter: Some(Box::new(filter_col)),
-                order_by: vec![],
+                order_by: Box::default(),
                 data_type: plain.data_type.clone(),
             }
         })
@@ -714,13 +714,13 @@ pub(crate) fn plan_distributed_distinct(
                     ))
                 });
                 stage3_aggs.push(Expr::Aggregate {
-                    func: *func,
+                    func: (*func).into(),
                     args: vec![stage2_val_cols[slot].clone()],
                     distinct: false,
                     ignore_nulls: false,
                     limit: None,
                     filter,
-                    order_by: vec![],
+                    order_by: Box::default(),
                     data_type: data_type.clone(),
                 });
                 stage3_final_fields.push(out_field.clone());
@@ -737,13 +737,13 @@ pub(crate) fn plan_distributed_distinct(
                     Expr::Literal(ScalarValue::Int64(plain_gid)),
                 )));
                 stage3_aggs.push(Expr::Aggregate {
-                    func: AggFunc::AnyValue,
+                    func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::AnyValue),
                     args: vec![col_ref(&stage2_plain_fields[*plain_idx])],
                     distinct: false,
                     ignore_nulls: false,
                     limit: None,
                     filter,
-                    order_by: vec![],
+                    order_by: Box::default(),
                     data_type: data_type.clone(),
                 });
                 if num_groups == 0 && matches!(*func, AggFunc::Count | AggFunc::ApproxCountDistinct)

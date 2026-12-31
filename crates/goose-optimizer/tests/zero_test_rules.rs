@@ -235,8 +235,10 @@ fn scalar_fusion_requires_plain_aggregates_and_repeatable_inputs() {
             };
             match case {
                 "ignore" => *ignore_nulls = true,
-                "order" => order_by.push(goose_ir::SortExpr::new(col_ref(&x), true, false)),
-                "limit" => *limit = Some(1),
+                "order" => {
+                    *order_by = Box::new([goose_ir::SortExpr::new(col_ref(&x), true, false)])
+                }
+                "limit" => *limit = std::num::NonZeroU64::new(1),
                 _ => {}
             }
             LogicalPlan::Aggregate {

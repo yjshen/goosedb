@@ -16,7 +16,7 @@
 
 use stacksafe::stacksafe;
 
-use crate::expr::AggFunc;
+use crate::expr::AggregateFunctionRef;
 use crate::expr::BinaryOp;
 use crate::expr::Expr;
 use crate::expr::ScalarFunc;
@@ -107,7 +107,7 @@ pub enum UntypedExpr {
     },
     Try(Box<UntypedExpr>),
     Aggregate {
-        func: AggFunc,
+        func: AggregateFunctionRef,
         args: Vec<UntypedExpr>,
         order_by: Vec<UntypedSortExpr>,
         distinct: bool,
@@ -286,7 +286,7 @@ impl From<Expr> for UntypedExpr {
                 filter,
                 ..
             } => UntypedExpr::Aggregate {
-                func: *func,
+                func: func.clone(),
                 args: std::mem::take(args)
                     .into_iter()
                     .map(UntypedExpr::from)
@@ -302,7 +302,7 @@ impl From<Expr> for UntypedExpr {
                     .collect(),
                 distinct: *distinct,
                 ignore_nulls: *ignore_nulls,
-                limit: *limit,
+                limit: limit.map(std::num::NonZeroU64::get),
                 filter: filter.take().map(|e| Box::new(UntypedExpr::from(*e))),
             },
             Expr::ExternalScalar { udf, args } => UntypedExpr::BoundExternal {

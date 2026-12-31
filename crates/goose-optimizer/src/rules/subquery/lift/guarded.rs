@@ -84,7 +84,7 @@ fn fusible_infallible_scalar_agg_source(mut plan: &LogicalPlan) -> Option<Logica
     let input_schema = input.schema_ref();
     for aggr in aggr_exprs {
         let Expr::Aggregate {
-            func,
+            func: goose_ir::AggregateFunctionRef::Builtin(func),
             args,
             filter: None,
             order_by,

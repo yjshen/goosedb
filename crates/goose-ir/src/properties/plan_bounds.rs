@@ -376,10 +376,12 @@ fn exact_column_bound(
                 return None;
             };
             match (func, args.as_slice()) {
-                (AggFunc::Min | AggFunc::Max, [arg]) => {
+                (crate::AggregateFunctionRef::Builtin(AggFunc::Min | AggFunc::Max), [arg]) => {
                     expr_bounds(arg, input, definitions, stats, cache)
                 }
-                (AggFunc::Count, _) => Some((0, row_bound(input, stats)?)),
+                (crate::AggregateFunctionRef::Builtin(AggFunc::Count), _) => {
+                    Some((0, row_bound(input, stats)?))
+                }
                 _ => None,
             }
         }

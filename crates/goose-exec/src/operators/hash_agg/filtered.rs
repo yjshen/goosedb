@@ -74,6 +74,10 @@ use crate::operators::hash_agg::numeric::wide_decimal::DecimalGroupCounts;
 use crate::operators::hash_agg::slot::TypedAccCol;
 
 pub enum Argument {
+    External {
+        selected: Option<SelectivityVector>,
+        columns: Vec<Vector>,
+    },
     GlobalSum(Option<i128>),
     Ordinary(Option<Vector>),
     Extended {
@@ -230,7 +234,9 @@ impl AggSpec {
         if self.distinct
             || !matches!(
                 self.func,
-                AggFunc::Sum | AggFunc::Count | AggFunc::Avg | AggFunc::Min | AggFunc::Max
+                goose_ir::AggregateFunctionRef::Builtin(
+                    AggFunc::Sum | AggFunc::Count | AggFunc::Avg | AggFunc::Min | AggFunc::Max
+                )
             )
         {
             return None;
@@ -872,6 +878,20 @@ fn arguments_with_programs<'a>(
                 predicate_mask(pred, batch.selection.as_ref(), &mut ctx, filter)
             })
             .transpose()?;
+        if let goose_ir::AggregateFunctionRef::External(_) = &spec.func {
+            let active = selected.as_ref().or(batch.selection.as_ref());
+            let columns = spec
+                .external_args
+                .iter()
+                .map(|arg| {
+                    if active.is_some_and(|m| m.active_count() == 0) {
+                        return Ok(Vector::new_null(arg.get_type(), batch.num_rows));
+                    }
+                    crate::expr_eval::eval_expr_with_active(arg, batch, active)
+                })
+                .collect::<exn::Result<Vec<_>, ExecError>>()?;
+            return Ok(Argument::External { selected, columns });
+        }
         // DISTINCT extended aggregates deduplicate the argument tuple, so they need the
         // extra argument and sort keys as well.
         let extended = spec.func.is_extended() && !spec.has_int_centered_stddev_state();
@@ -895,8 +915,12 @@ fn arguments_with_programs<'a>(
                     .as_ref()
                     .map(|expr| value(Some(expr), &spec.extra_type))
                     .transpose()?;
-                let order_keys = if matches!(spec.func, AggFunc::Mode | AggFunc::PercentileDisc)
-                    && spec.order_by.len() == 1
+                let order_keys = if matches!(
+                    spec.func,
+                    goose_ir::AggregateFunctionRef::Builtin(
+                        AggFunc::Mode | AggFunc::PercentileDisc
+                    )
+                ) && spec.order_by.len() == 1
                 {
                     Vec::new()
                 } else {
@@ -1061,7 +1085,9 @@ fn arguments_with_programs<'a>(
             }) = spec.arg_expr.as_ref()
             && matches!(
                 spec.func,
-                AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max | AggFunc::Count
+                goose_ir::AggregateFunctionRef::Builtin(
+                    AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max | AggFunc::Count
+                )
             )
             && let Some(idx) = batch.schema.resolve_column(*id, qualifier.as_deref(), name)
         {
@@ -1102,8 +1128,10 @@ pub fn decimal_pairs(specs: &[AggSpec]) -> Vec<(usize, usize)> {
     let mut pending = TableMap::<&Expr, usize>::default();
     let mut pairs = Vec::new();
     for (i, spec) in specs.iter().enumerate() {
-        if !matches!(spec.func, AggFunc::Sum | AggFunc::Avg)
-            || !spec.input_type.is_narrow_decimal()
+        if !matches!(
+            spec.func,
+            goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum | AggFunc::Avg)
+        ) || !spec.input_type.is_narrow_decimal()
             || spec.distinct
             || spec.filter_expr.is_some()
             || !spec.order_by.is_empty()

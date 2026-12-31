@@ -298,6 +298,7 @@ fn prepared_pipeline_reads_with_the_registered_job_limit() {
     assert!(matches!(
         rpc(WireMessage::OpenJob {
             required_udfs: vec![],
+            required_aggregates: vec![],
             profile_shuffle: false,
             scan_credit: None,
             job_id,

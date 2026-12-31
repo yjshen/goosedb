@@ -72,11 +72,11 @@ mod large_slab_tests {
         // Non-radix multi-driver aggregations (e.g. filtered COUNT) must still share
         // the bounded-pool arena budget across all active drivers.
         let filtered_count = goose_ir::Expr::Aggregate {
-            func: goose_ir::AggFunc::Count,
+            func: goose_ir::AggregateFunctionRef::Builtin(goose_ir::AggFunc::Count),
             args: vec![],
             distinct: false,
             filter: Some(Box::new(goose_ir::lit(true))),
-            order_by: vec![],
+            order_by: Box::default(),
             data_type: DataType::Int64,
             ignore_nulls: false,
             limit: None,

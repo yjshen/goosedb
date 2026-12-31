@@ -144,10 +144,10 @@ fn dependent_count_restore_preserves_non_null_schema_invariant() {
         group_exprs: vec![],
         grouping_sets: vec![],
         aggr_exprs: vec![Expr::Aggregate {
-            func: AggFunc::Count,
+            func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Count),
             args: vec![],
             distinct: false,
-            order_by: vec![],
+            order_by: Box::default(),
             filter: None,
             data_type: DataType::Int64,
             ignore_nulls: false,

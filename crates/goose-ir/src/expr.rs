@@ -25,7 +25,10 @@ use std::hash::Hasher;
 
 pub(crate) use builders::sum_output_type;
 pub use builders::*;
-pub use external::{ExternalScalarRef, FunctionId, NullHandling};
+pub use external::{
+    AggregateFunctionRef, ExternalAggregateRef, ExternalScalarRef, FunctionId, NullHandling,
+    StateField,
+};
 pub use ops::*;
 pub use properties::ExprEffects;
 pub use properties::ExprProperties;
@@ -116,14 +119,14 @@ pub enum Expr {
     },
     Try(#[rkyv(omit_bounds)] Box<Expr>),
     Aggregate {
-        func: AggFunc,
+        func: AggregateFunctionRef,
         #[rkyv(omit_bounds)]
         args: Vec<Expr>,
         #[rkyv(omit_bounds)]
-        order_by: Vec<crate::SortExpr>,
+        order_by: Box<[crate::SortExpr]>,
         distinct: bool,
         ignore_nulls: bool,
-        limit: Option<u64>,
+        limit: Option<std::num::NonZeroU64>,
         #[rkyv(omit_bounds)]
         filter: Option<Box<Expr>>,
         data_type: DataType,
@@ -623,6 +626,10 @@ impl Expr {
                 if let Some(filter) = filter {
                     filter.data_type(schema)?;
                 }
+                let AggregateFunctionRef::Builtin(func) = func else {
+                    check_arg_types(args, schema)?;
+                    return Ok(data_type.clone());
+                };
                 match func {
                     AggFunc::Count => {
                         check_arg_types(args, schema)?;
@@ -762,9 +769,12 @@ impl Expr {
                 expr.nullable(schema)
                     || (expr.get_type() == DataType::Variant && *data_type != DataType::Variant)
             }
-            Expr::Aggregate { func, .. } => {
-                !matches!(func, AggFunc::Count | AggFunc::ApproxCountDistinct)
-            }
+            Expr::Aggregate { func, .. } => match func {
+                AggregateFunctionRef::Builtin(f) => {
+                    !matches!(f, AggFunc::Count | AggFunc::ApproxCountDistinct)
+                }
+                AggregateFunctionRef::External(call) => call.nullable,
+            },
             Expr::ScalarFunction { func, args, .. } => match func {
                 ScalarFunc::NullIf
                 | ScalarFunc::NullIfZero

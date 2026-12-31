@@ -175,6 +175,15 @@ fn can_use_streaming_ordered_agg(
             req.mode,
             HashAggMode::Single | HashAggMode::Partial | HashAggMode::Final
         )
+        && !req.aggr_exprs.iter().any(|e| {
+            matches!(
+                e,
+                Expr::Aggregate {
+                    func: goose_ir::AggregateFunctionRef::External(_),
+                    ..
+                }
+            )
+        })
         && req.input.ordered_for_group_by(&req.group_exprs)
         && (ctx.memory_pool.as_ref().is_none_or(|p| !p.is_constrained())
             || (!req.schema.has_variable_width_fields()
@@ -339,6 +348,7 @@ pub(crate) fn try_push_scan_aggregates_or_narrow_decimals(
             Arc::clone(metrics),
         )?
         .with_memory_pool(ctx.memory_pool.as_ref())
+        .restore_aggregates(ctx.config, ctx.shared_cancelled())?
         .with_fast_paths(fast_paths);
         return Ok(false);
     }
@@ -424,6 +434,7 @@ pub(crate) fn execute_grouping_filtered_inner<'plan>(
             Arc::clone(&metrics),
         )?
         .with_memory_pool(ctx.memory_pool.as_ref())
+        .restore_aggregates(ctx.config, ctx.shared_cancelled())?
         .with_fast_paths(&ctx.config.fast_paths);
         if exec.can_finalize_unique_partial(&raw_input_schema) {
             if let Some((pruned_input, saved_cols)) = build_speculative_pruned_unique_input(
@@ -521,6 +532,7 @@ pub(crate) fn execute_grouping_filtered_inner<'plan>(
         Arc::clone(&metrics),
     )?
     .with_memory_pool(ctx.memory_pool.as_ref())
+    .restore_aggregates(ctx.config, ctx.shared_cancelled())?
     .with_fast_paths(&ctx.config.fast_paths);
     agg_exec_inner.positional_groups = req.positional_input.is_some();
     let unencoded_keys = dictionaries.is_empty() && deferred_fd.is_none();
@@ -536,6 +548,7 @@ pub(crate) fn execute_grouping_filtered_inner<'plan>(
     };
     let static_perfect_enabled = if unencoded_keys
         && ctx.config.fast_paths.enabled(FastPath::AggPerfectHash)
+        && agg_exec_inner.agg_specs.iter().all(|s| s.runtime.is_none())
         && agg_exec_inner.group_exprs.len() >= 2
         && !agg_exec_inner.needs_raw_spill()
         && matches!(
@@ -727,6 +740,7 @@ fn execute_ordered_agg_branch<'plan>(
         Arc::clone(&metrics),
     )?
     .with_memory_pool(ctx.memory_pool.as_ref())
+    .restore_aggregates(ctx.config, ctx.shared_cancelled())?
     .with_fast_paths(&ctx.config.fast_paths);
     let out = crate::operators::ordered_agg::execute_ordered_agg(
         &exec,
@@ -908,7 +922,7 @@ fn compile_pushed_scan_aggregates(
             return None;
         }
         let p_fields = spec.partial_fields(idx);
-        let (op, state_kind) = match spec.func {
+        let (op, state_kind) = match spec.func.builtin()? {
             AggFunc::Count => {
                 if p_fields.len() != 1 || p_fields[0].data_type != DataType::Int64 {
                     return None;

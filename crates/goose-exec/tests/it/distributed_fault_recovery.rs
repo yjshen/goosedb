@@ -126,6 +126,7 @@ fn fix_g_worker_shutdown_interrupts_stalled_result_stream_credit_wait() {
         &mut conn,
         &WireMessage::OpenJob {
             required_udfs: vec![],
+            required_aggregates: vec![],
             job_id,
             scan_credit: None,
             read_limits: goose_vector::ReadLimits::default(),

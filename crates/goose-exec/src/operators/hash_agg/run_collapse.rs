@@ -41,8 +41,8 @@ fn is_collapsible_arg(spec: &AggSpec, arg: &filtered::Argument) -> bool {
     let filtered::Argument::Ordinary(Some(Vector::Flat(flat))) = arg else {
         return false;
     };
-    match spec.func {
-        AggFunc::Sum => matches!(
+    match spec.func.builtin() {
+        Some(AggFunc::Sum) => matches!(
             flat,
             FlatVector::Int8 { .. }
                 | FlatVector::Int16 { .. }
@@ -57,7 +57,7 @@ fn is_collapsible_arg(spec: &AggSpec, arg: &filtered::Argument) -> bool {
                     ..
                 }
         ),
-        AggFunc::Min | AggFunc::Max => matches!(
+        Some(AggFunc::Min | AggFunc::Max) => matches!(
             flat,
             FlatVector::Int8 { .. }
                 | FlatVector::Int16 { .. }
@@ -481,7 +481,12 @@ pub(crate) fn try_collapse_i64_runs(
         let filtered::Argument::Ordinary(Some(Vector::Flat(arg_flat))) = arg else {
             return None;
         };
-        let vec = collapse_arg(spec.func, arg_flat, active_indices, &run_ends)?;
+        let vec = collapse_arg(
+            spec.func.builtin().expect("collapsible aggregate"),
+            arg_flat,
+            active_indices,
+            &run_ends,
+        )?;
         collapsed_args.push(filtered::Argument::Ordinary(Some(vec)));
     }
     let num_runs = run_ends.len();

@@ -122,7 +122,7 @@ where
             .unwrap_or_else(|| AggHashTable::with_config(cfg, Arc::clone(spec.specs), 16));
     let mut locals = locals.into_iter();
     while let Some(mut other) = locals.next() {
-        if let Err(error) = tbl.merge_from(&mut other, charge) {
+        if let super::super::Ingest::Denied(error) = tbl.try_merge_from(&mut other, charge)? {
             let Some(spill) = spec
                 .spill
                 .filter(|_| error.code == goose_ir::ErrorCode::MemoryLimitExceeded)
@@ -716,7 +716,7 @@ pub(crate) fn split_locals_parallel<K: GroupKeyStore>(
         return Ok(per_part);
     }
     let split_all = run_partition_merge_tasks(locals, num_drivers, |tbl| {
-        Ok(vec![tbl.split_into_partitions_nonempty(radix_partitions)])
+        Ok(vec![tbl.split_into_partitions_nonempty(radix_partitions)?])
     })?;
     for parts in split_all {
         for (p, t) in parts {

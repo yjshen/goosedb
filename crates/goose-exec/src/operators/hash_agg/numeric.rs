@@ -248,7 +248,7 @@ impl NumericAcc {
 
 impl NumericAcc {
     pub fn new(spec: &AggSpec) -> Option<Self> {
-        Some(match (&spec.func, &spec.input_type) {
+        Some(match (&spec.func.builtin()?, &spec.input_type) {
             (AggFunc::Sum, DataType::Decimal(..)) if !spec.wide_decimal_sum => Self::DecimalSum {
                 sums: vec![],
                 flags: vec![],

@@ -132,7 +132,10 @@ pub use expr::split_conjunction_ref;
 pub use expr::sum;
 pub use expr::try_cast;
 pub use expr::unary;
-pub use expr::{ExternalScalarRef, FunctionId, NullHandling};
+pub use expr::{
+    AggregateFunctionRef, ExternalAggregateRef, ExternalScalarRef, FunctionId, NullHandling,
+    StateField,
+};
 pub use plan::AsofJoinSpec;
 pub use plan::AsofJoinType;
 pub use plan::AsofMatchOp;

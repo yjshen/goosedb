@@ -46,7 +46,6 @@ use crate::operators::hash_agg::adaptive::DriverAggState;
 use crate::operators::hash_agg::adaptive::TARGET_LOCAL_L2_BYTES;
 use crate::operators::hash_agg::filtered;
 use crate::operators::hash_agg::shared;
-use crate::operators::hash_agg::slot::AggSlot;
 use crate::operators::hash_agg::slot::AggSpec;
 use crate::operators::hash_agg::slot::ColumnarAccs;
 use crate::operators::hash_agg::slot::HashAggMode;
@@ -71,7 +70,11 @@ fn agg_entry_bytes(spec: &AggSpec) -> usize {
     if spec.distinct {
         return 64;
     }
-    match spec.func {
+    let func = match &spec.func {
+        goose_ir::AggregateFunctionRef::External(call) => return call.bytes_per_group as usize,
+        goose_ir::AggregateFunctionRef::Builtin(f) => *f,
+    };
+    match func {
         AggFunc::Count => 8,
         AggFunc::Sum if spec.wide_decimal_sum => 40,
         AggFunc::Sum => match spec.output_type {
@@ -288,7 +291,7 @@ impl IngestValues {
         match self {
             Self::Final(partials) => accs.merge_partials(gids, rows, partials),
             Self::Raw { args, rank_args } => {
-                filtered::update_with(accs, gids.len(), Some(gids), rows, args, *rank_args);
+                filtered::update_with(accs, gids.len(), Some(gids), rows, args, *rank_args)?;
                 Ok(())
             }
         }
@@ -358,7 +361,7 @@ pub enum Ingest {
     Denied(exn::Exn<ExecError>),
 }
 impl Ingest {
-    fn complete(self) -> exn::Result<(), ExecError> {
+    pub(super) fn complete(self) -> exn::Result<(), ExecError> {
         match self {
             Self::Applied => Ok(()),
             Self::Denied(error) => Err(error),
@@ -373,12 +376,34 @@ pub(crate) struct AdmitFlags {
 }
 
 impl HashAggExec {
+    pub(crate) fn restore_aggregates(
+        mut self,
+        config: &crate::ExecutionConfig,
+        cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> exn::Result<Self, ExecError> {
+        for spec in Arc::make_mut(&mut self.agg_specs) {
+            if let goose_ir::AggregateFunctionRef::External(call) = &spec.func {
+                let bound = config
+                    .udf_registry
+                    .restore_aggregate(call, config.worker_id.as_deref().unwrap_or("local"))
+                    .map_err(crate::expr_compile::external::exec_error)?;
+                spec.runtime = Some(Arc::new(super::slot::external::Runtime {
+                    bound,
+                    cancelled: cancelled.clone(),
+                    deadline: config.query_deadline,
+                }));
+            }
+        }
+        Ok(self)
+    }
+
     pub fn rewrite_inputs(&mut self, mut rewrite: impl FnMut(&mut Expr)) {
         self.group_exprs.iter_mut().for_each(&mut rewrite);
         for spec in Arc::make_mut(&mut self.agg_specs) {
             spec.arg_expr
                 .iter_mut()
                 .chain(&mut spec.extra_arg)
+                .chain(&mut spec.external_args)
                 .chain(&mut spec.filter_expr)
                 .for_each(&mut rewrite);
             for order in Arc::make_mut(&mut spec.order_by) {
@@ -569,7 +594,7 @@ impl HashAggExec {
             .collect::<Vec<_>>();
         let mut batch = keys.take(&selected);
         for spec in self.agg_specs.iter() {
-            let value = AggSlot::new(spec).finalize(&spec.output_type)?;
+            let value = spec.empty_value(self.memory_pool.as_ref())?;
             batch
                 .columns
                 .push(Vector::new_constant(value, selected.len()));
@@ -1025,6 +1050,7 @@ impl HashAggExec {
 
     pub(crate) fn can_streaming_partial_flush(&self) -> bool {
         self.mode == HashAggMode::Partial
+            && (!self.group_exprs.is_empty() || self.agg_specs.iter().all(|s| s.runtime.is_none()))
             && self
                 .agg_specs
                 .iter()

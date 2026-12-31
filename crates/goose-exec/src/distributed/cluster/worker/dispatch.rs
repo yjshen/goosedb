@@ -124,12 +124,22 @@ fn dispatch_worker_request(
     charge: &mut Option<MemoryReservation>,
 ) -> WireMessage {
     let _auth = RpcAuthScope::enter(state.auth.as_ref());
-    if let WireMessage::OpenJob { required_udfs, .. } = &msg {
+    if let WireMessage::OpenJob {
+        required_udfs,
+        required_aggregates,
+        ..
+    } = &msg
+    {
         let worker = state
             .config
             .worker_id
             .as_deref()
             .unwrap_or(&state.local_addr);
+        for call in required_aggregates {
+            if let Err(e) = state.config.udf_registry.restore_aggregate(call, worker) {
+                return WireMessage::error(e.code, e.message);
+            }
+        }
         for id in required_udfs {
             if let Err(e) = state.config.udf_registry.require(id, worker) {
                 return WireMessage::error(e.code, e.message);
@@ -384,6 +394,7 @@ fn dispatch_worker_request(
         WireMessage::Ping { .. } => state.status_reply(state.active_tasks()),
         WireMessage::OpenJob {
             required_udfs: _,
+            required_aggregates: _,
             profile_shuffle,
             job_id,
             scan_credit: Some((worker, endpoint)),
@@ -416,6 +427,7 @@ fn dispatch_worker_request(
         }
         WireMessage::OpenJob {
             required_udfs: _,
+            required_aggregates: _,
             profile_shuffle,
             job_id,
             scan_credit: None,

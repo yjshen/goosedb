@@ -66,7 +66,7 @@ pub fn reserve_cte_ids(plan: &LogicalPlan, ids: &mut HashSet<u64>) {
 // proven bound for arithmetic on the result when evaluating post-aggregate expressions.
 fn sum_bound(expr: &Expr, max_rows: u64) -> Option<goose_ir::properties::NumericBound> {
     let Expr::Aggregate {
-        func: AggFunc::Sum,
+        func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum),
         args,
         data_type,
         ..
@@ -228,7 +228,7 @@ fn literal_values_sum_may_overflow(values: &[ScalarValue], output_type: &DataTyp
 /// such as `TableScan` (`static_row_upper_bound == None`).
 fn sum_may_overflow_statically(agg: &Expr, input: &LogicalPlan, input_schema: &Schema) -> bool {
     let Expr::Aggregate {
-        func: AggFunc::Sum,
+        func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum),
         args,
         data_type,
         ..
@@ -342,10 +342,12 @@ fn requires_guarded_domain_inner(plan: &LogicalPlan, under_key_consumer: bool) -
             group_exprs.iter().any(fallible)
                 || aggr_exprs.iter().any(|agg| match agg {
                     Expr::Aggregate {
-                        func: AggFunc::Avg, ..
+                        func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Avg),
+                        ..
                     } => agg.any_child(fallible),
                     Expr::Aggregate {
-                        func: AggFunc::Sum, ..
+                        func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum),
+                        ..
                     } if !has_parent_reference(input)
                         || !sum_may_overflow_statically(agg, input, &schema) =>
                     {

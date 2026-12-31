@@ -397,7 +397,7 @@ impl Agg {
         args.extend(self.constant.clone().map(lit));
         args.extend(self.separator.map(|sep| lit(ScalarValue::Utf8(sep.into()))));
         let aggregate = Expr::Aggregate {
-            func: self.func,
+            func: self.func.into(),
             args,
             order_by: self
                 .order
@@ -1915,12 +1915,12 @@ fn batch2_distributed_aggregates_partial_final_and_spill_parity() {
 
     let aggr_exprs = vec![
         Expr::Aggregate {
-            func: AggFunc::ApproxPercentile,
+            func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::ApproxPercentile),
             args: vec![
                 col_typed(None, "x", DataType::Int64),
                 Expr::Literal(ScalarValue::Float64(0.5)),
             ],
-            order_by: vec![],
+            order_by: Box::default(),
             distinct: false,
             ignore_nulls: false,
             limit: None,
@@ -1928,9 +1928,9 @@ fn batch2_distributed_aggregates_partial_final_and_spill_parity() {
             data_type: DataType::Float64,
         },
         Expr::Aggregate {
-            func: AggFunc::ApproxQuantiles,
+            func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::ApproxQuantiles),
             args: vec![col_typed(None, "x", DataType::Int64), Expr::Literal(q_arr)],
-            order_by: vec![],
+            order_by: Box::default(),
             distinct: false,
             ignore_nulls: false,
             limit: None,
@@ -1938,26 +1938,27 @@ fn batch2_distributed_aggregates_partial_final_and_spill_parity() {
             data_type: DataType::Variant,
         },
         Expr::Aggregate {
-            func: AggFunc::ArrayAgg,
+            func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::ArrayAgg),
             args: vec![col_typed(None, "x", DataType::Int64)],
             order_by: vec![SortExpr::new(
                 col_typed(None, "ord", DataType::Int64),
                 false,
                 false,
-            )],
+            )]
+            .into(),
             distinct: false,
             ignore_nulls: true,
-            limit: Some(3),
+            limit: std::num::NonZeroU64::new(3),
             filter: None,
             data_type: DataType::Variant,
         },
         Expr::Aggregate {
-            func: AggFunc::JsonObjectAgg,
+            func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::JsonObjectAgg),
             args: vec![
                 col_typed(None, "jk", DataType::Utf8),
                 col_typed(None, "x", DataType::Int64),
             ],
-            order_by: vec![],
+            order_by: Box::default(),
             distinct: false,
             ignore_nulls: true,
             limit: None,
@@ -1965,9 +1966,9 @@ fn batch2_distributed_aggregates_partial_final_and_spill_parity() {
             data_type: DataType::Variant,
         },
         Expr::Aggregate {
-            func: AggFunc::BitAndAgg,
+            func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::BitAndAgg),
             args: vec![col_typed(None, "x", DataType::Int64)],
-            order_by: vec![],
+            order_by: Box::default(),
             distinct: false,
             ignore_nulls: false,
             limit: None,
@@ -1975,9 +1976,9 @@ fn batch2_distributed_aggregates_partial_final_and_spill_parity() {
             data_type: DataType::Int64,
         },
         Expr::Aggregate {
-            func: AggFunc::BitOrAgg,
+            func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::BitOrAgg),
             args: vec![col_typed(None, "u", DataType::UInt32)],
-            order_by: vec![],
+            order_by: Box::default(),
             distinct: false,
             ignore_nulls: false,
             limit: None,
@@ -1985,9 +1986,9 @@ fn batch2_distributed_aggregates_partial_final_and_spill_parity() {
             data_type: DataType::UInt32,
         },
         Expr::Aggregate {
-            func: AggFunc::BitXorAgg,
+            func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::BitXorAgg),
             args: vec![col_typed(None, "x", DataType::Int64)],
-            order_by: vec![],
+            order_by: Box::default(),
             distinct: false,
             ignore_nulls: false,
             limit: None,
@@ -1995,12 +1996,12 @@ fn batch2_distributed_aggregates_partial_final_and_spill_parity() {
             data_type: DataType::Int64,
         },
         Expr::Aggregate {
-            func: AggFunc::ApproxQuantile,
+            func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::ApproxQuantile),
             args: vec![
                 col_typed(None, "x", DataType::Int64),
                 Expr::Literal(ScalarValue::Float64(0.9)),
             ],
-            order_by: vec![],
+            order_by: Box::default(),
             distinct: false,
             ignore_nulls: false,
             limit: None,
@@ -2137,9 +2138,9 @@ fn approx_quantiles_checks_exact_decimal_bounds_and_widened_float32() {
         group_exprs: vec![],
         grouping_sets: vec![],
         aggr_exprs: vec![Expr::Aggregate {
-            func: AggFunc::ApproxQuantiles,
+            func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::ApproxQuantiles),
             args: vec![col_typed(None, "x", DataType::Int64), Expr::Literal(q_arr)],
-            order_by: vec![],
+            order_by: Box::default(),
             distinct: false,
             ignore_nulls: false,
             limit: None,

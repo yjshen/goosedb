@@ -41,6 +41,7 @@ fn cancel_and_idle_expiry_release_sealed_shuffle() {
                 &worker.addr(),
                 &WireMessage::OpenJob {
                     required_udfs: vec![],
+                    required_aggregates: vec![],
                     job_id,
                     scan_credit: None,
                     profile_shuffle: false,

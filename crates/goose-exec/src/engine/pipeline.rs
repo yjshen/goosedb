@@ -193,15 +193,17 @@ impl PipelineSinkKind<'_> {
     }
 }
 
-pub(crate) fn plan_is_simple_single_stage(plan: &PhysicalPlan) -> bool {
-    match plan {
-        PhysicalPlan::Scan { .. }
-        | PhysicalPlan::Values { .. }
-        | PhysicalPlan::EmptyRelation { .. } => true,
-        PhysicalPlan::Filter { input, .. }
-        | PhysicalPlan::Project { input, .. }
-        | PhysicalPlan::Limit { input, .. } => plan_is_simple_single_stage(input),
-        _ => false,
+pub(crate) fn plan_is_simple_single_stage(mut plan: &PhysicalPlan) -> bool {
+    loop {
+        match plan {
+            PhysicalPlan::Scan { .. }
+            | PhysicalPlan::Values { .. }
+            | PhysicalPlan::EmptyRelation { .. } => return true,
+            PhysicalPlan::Filter { input, .. }
+            | PhysicalPlan::Project { input, .. }
+            | PhysicalPlan::Limit { input, .. } => plan = input,
+            _ => return false,
+        }
     }
 }
 

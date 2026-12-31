@@ -43,7 +43,7 @@ fn ordered_aggregation_needs_bounded_state_under_a_memory_budget() {
     else {
         unreachable!()
     };
-    *func = AggFunc::VarPop;
+    *func = AggFunc::VarPop.into();
     *data_type = DataType::Float64;
     // A variance state grows with its group, so under a budget it keeps the spillable path.
     for (aggregate, output, extended) in [

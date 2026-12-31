@@ -314,10 +314,10 @@ fn set_op_and_distinct_agg_spill_transitions_survive_tight_pool() {
         input: Box::new(scan("l", &schema)),
         group_exprs: vec![col_ref(schema.field(0))],
         aggr_exprs: vec![Expr::Aggregate {
-            func: AggFunc::Count,
+            func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Count),
             args: vec![col_ref(schema.field(1))],
             distinct: true,
-            order_by: vec![],
+            order_by: Box::default(),
             filter: None,
             data_type: DataType::Int64,
             ignore_nulls: false,

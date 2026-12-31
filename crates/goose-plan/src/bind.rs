@@ -18,11 +18,15 @@
 use std::fmt;
 
 use goose_common::ErrorCode;
+use goose_function::FuncRegistry;
 use goose_function::UdfRegistry;
+use goose_ir::AggFunc;
+use goose_ir::AggregateFunctionRef;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::FunctionId;
+use goose_ir::GroupingSet;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
@@ -44,7 +48,10 @@ use crate::wire::MAX_VALUES_CELLS;
 use crate::wire::MAX_VALUES_ROWS;
 use crate::wire::NodeId;
 use crate::wire::PLAN_PROTOCOL_VERSION;
+use crate::wire::PlanAggExpr;
 use crate::wire::PlanEnvelope;
+use crate::wire::PlanGroupExpr;
+use crate::wire::PlanGroupingSet;
 use crate::wire::PlanLiteral;
 use crate::wire::PlanNode;
 use crate::wire::ScanBinding;
@@ -228,6 +235,25 @@ pub fn bind_plan(
                     schema: Schema::new(fields),
                 }
             }
+            PlanNode::Aggregate {
+                input,
+                group_exprs,
+                aggr_exprs,
+                grouping_sets,
+                default_groups,
+            } => {
+                let input_plan = take_bound_node(&mut bound_nodes, *input)?;
+                bind_aggregate(
+                    input_plan,
+                    group_exprs,
+                    aggr_exprs,
+                    grouping_sets,
+                    default_groups,
+                    &envelope.exprs,
+                    ctx.udf_registry(),
+                    &mut expr_scratch,
+                )?
+            }
             PlanNode::Limit { input, skip, fetch } => {
                 let input_plan = take_bound_node(&mut bound_nodes, *input)?;
                 LogicalPlan::Limit {
@@ -373,6 +399,7 @@ fn plan_postorder(nodes: &[PlanNode], root: usize) -> Result<Vec<usize>, PlanBin
             PlanNode::TableScan { .. } | PlanNode::Values { .. } => {}
             PlanNode::Filter { input, .. }
             | PlanNode::Project { input, .. }
+            | PlanNode::Aggregate { input, .. }
             | PlanNode::Limit { input, .. }
             | PlanNode::Sort { input, .. } => {
                 push_child(*input)?;
@@ -610,6 +637,225 @@ fn bind_union(mut inputs: Vec<LogicalPlan>) -> Result<LogicalPlan, PlanBindError
     Ok(LogicalPlan::Union {
         inputs,
         schema: Schema::new(out_fields),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bind_aggregate(
+    input_plan: LogicalPlan,
+    group_exprs: &[PlanGroupExpr],
+    aggr_exprs: &[PlanAggExpr],
+    grouping_sets: &[PlanGroupingSet],
+    default_groups: &[Vec<PlanLiteral>],
+    exprs: &[ExprNode],
+    udf_registry: &UdfRegistry,
+    scratch: &mut ExprScratch,
+) -> Result<LogicalPlan, PlanBindError> {
+    if group_exprs.is_empty() && aggr_exprs.is_empty() {
+        return Err(PlanBindError::invalid_request(
+            "Aggregate must contain at least one group_expr or aggr_expr",
+        ));
+    }
+    if default_groups.len() > MAX_VALUES_ROWS {
+        return Err(PlanBindError::invalid_request(format!(
+            "Aggregate default_groups count {} exceeds limit {MAX_VALUES_ROWS}",
+            default_groups.len()
+        )));
+    }
+    let input_schema = input_plan.schema();
+
+    let mut bound_groups = Vec::with_capacity(group_exprs.len());
+    for g in group_exprs {
+        let typed = bind_expr(exprs, g.expr, &input_schema, udf_registry, scratch)?;
+        bound_groups.push(typed);
+    }
+
+    let ir_sets: Vec<GroupingSet> = grouping_sets
+        .iter()
+        .map(|s| GroupingSet {
+            id: s.id,
+            keys: s.keys.clone(),
+        })
+        .collect();
+
+    let mut bound_aggrs = Vec::with_capacity(aggr_exprs.len());
+    for agg in aggr_exprs {
+        let typed = match agg {
+            PlanAggExpr::Builtin {
+                func,
+                args,
+                distinct,
+                filter,
+                ignore_nulls,
+                ..
+            } => {
+                let desc = FuncRegistry::get().lookup_sql_aggregate(func).ok_or_else(|| {
+                    PlanBindError::invalid_request(format!(
+                        "Unknown builtin aggregate function '{func}'"
+                    ))
+                })?;
+                let mut bound_args = Vec::with_capacity(args.len());
+                for &arg_id in args {
+                    let arg = bind_expr(exprs, arg_id, &input_schema, udf_registry, scratch)?;
+                    bound_args.push(UntypedExpr::from(arg));
+                }
+                let bound_filter = filter
+                    .map(|f_id| {
+                        bind_expr(exprs, f_id, &input_schema, udf_registry, scratch)
+                            .map(|e| Box::new(UntypedExpr::from(e)))
+                    })
+                    .transpose()?;
+                let untyped = UntypedExpr::Aggregate {
+                    func: AggregateFunctionRef::Builtin(desc.func),
+                    args: bound_args,
+                    order_by: Vec::new(),
+                    distinct: *distinct,
+                    ignore_nulls: *ignore_nulls,
+                    limit: None,
+                    filter: bound_filter,
+                };
+                goose_function::type_check_with(untyped, &input_schema, udf_registry)
+                    .map_err(|e| PlanBindError::new(e.code, e.message.clone()))?
+            }
+            PlanAggExpr::External {
+                namespace,
+                name,
+                version,
+                payload,
+                args,
+                distinct,
+                filter,
+                ..
+            } => {
+                if *distinct {
+                    return Err(PlanBindError::new(
+                        ErrorCode::NotSupported,
+                        "DISTINCT is not supported for external aggregates",
+                    ));
+                }
+                let id = FunctionId::new(namespace, name, *version);
+                let mut typed_args = Vec::with_capacity(args.len());
+                for &arg_id in args {
+                    typed_args.push(bind_expr(
+                        exprs,
+                        arg_id,
+                        &input_schema,
+                        udf_registry,
+                        scratch,
+                    )?);
+                }
+                let call = udf_registry
+                    .bind_agg_payload(&id, &mut typed_args, payload.clone())
+                    .map_err(|e| PlanBindError::new(e.code, e.message))?;
+                let bound_filter = filter
+                    .map(|f_id| {
+                        bind_expr(exprs, f_id, &input_schema, udf_registry, scratch)
+                            .map(|e| Box::new(UntypedExpr::from(e)))
+                    })
+                    .transpose()?;
+                let untyped = UntypedExpr::Aggregate {
+                    func: AggregateFunctionRef::External(Box::new(call)),
+                    args: typed_args.into_iter().map(UntypedExpr::from).collect(),
+                    order_by: Vec::new(),
+                    distinct: false,
+                    ignore_nulls: false,
+                    limit: None,
+                    filter: bound_filter,
+                };
+                goose_function::type_check_with(untyped, &input_schema, udf_registry)
+                    .map_err(|e| PlanBindError::new(e.code, e.message.clone()))?
+            }
+        };
+        bound_aggrs.push(typed);
+    }
+
+    let mut key_fields = Vec::with_capacity(bound_groups.len() + usize::from(!ir_sets.is_empty()));
+    for (i, (expr, g)) in bound_groups.iter().zip(group_exprs).enumerate() {
+        let rolled_up = !ir_sets.is_empty() && ir_sets.iter().any(|s| !s.keys.contains(&i));
+        let nullable = expr.nullable(&input_schema) || rolled_up;
+        key_fields.push(Field::new(&g.alias, expr.get_type(), nullable).with_id(next_column_id()));
+    }
+    if !ir_sets.is_empty() {
+        key_fields.push(Field::new("grouping_set_id", DataType::Int64, false).with_id(next_column_id()));
+    }
+
+    let mut bound_defaults = Vec::with_capacity(default_groups.len());
+    for (row_idx, row) in default_groups.iter().enumerate() {
+        if row.len() != key_fields.len() {
+            return Err(PlanBindError::invalid_request(format!(
+                "Aggregate default_groups row {row_idx} width {} does not match key width {}",
+                row.len(),
+                key_fields.len()
+            )));
+        }
+        let mut ir_row = Vec::with_capacity(row.len());
+        for (col_idx, (lit, field)) in row.iter().zip(&key_fields).enumerate() {
+            let mut val = literal_to_ir(lit)?;
+            if val.is_null() {
+                if !field.nullable {
+                    return Err(PlanBindError::type_mismatch(format!(
+                        "Aggregate default_groups row {row_idx} col {col_idx} is NULL in a NOT NULL key field"
+                    )));
+                }
+                if matches!(val, ScalarValue::Null(DataType::Null)) {
+                    val = ScalarValue::Null(field.data_type.clone());
+                }
+            }
+            if val.data_type() != field.data_type {
+                return Err(PlanBindError::type_mismatch(format!(
+                    "Aggregate default_groups row {row_idx} col {col_idx} has type {}, expected {}",
+                    val.data_type(),
+                    field.data_type
+                )));
+            }
+            ir_row.push(val);
+        }
+        bound_defaults.push(ir_row);
+    }
+
+    let grouped = !bound_groups.is_empty()
+        && bound_defaults.is_empty()
+        && ir_sets.iter().all(|s| !s.keys.is_empty());
+
+    let mut out_fields = Vec::with_capacity(key_fields.len() + bound_aggrs.len());
+    out_fields.extend(key_fields);
+    for (expr, agg) in bound_aggrs.iter().zip(aggr_exprs) {
+        let nullable = match expr {
+            Expr::Aggregate {
+                func:
+                    AggregateFunctionRef::Builtin(
+                        AggFunc::Sum
+                        | AggFunc::Min
+                        | AggFunc::Max
+                        | AggFunc::Avg
+                        | AggFunc::AnyValue,
+                    ),
+                args,
+                filter: None,
+                ..
+            } if grouped => args.iter().any(|arg| arg.nullable(&input_schema)),
+            _ => expr.nullable(&input_schema),
+        };
+        out_fields.push(Field::new(agg.alias(), expr.get_type(), nullable).with_id(next_column_id()));
+    }
+    let out_schema = Schema::new(out_fields);
+
+    goose_ir::plan::validate_default_groups_with_sets(
+        &bound_defaults,
+        &bound_groups,
+        &ir_sets,
+        &input_schema,
+        &out_schema,
+    )
+    .map_err(|e| PlanBindError::invalid_request(e.to_string()))?;
+
+    Ok(LogicalPlan::Aggregate {
+        default_groups: bound_defaults,
+        input: Box::new(input_plan),
+        group_exprs: bound_groups,
+        grouping_sets: ir_sets,
+        aggr_exprs: bound_aggrs,
+        schema: out_schema,
     })
 }
 

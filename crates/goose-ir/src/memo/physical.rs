@@ -89,6 +89,8 @@ impl_std_physical_identity!(
     AggFunc,
     ScalarFunc,
     crate::ExternalScalarRef,
+    crate::AggregateFunctionRef,
+    std::num::NonZeroU64,
     WindowFunc,
     JoinType,
     AsofJoinType,

@@ -60,11 +60,11 @@ fn finalizes_unique_centered_moments_and_rejects_invalid_states() {
     use goose_exec::test_utils::operators::hash_agg::moments::Moments;
 
     let expr = Expr::Aggregate {
-        func: AggFunc::StddevSampCentered,
+        func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::StddevSampCentered),
         args: vec![col("v")],
         distinct: false,
         filter: None,
-        order_by: vec![],
+        order_by: Box::default(),
         data_type: DataType::Float64,
         ignore_nulls: false,
         limit: None,
@@ -443,11 +443,11 @@ fn cascading_rollup_merges_four_col_centered_int_stddev_partials() {
 
     const BASE: i64 = 1_i64 << 54;
     let agg_expr = Expr::Aggregate {
-        func: AggFunc::StddevSampCentered,
+        func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::StddevSampCentered),
         args: vec![col("v")],
         distinct: false,
         filter: None,
-        order_by: vec![],
+        order_by: Box::default(),
         data_type: DataType::Float64,
         ignore_nulls: false,
         limit: None,

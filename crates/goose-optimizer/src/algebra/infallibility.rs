@@ -194,7 +194,7 @@ fn is_bounded_decimal_sum_scale(expr: &Expr, input: &LogicalPlan) -> bool {
                 && matches!(
                     agg,
                     Expr::Aggregate {
-                        func: AggFunc::Sum,
+                        func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum),
                         args,
                         ..
                     } if matches!(
@@ -362,28 +362,27 @@ fn node_infallible_inner(
             .is_ok()
                 && (structural
                     || (group_exprs.iter().all(|e| expr_ok(e, &source))
-                        && (!outer_in_scope
-                            || aggr_exprs.iter().all(|e| {
-                                expr_ok(e, &source)
-                                    || matches!(
-                                        e,
-                                        Expr::Aggregate {
-                                            func: AggFunc::Avg,
-                                            args,
-                                            filter,
-                                            order_by,
-                                            data_type: DataType::Float64,
-                                            ..
-                                        } if matches!(
-                                            args.first().map(Expr::get_type),
-                                            Some(DataType::Decimal(_, _))
-                                        ) && args
-                                            .iter()
-                                            .chain(filter.as_deref())
-                                            .chain(order_by.iter().map(|k| &k.expr))
-                                            .all(|arg| expr_ok(arg, &source))
-                                    )
-                            }))))
+                        && (!outer_in_scope || aggr_exprs.iter().all(|e| {
+                            expr_ok(e, &source)
+                                || matches!(
+                                    e,
+                                    Expr::Aggregate {
+                                        func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Avg),
+                                        args,
+                                        filter,
+                                        order_by,
+                                        data_type: DataType::Float64,
+                                        ..
+                                    } if matches!(
+                                        args.first().map(Expr::get_type),
+                                        Some(DataType::Decimal(_, _))
+                                    ) && args
+                                        .iter()
+                                        .chain(filter.as_deref())
+                                        .chain(order_by.iter().map(|k| &k.expr))
+                                        .all(|arg| expr_ok(arg, &source))
+                                )
+                        }))))
         }
         LogicalPlan::Window {
             input,

@@ -108,11 +108,11 @@ fn bounded_integer_domain_radix_gate_guards_and_spills() {
     };
 
     let agg_exprs = vec![Expr::Aggregate {
-        func: goose_ir::AggFunc::Sum,
+        func: goose_ir::AggregateFunctionRef::Builtin(goose_ir::AggFunc::Sum),
         args: vec![col("v")],
         distinct: false,
         filter: None,
-        order_by: vec![],
+        order_by: Box::default(),
         data_type: DataType::Int64,
         ignore_nulls: false,
         limit: None,
@@ -402,21 +402,21 @@ fn streaming_distinct_matches_serial_with_nulls_global_empty_having_and_spill() 
     catalog.insert("empty_t".to_string(), empty_table);
 
     let count_distinct = Expr::Aggregate {
-        func: AggFunc::Count,
+        func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Count),
         args: vec![col("d")],
         distinct: true,
         filter: None,
-        order_by: vec![],
+        order_by: Box::default(),
         data_type: DataType::Int64,
         ignore_nulls: false,
         limit: None,
     };
     let sum_distinct = Expr::Aggregate {
-        func: AggFunc::Sum,
+        func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum),
         args: vec![col("d")],
         distinct: true,
         filter: None,
-        order_by: vec![],
+        order_by: Box::default(),
         data_type: DataType::Int64,
         ignore_nulls: false,
         limit: None,
@@ -600,11 +600,11 @@ fn raw_spill_rebinds_compiled_group_exprs_when_column_names_collide() {
     );
 
     let median_expr = Expr::Aggregate {
-        func: AggFunc::Median,
+        func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Median),
         args: vec![col("value_1")],
         distinct: false,
         filter: None,
-        order_by: vec![],
+        order_by: Box::default(),
         data_type: DataType::Float64,
         ignore_nulls: false,
         limit: None,

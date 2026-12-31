@@ -55,7 +55,7 @@ fn scan_columns(plan: &LogicalPlan) -> Option<(&TableScanSpec, Vec<usize>)> {
 fn plain_aggregate(e: &Expr) -> Option<(AggFunc, &[Expr])> {
     match e {
         Expr::Aggregate {
-            func,
+            func: goose_ir::AggregateFunctionRef::Builtin(func),
             args,
             distinct: false,
             filter: None,

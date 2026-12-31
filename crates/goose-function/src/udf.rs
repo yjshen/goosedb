@@ -12,16 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Startup-loaded scalar extensions. Binding captures constants once. Restoration
+//! Startup-loaded function extensions. Binding captures constants once. Restoration
 //! must be total for arbitrary payload bytes and is the sole source of call facts.
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use goose_ir::ExternalAggregateRef;
 use goose_ir::{
     DataType, ErrorCode, Expr, ExternalScalarRef, Fallibility, ScalarFunc, ScalarValue,
     UserErrorDetail, Volatility,
 };
-pub use goose_ir::{FunctionId, NullHandling};
+pub use goose_ir::{FunctionId, NullHandling, StateField};
+use goose_vector::SelectivityVector;
 use goose_vector::{QueryDeadline, Vector};
 
 use crate::{FuncRegistry, FunctionError};
@@ -34,12 +36,20 @@ pub struct ResolveRequest<'a> {
 
 impl ResolveRequest<'_> {
     fn accepts(&self, targets: &[DataType]) -> bool {
+        self.accepts_inputs(targets, false)
+    }
+
+    fn accepts_inputs(&self, targets: &[DataType], numeric_promotion: bool) -> bool {
         targets.len() == self.args.len()
             && self.args.iter().zip(targets).all(|(expr, ty)| {
                 let from = expr.get_type();
                 from == *ty
                     || from == DataType::Null
                     || from.widens_to(ty)
+                    // A resolved floating aggregate may consume exact numeric columns
+                    // using the same common type as arithmetic with a floating operand.
+                    || (numeric_promotion && *ty == DataType::Float64 && from.is_numeric()
+                        && DataType::super_type(&from, ty).as_ref() == Some(ty))
                     || crate::check::try_coerce_literal(expr, ty).is_some()
             })
     }
@@ -88,6 +98,58 @@ pub trait ScalarUdf: Send + Sync + 'static {
         arg_types: &[DataType],
         payload: &[u8],
     ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError>;
+}
+
+/// A fixed-width state must be mergeable in arbitrary partition order.
+pub trait AggregateUdf: Send + Sync + 'static {
+    fn id(&self) -> FunctionId;
+    fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError>;
+    fn bind(&self, args: &[UdfArg]) -> Result<Vec<u8>, UdfError>;
+    fn restore(
+        &self,
+        arg_types: &[DataType],
+        payload: &[u8],
+    ) -> Result<(AggregateFacts, Arc<dyn BoundAggregate>), UdfError>;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AggregateFacts {
+    pub return_type: DataType,
+    pub nullable: bool,
+    pub state_fields: Vec<StateField>,
+    /// Upper bound on retained state per group. Reserved by the engine.
+    pub bytes_per_group: u32,
+}
+
+pub trait BoundAggregate: Send + Sync {
+    fn create_accumulator(&self) -> Box<dyn GroupsAccumulator>;
+}
+
+/// Each instance belongs to one group table. Errors terminate the query without replay.
+pub trait GroupsAccumulator: Send {
+    /// Initialize new groups to the merge identity, including groups with no active rows.
+    fn resize(&mut self, total_groups: usize);
+    fn update_batch(
+        &mut self,
+        args: &[&Vector],
+        group_ids: &[u32],
+        active: Option<&SelectivityVector>,
+        ctx: &EvalContext<'_>,
+    ) -> Result<(), UdfError>;
+    fn merge_batch(
+        &mut self,
+        states: &[&Vector],
+        group_ids: &[u32],
+        active: Option<&SelectivityVector>,
+        ctx: &EvalContext<'_>,
+    ) -> Result<(), UdfError>;
+    /// Non-destructive. Merging these columns into empty groups must reconstruct this state.
+    fn emit_state(&self, ctx: &EvalContext<'_>) -> Result<Vec<Vector>, UdfError>;
+    fn evaluate(&self, ctx: &EvalContext<'_>) -> Result<Vector, UdfError>;
+    /// Optional dynamic memory usage report in bytes beyond the static `bytes_per_group` bound.
+    fn memory_bytes(&self) -> usize {
+        0
+    }
 }
 
 pub trait BoundUdf: Send + Sync {
@@ -265,6 +327,7 @@ impl From<UdfError> for FunctionError {
 /// Immutable per instance. Only SQL lowering consults the binding table.
 #[derive(Default)]
 pub struct UdfRegistry {
+    aggregates: BTreeMap<FunctionId, Arc<dyn AggregateUdf>>,
     entries: BTreeMap<FunctionId, Arc<dyn ScalarUdf>>,
     bindings: BTreeMap<String, FunctionId>,
 }
@@ -276,7 +339,7 @@ impl UdfRegistryBuilder {
     /// Exact IDs may coexist even when their namespace and local name match.
     pub fn register_scalar(&mut self, f: Arc<dyn ScalarUdf>) -> Result<(), FunctionError> {
         let id = f.id();
-        if !id.valid() || self.0.entries.contains_key(&id) {
+        if !id.valid() || self.0.entries.contains_key(&id) || self.0.aggregates.contains_key(&id) {
             return Err(FunctionError::invalid_sql(format!(
                 "Invalid or duplicate scalar: {id}"
             )));
@@ -295,13 +358,42 @@ impl UdfRegistryBuilder {
 
     /// SQL names are case-insensitive and globally unique. Worker-only entries need no alias.
     pub fn bind_sql_name(&mut self, name: &str, id: FunctionId) -> Result<(), FunctionError> {
+        self.bind_name(name, id, false)
+    }
+
+    pub fn register_aggregate(&mut self, f: Arc<dyn AggregateUdf>) -> Result<(), FunctionError> {
+        let id = f.id();
+        if !id.valid() || self.0.entries.contains_key(&id) || self.0.aggregates.contains_key(&id) {
+            return Err(FunctionError::invalid_sql(format!(
+                "Invalid or duplicate aggregate: {id}"
+            )));
+        }
+        self.0.aggregates.insert(id, f);
+        Ok(())
+    }
+
+    pub fn bind_sql_aggregate(&mut self, name: &str, id: FunctionId) -> Result<(), FunctionError> {
+        self.bind_name(name, id, true)
+    }
+
+    fn bind_name(
+        &mut self,
+        name: &str,
+        id: FunctionId,
+        aggregate: bool,
+    ) -> Result<(), FunctionError> {
         let key = name.to_ascii_uppercase();
         if !FunctionId::valid_name(&key) || reserved(&key) || self.0.bindings.contains_key(&key) {
             return Err(FunctionError::invalid_sql(format!(
                 "Invalid, reserved or duplicate SQL name: {name}"
             )));
         }
-        if !self.0.entries.contains_key(&id) {
+        if aggregate && !self.0.aggregates.contains_key(&id) {
+            return Err(FunctionError::invalid_sql(format!(
+                "Unregistered aggregate: {id}"
+            )));
+        }
+        if !aggregate && !self.0.entries.contains_key(&id) {
             return Err(FunctionError::invalid_sql(format!(
                 "Unregistered scalar: {id}"
             )));
@@ -376,19 +468,34 @@ impl UdfRegistry {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.aggregates.is_empty()
     }
 
     pub fn sql_binding(&self, name: &str) -> Option<&FunctionId> {
-        self.bindings.get(&name.to_ascii_uppercase())
+        self.bindings
+            .get(&name.to_ascii_uppercase())
+            .filter(|id| self.entries.contains_key(*id))
+    }
+
+    pub fn aggregate_binding(&self, name: &str) -> Option<&FunctionId> {
+        self.bindings
+            .get(&name.to_ascii_uppercase())
+            .filter(|id| self.aggregates.contains_key(*id))
     }
 
     pub fn require(&self, id: &FunctionId, worker: &str) -> Result<(), FunctionError> {
-        if self.entries.contains_key(id) {
+        Self::require_in(&self.entries, id, worker)
+    }
+
+    fn require_in<T>(
+        entries: &BTreeMap<FunctionId, T>,
+        id: &FunctionId,
+        worker: &str,
+    ) -> Result<(), FunctionError> {
+        if entries.contains_key(id) {
             return Ok(());
         }
-        let available = self
-            .entries
+        let available = entries
             .keys()
             .filter(|k| k.namespace == id.namespace && k.name == id.name)
             .map(|k| k.version.to_string())
@@ -413,45 +520,28 @@ impl UdfRegistry {
             .entries
             .get(id)
             .ok_or_else(|| FunctionError::invalid_sql(format!("Unknown function {id}")))?;
-        let types: Vec<_> = args.iter().map(Expr::get_type).collect();
-        let req = ResolveRequest {
-            argument_types: &types,
-            args: &args,
-        };
-        let ResolvedSignature { argument_types } = f.resolve(&req)?;
-        if !ExternalScalarRef::valid_signature(&argument_types)
-            || !req.accepts(&argument_types)
-            || (!f.signatures().is_empty()
-                && !f
-                    .signatures()
-                    .iter()
-                    .any(|s| s.argument_types == argument_types))
-        {
-            return Err(FunctionError::type_mismatch(format!(
-                "Invalid implicit conversion for {id} from {types:?} to {argument_types:?}"
-            )));
-        }
-        let inputs: Vec<_> = args
-            .iter_mut()
-            .zip(&argument_types)
-            .map(|(e, ty)| {
-                *e = crate::check::coerce_to(e.take(), ty);
-                UdfArg {
-                    data_type: ty.clone(),
-                    constant: match e {
-                        Expr::Literal(v) => Some(v.clone()),
-                        _ => None,
-                    },
+        let (argument_types, payload) = Self::bind_inputs(
+            id,
+            &mut args,
+            false,
+            |req| {
+                let sig = f.resolve(req)?;
+                if !f.signatures().is_empty()
+                    && !f
+                        .signatures()
+                        .iter()
+                        .any(|s| s.argument_types == sig.argument_types)
+                {
+                    return Err(UdfValueError::InvalidCast(format!(
+                        "No unique signature for {id}({:?})",
+                        req.argument_types
+                    ))
+                    .into());
                 }
-            })
-            .collect();
-        let payload = f.bind(&inputs)?;
-        if payload.len() > ExternalScalarRef::MAX_PAYLOAD_BYTES {
-            return Err(FunctionError::new(
-                ErrorCode::Internal,
-                format!("Oversized payload for {id}"),
-            ));
-        }
+                Ok(sig)
+            },
+            |inputs| f.bind(inputs),
+        )?;
         let (facts, _) = f.restore(&argument_types, &payload)?;
         let udf = Box::new(ExternalScalarRef {
             id: id.clone(),
@@ -586,6 +676,183 @@ impl UdfRegistry {
             })
         {
             return Err(mismatch());
+        }
+        Ok(bound)
+    }
+
+    fn bind_inputs(
+        id: &FunctionId,
+        args: &mut [Expr],
+        numeric_promotion: bool,
+        resolve: impl FnOnce(&ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError>,
+        bind: impl FnOnce(&[UdfArg]) -> Result<Vec<u8>, UdfError>,
+    ) -> Result<(Vec<DataType>, Vec<u8>), FunctionError> {
+        let types: Vec<_> = args.iter().map(Expr::get_type).collect();
+        let req = ResolveRequest {
+            argument_types: &types,
+            args: &args,
+        };
+        let ResolvedSignature { argument_types } = resolve(&req)?;
+        if !ExternalScalarRef::valid_signature(&argument_types)
+            || !req.accepts_inputs(&argument_types, numeric_promotion)
+        {
+            return Err(FunctionError::type_mismatch(format!(
+                "Invalid implicit conversion for {id} from {types:?} to {argument_types:?}"
+            )));
+        }
+        let inputs: Vec<_> = args
+            .iter_mut()
+            .zip(&argument_types)
+            .map(|(e, ty)| {
+                *e = crate::check::coerce_to(e.take(), ty);
+                UdfArg {
+                    data_type: ty.clone(),
+                    constant: match e {
+                        Expr::Literal(v) => Some(v.clone()),
+                        _ => None,
+                    },
+                }
+            })
+            .collect();
+        let payload = bind(&inputs)?;
+        if payload.len() > ExternalScalarRef::MAX_PAYLOAD_BYTES {
+            return Err(FunctionError::new(
+                ErrorCode::Internal,
+                format!("Oversized payload for {id}"),
+            ));
+        }
+        Ok((argument_types, payload))
+    }
+
+    pub fn bind_aggregate(
+        &self,
+        id: &FunctionId,
+        args: &mut [Expr],
+    ) -> Result<ExternalAggregateRef, FunctionError> {
+        let f = self
+            .aggregates
+            .get(id)
+            .ok_or_else(|| FunctionError::invalid_sql(format!("Unknown aggregate {id}")))?;
+        let (argument_types, payload) = Self::bind_inputs(
+            id,
+            args,
+            true,
+            |req| f.resolve(req),
+            |inputs| f.bind(inputs),
+        )?;
+        let (facts, _) = f.restore(&argument_types, &payload)?;
+        let call = ExternalAggregateRef {
+            id: id.clone(),
+            argument_types,
+            payload,
+            return_type: facts.return_type,
+            nullable: facts.nullable,
+            state_fields: facts.state_fields,
+            bytes_per_group: facts.bytes_per_group,
+        };
+        if !call.valid() {
+            return Err(FunctionError::new(
+                ErrorCode::Internal,
+                format!("Invalid aggregate descriptor for {id}"),
+            ));
+        }
+        Ok(call)
+    }
+
+    /// Authoritatively binds a pre-encoded external aggregate payload from a plan wire envelope.
+    /// Signature resolution, argument coercions, and `AggregateUdf::restore` all run on the host;
+    /// no client-supplied return type, state schema, memory bound, or nullability is ever trusted.
+    pub fn bind_agg_payload(
+        &self,
+        id: &FunctionId,
+        args: &mut [Expr],
+        payload: Vec<u8>,
+    ) -> Result<ExternalAggregateRef, FunctionError> {
+        if !id.valid() {
+            return Err(FunctionError::invalid_sql(format!(
+                "Invalid external aggregate id: {id}"
+            )));
+        }
+        if payload.len() > ExternalScalarRef::MAX_PAYLOAD_BYTES {
+            return Err(FunctionError::new(
+                ErrorCode::InvalidRequest,
+                format!("Oversized payload for {id}"),
+            ));
+        }
+        let f = self
+            .aggregates
+            .get(id)
+            .ok_or_else(|| FunctionError::invalid_sql(format!("Unknown aggregate {id}")))?;
+        let types: Vec<_> = args.iter().map(Expr::get_type).collect();
+        let req = ResolveRequest {
+            argument_types: &types,
+            args,
+        };
+        let ResolvedSignature { argument_types } = f.resolve(&req)?;
+        if !ExternalScalarRef::valid_signature(&argument_types)
+            || !req.accepts_inputs(&argument_types, true)
+        {
+            return Err(FunctionError::type_mismatch(format!(
+                "Invalid implicit conversion for {id} from {types:?} to {argument_types:?}"
+            )));
+        }
+        for (e, ty) in args.iter_mut().zip(&argument_types) {
+            *e = crate::check::coerce_to(e.take(), ty);
+        }
+        let (facts, _) = f.restore(&argument_types, &payload)?;
+        let call = ExternalAggregateRef {
+            id: id.clone(),
+            argument_types,
+            payload,
+            return_type: facts.return_type,
+            nullable: facts.nullable,
+            state_fields: facts.state_fields,
+            bytes_per_group: facts.bytes_per_group,
+        };
+        if !call.valid() {
+            return Err(FunctionError::new(
+                ErrorCode::Internal,
+                format!("Invalid aggregate descriptor for {id}"),
+            ));
+        }
+        Ok(call)
+    }
+
+    pub fn restore_aggregate(
+        &self,
+        call: &ExternalAggregateRef,
+        worker: &str,
+    ) -> Result<Arc<dyn BoundAggregate>, FunctionError> {
+        if !call.valid() {
+            return Err(FunctionError::new(
+                ErrorCode::DataCorruption,
+                "Invalid aggregate descriptor",
+            ));
+        }
+        Self::require_in(&self.aggregates, &call.id, worker)?;
+        let conflict = || {
+            FunctionError::new(
+                ErrorCode::Conflict,
+                format!(
+                    "Worker {worker}: incompatible aggregate signature or facts for {}",
+                    call.id
+                ),
+            )
+        };
+        let (facts, bound) = self.aggregates[&call.id]
+            .restore(&call.argument_types, &call.payload)
+            .map_err(|err| match err {
+                UdfError::Value(_) | UdfError::Fatal(UdfFatalError::InvalidPayload(_)) => {
+                    conflict()
+                }
+                _ => FunctionError::from(err),
+            })?;
+        if facts.return_type != call.return_type
+            || facts.nullable != call.nullable
+            || facts.state_fields != call.state_fields
+            || facts.bytes_per_group != call.bytes_per_group
+        {
+            return Err(conflict());
         }
         Ok(bound)
     }

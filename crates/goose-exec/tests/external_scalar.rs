@@ -71,7 +71,7 @@ fn round_trip(plan: &PhysicalPlan) -> exn::Result<PhysicalPlan, DistributedError
 
 #[test]
 fn wire_limits_and_placement() {
-    assert_eq!(PROTOCOL_VERSION, 5);
+    assert_eq!(PROTOCOL_VERSION, 6);
     let valid = call(Volatility::Volatile);
     round_trip(&project(valid.clone())).unwrap();
     for case in 0..7 {
@@ -408,4 +408,18 @@ fn worker_shards_seed_disjoint_driver_states() {
         values.sort();
         assert_eq!(values, [1, 2, 2, 3, 3, 4, 4, 5].map(ScalarValue::Int64));
     }
+}
+
+#[test]
+fn deep_linear_external_scalar_plan_round_trips() {
+    let mut plan = input();
+    for _ in 0..220 {
+        plan = PhysicalPlan::Project {
+            input: Box::new(plan),
+            exprs: vec![call(Volatility::Immutable)],
+            schema: schema(),
+        };
+    }
+    let decoded = round_trip(&plan).expect("deep linear Project chain must decode and validate");
+    assert_eq!(decoded.schema(), schema());
 }

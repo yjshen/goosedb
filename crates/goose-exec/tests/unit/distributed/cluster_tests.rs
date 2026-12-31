@@ -88,6 +88,7 @@ fn prepared_consumer_rejects_replacement_at_the_same_address() {
     let stage = super::PREPARED_STAGE | 1;
     let open_job = WireMessage::OpenJob {
         required_udfs: vec![],
+        required_aggregates: vec![],
         profile_shuffle: false,
         scan_credit: None,
         job_id: 81,
@@ -136,6 +137,7 @@ fn prepared_consumer_rejects_replacement_at_the_same_address() {
             &addr,
             &WireMessage::OpenJob {
                 required_udfs: vec![],
+                required_aggregates: vec![],
                 profile_shuffle: false,
                 scan_credit: None,
                 job_id: 82,
@@ -198,6 +200,7 @@ fn draining_one_job_reports_other_worker_reservations() {
     for job_id in [71, 72] {
         rpc(WireMessage::OpenJob {
             required_udfs: vec![],
+            required_aggregates: vec![],
             profile_shuffle: false,
             scan_credit: None,
             job_id,
@@ -797,6 +800,7 @@ fn first_worker_error_cancels_sibling_before_its_stage_returns() {
         &addr,
         &WireMessage::OpenJob {
             required_udfs: vec![],
+            required_aggregates: vec![],
             profile_shuffle: false,
             scan_credit: None,
             job_id: 77,
@@ -828,6 +832,7 @@ fn missing_pull_attempt_keeps_worker_reachable_and_cancelled_job_is_rejected() {
         &addr,
         &WireMessage::OpenJob {
             required_udfs: vec![],
+            required_aggregates: vec![],
             profile_shuffle: false,
             scan_credit: None,
             job_id: 5,
@@ -1200,6 +1205,7 @@ fn a_repeated_job_open_keeps_one_read_limit_per_worker() {
     };
     let open = WireMessage::OpenJob {
         required_udfs: vec![],
+        required_aggregates: vec![],
         profile_shuffle: false,
         scan_credit: None,
         job_id: 91,
@@ -1304,6 +1310,7 @@ fn incompatible_worker_layouts_are_rejected_before_job_admission() {
         &worker.addr(),
         &WireMessage::OpenJob {
             required_udfs: vec![],
+            required_aggregates: vec![],
             profile_shuffle: false,
             job_id: job,
             scan_credit: None,
@@ -1771,11 +1778,11 @@ fn tight_worker_budget_spills_high_cardinality_final_aggregation() {
     let q = Field::new("q", DataType::Int64, false);
     let input = Schema::new(vec![k.clone(), q.clone()]);
     let total = Expr::Aggregate {
-        func: AggFunc::Sum,
+        func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum),
         args: vec![col_ref(&q)],
         distinct: false,
         filter: None,
-        order_by: vec![],
+        order_by: Box::default(),
         data_type: DataType::Int64,
         ignore_nulls: false,
         limit: None,

@@ -381,7 +381,7 @@ impl Coordinator {
             worker_addrs.len(),
             |_, addr| match send_rpc(
                 addr,
-                &crate::distributed::cluster::scan_credit::CreditJob::open_message(
+                &crate::distributed::cluster::scan_credit::CreditJob::open_with_requirements(
                     job_id,
                     credit_server.as_ref(),
                     addr,
@@ -399,7 +399,7 @@ impl Coordinator {
         );
         let roster =
             crate::distributed::cluster::stage_recovery::StageRoster::new(worker_addrs, None)
-                .with_required_udfs(required_udfs);
+                .with_requirements(required_udfs);
         // Install `PagedTcpJobGuard` immediately so any error or unwind during stage execution
         // or directory construction always broadcasts `ClearJob` to every opened worker.
         let mut guard = PagedTcpJobGuard {

@@ -33,7 +33,7 @@ pub(crate) fn eval_oracle_agg(
     rows: &[Vec<ScalarValue>],
 ) -> exn::Result<ScalarValue, TestUtilError> {
     let Expr::Aggregate {
-        func,
+        func: goose_ir::AggregateFunctionRef::Builtin(func),
         args,
         distinct,
         ignore_nulls,
@@ -150,7 +150,7 @@ pub(crate) fn eval_oracle_agg(
             let mut result = goose_ir::VariantBuilder::new();
             result.begin_array();
             let take = limit
-                .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+                .map(|n| usize::try_from(n.get()).unwrap_or(usize::MAX))
                 .unwrap_or(usize::MAX);
             for val in vals.into_iter().take(take) {
                 result.add_scalar(&val).unwrap();

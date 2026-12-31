@@ -91,6 +91,10 @@ pub(crate) fn execute_raw_spill_grouping(
         if let Some(expr) = &mut spec.arg_expr {
             bind_arg(expr, &spec.input_type);
         }
+        for arg in &mut spec.external_args {
+            let dt = arg.get_type();
+            bind_arg(arg, &dt);
+        }
         for sort in Arc::make_mut(&mut spec.order_by) {
             let dt = sort.expr.get_type();
             bind_arg(&mut sort.expr, &dt);

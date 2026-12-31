@@ -44,7 +44,7 @@ fn distinct_two_arg_aggregate_filters_values_and_extras_in_lockstep() {
         ],
     };
     let agg = Expr::Aggregate {
-        func: AggFunc::StringAgg,
+        func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::StringAgg),
         args: vec![col("v"), col("sep")],
         distinct: true,
         ignore_nulls: false,
@@ -52,7 +52,8 @@ fn distinct_two_arg_aggregate_filters_values_and_extras_in_lockstep() {
         order_by: vec![
             SortExpr::new(col("v"), true, false),
             SortExpr::new(col("sep"), true, false),
-        ],
+        ]
+        .into(),
         filter: None,
         data_type: DataType::Utf8,
     };
@@ -85,12 +86,12 @@ fn ordered_aggregate_uses_sql_numeric_ordering_for_mixed_types() {
         ],
     };
     let agg = Expr::Aggregate {
-        func: AggFunc::StringAgg,
+        func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::StringAgg),
         args: vec![col("tag")],
         distinct: false,
         ignore_nulls: false,
         limit: None,
-        order_by: vec![SortExpr::new(col("k"), true, false)],
+        order_by: vec![SortExpr::new(col("k"), true, false)].into(),
         filter: None,
         data_type: DataType::Utf8,
     };

@@ -180,7 +180,7 @@ impl Factoring<'_> {
                 order_by,
                 ..
             } => InternKey::Aggregate(
-                *func,
+                func.builtin()?,
                 data_type.clone(),
                 *distinct,
                 filter.is_some(),

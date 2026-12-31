@@ -39,6 +39,31 @@ pub struct AggregateDriver {
 }
 
 impl AggregateDriver {
+    fn new(
+        exec: Arc<HashAggExec>,
+        spill: Option<Arc<AggSpillCoordinator>>,
+        pool: Option<Arc<MemoryPool>>,
+    ) -> Self {
+        let mut reservation = MemoryReservation::new(pool, "HashAggExec");
+        let bytes = if exec.group_exprs.is_empty() {
+            exec.agg_specs
+                .iter()
+                .map(|s| s.external_group_bytes())
+                .sum()
+        } else {
+            0
+        };
+        let state = reservation
+            .try_grow(bytes)
+            .map(|()| exec.new_driver_state())
+            .map_err(|err| (*err).clone());
+        Self {
+            state,
+            exec,
+            spill,
+            reservation,
+        }
+    }
     fn ingest(&mut self, batch: &RowVector, flow_bytes: Option<u64>) -> exn::Result<(), ExecError> {
         let _span = goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Compute {
             operator: "HashAggregate",
@@ -212,12 +237,7 @@ impl AggregateSink {
             .as_ref()
             .and(pool.as_ref())
             .map(|pool| &pool.spill_arbiter);
-        let driver = AggregateDriver {
-            state: Ok(exec.new_driver_state()),
-            exec,
-            spill,
-            reservation: MemoryReservation::new(pool.clone(), "HashAggExec"),
-        };
+        let driver = AggregateDriver::new(exec, spill, pool.clone());
         match arbiter {
             Some(arbiter) => {
                 let state = Arc::new(Mutex::new(driver));
@@ -236,12 +256,7 @@ impl AggregateSink {
         spill: Option<Arc<AggSpillCoordinator>>,
         pool: Option<Arc<MemoryPool>>,
     ) -> Self {
-        let driver = AggregateDriver {
-            state: Ok(exec.new_driver_state()),
-            exec,
-            spill,
-            reservation: MemoryReservation::new(pool, "HashAggExec"),
-        };
+        let driver = AggregateDriver::new(exec, spill, pool);
         Self::Local(Box::new(driver))
     }
 

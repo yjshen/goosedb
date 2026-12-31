@@ -614,8 +614,7 @@ fn fold_properties<F: Fn(ScalarFunc) -> bool>(
                 combined = combined.join(fold_properties(child, totality));
             }
             if let Some(ctx) = totality {
-                let agg_total = func
-                    .accumulation_is_infallible(&ctx.ty(expr), args.first().map(|arg| ctx.ty(arg)));
+                let agg_total = matches!(func, crate::AggregateFunctionRef::Builtin(kind) if kind.accumulation_is_infallible(&ctx.ty(expr), args.first().map(|arg| ctx.ty(arg))));
                 combined.fallibility = if combined.is_infallible() && agg_total {
                     Fallibility::Infallible
                 } else {

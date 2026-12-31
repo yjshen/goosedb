@@ -390,11 +390,22 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         self.accs.reserve(extra);
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn merge_from(
         &mut self,
         other: &mut Self,
         retained: &mut crate::memory_pool::MemoryReservation,
     ) -> exn::Result<(), crate::error::ExecError> {
+        self.try_merge_from(other, retained)?.complete()
+    }
+
+    /// Only a pre-mutation admission failure is replayable. Once an accumulator
+    /// has run, even a resource error from the extension must abort the query.
+    pub(super) fn try_merge_from(
+        &mut self,
+        other: &mut Self,
+        retained: &mut crate::memory_pool::MemoryReservation,
+    ) -> exn::Result<super::Ingest, crate::error::ExecError> {
         self.check_group_capacity(other.num_groups)?;
         let before = self.num_groups;
         let extra = other.num_groups.min(self.num_groups.max(64) / 2);
@@ -402,7 +413,8 @@ impl<K: GroupKeyStore> AggHashTable<K> {
             .keys
             .prepare_merge(&mut other.keys, self.num_groups, other.num_groups);
         if retained.pool().is_some() {
-            if self.needs_slots(other.num_groups) {
+            let external = self.accs.external_group_bytes();
+            if external != 0 || self.needs_slots(other.num_groups) {
                 // A donor has one row per group. Count misses before applying any partial states.
                 let misses = (0..other.num_groups)
                     .filter(|&gid| {
@@ -415,16 +427,25 @@ impl<K: GroupKeyStore> AggHashTable<K> {
                         })
                     })
                     .count();
-                if let Err(error) = self.admit_groups(misses, retained) {
+                let new_null = usize::from(
+                    other.keys.null_group().is_some() && self.keys.null_group().is_none(),
+                );
+                let growth = external.saturating_mul(misses + new_null);
+                if let Err(error) = retained.try_grow(growth) {
                     self.keys.finish_merge(before, before, &other.keys, ctx);
-                    return Err(error);
+                    return Ok(super::Ingest::Denied(error));
+                }
+                if let Err(error) = self.admit_groups(misses, retained) {
+                    retained.shrink(growth);
+                    self.keys.finish_merge(before, before, &other.keys, ctx);
+                    return Ok(super::Ingest::Denied(error));
                 }
             }
             self.reserve_payload(extra);
         } else {
             self.reserve_for_additional(extra);
         }
-        if self.accs.has_flat_distinct() {
+        if self.accs.needs_bulk_merge() {
             let mut gid_map = Vec::with_capacity(other.num_groups);
             for o_gid in 0..other.num_groups {
                 let t_gid = self.find_or_insert_stored(
@@ -437,7 +458,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
                 self.accs
                     .merge_non_distinct_group_from(t_gid as usize, &other.accs, o_gid);
             }
-            self.accs.merge_flat_distinct_bulk(&other.accs, &gid_map);
+            self.accs.merge_bulk(&other.accs, &gid_map)?;
         } else {
             for o_gid in 0..other.num_groups {
                 let t_gid = self.find_or_insert_stored(
@@ -452,12 +473,15 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         }
         self.keys
             .finish_merge(before, self.num_groups, &other.keys, ctx);
-        Ok(())
+        Ok(super::Ingest::Applied)
     }
 
-    pub fn split_into_partitions_nonempty(mut self, num_partitions: usize) -> Vec<(usize, Self)> {
+    pub fn split_into_partitions_nonempty(
+        mut self,
+        num_partitions: usize,
+    ) -> exn::Result<Vec<(usize, Self)>, crate::error::ExecError> {
         if self.num_groups == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let p_mask = num_partitions - 1;
         let mut counts = vec![0usize; num_partitions];
@@ -489,7 +513,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
             ));
         }
         let ctxs = self.keys.prepare_split_targets(&mut parts, self.num_groups);
-        if self.accs.has_flat_distinct() {
+        if self.accs.needs_bulk_merge() {
             let mut part_map = Vec::with_capacity(self.num_groups);
             for o_gid in 0..self.num_groups {
                 let h = self.keys.hash_at(&self.hashes, o_gid);
@@ -505,7 +529,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
                     .accs
                     .merge_non_distinct_group_from(t_gid as usize, &self.accs, o_gid);
             }
-            self.accs.split_flat_distinct_bulk(&mut parts, &part_map);
+            self.accs.split_bulk(&mut parts, &part_map)?;
         } else {
             for o_gid in 0..self.num_groups {
                 let h = self.keys.hash_at(&self.hashes, o_gid);
@@ -521,10 +545,13 @@ impl<K: GroupKeyStore> AggHashTable<K> {
                     .merge_group_from(t_gid as usize, &self.accs, o_gid);
             }
         }
-        buckets.into_iter().zip(parts).collect()
+        Ok(buckets.into_iter().zip(parts).collect())
     }
 
-    pub fn split_into_partitions(mut self, num_partitions: usize) -> Vec<Self> {
+    pub fn split_into_partitions(
+        mut self,
+        num_partitions: usize,
+    ) -> exn::Result<Vec<Self>, crate::error::ExecError> {
         let p_mask = num_partitions - 1;
         let cfg = self.keys.config();
         let per_part = (self.num_groups / num_partitions).max(16);
@@ -533,7 +560,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
             .map(|_| Self::with_config(&cfg, Arc::clone(&self.accs.specs), init_cap))
             .collect();
         let ctxs = self.keys.prepare_split_targets(&mut parts, self.num_groups);
-        if self.accs.has_flat_distinct() {
+        if self.accs.needs_bulk_merge() {
             let mut part_map = Vec::with_capacity(self.num_groups);
             for o_gid in 0..self.num_groups {
                 let h = self.keys.hash_at(&self.hashes, o_gid);
@@ -548,7 +575,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
                     .accs
                     .merge_non_distinct_group_from(t_gid as usize, &self.accs, o_gid);
             }
-            self.accs.split_flat_distinct_bulk(&mut parts, &part_map);
+            self.accs.split_bulk(&mut parts, &part_map)?;
         } else {
             for o_gid in 0..self.num_groups {
                 let h = self.keys.hash_at(&self.hashes, o_gid);
@@ -563,7 +590,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
                     .merge_group_from(t_gid as usize, &self.accs, o_gid);
             }
         }
-        parts
+        Ok(parts)
     }
 
     /// Splits a single partition from an `old_partitions`-way table into
@@ -576,7 +603,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         mut self,
         old_partitions: usize,
         new_partitions: usize,
-    ) -> Vec<Self> {
+    ) -> exn::Result<Vec<Self>, crate::error::ExecError> {
         debug_assert!(old_partitions.is_power_of_two());
         debug_assert!(new_partitions.is_power_of_two() && new_partitions > old_partitions);
         let factor = new_partitions / old_partitions;
@@ -584,9 +611,9 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         let sub_mask = factor - 1;
         let cfg = self.keys.config();
         if self.num_groups == 0 {
-            return (0..factor)
+            return Ok((0..factor)
                 .map(|_| Self::with_config(&cfg, Arc::clone(&self.accs.specs), 16))
-                .collect();
+                .collect());
         }
         let per_part = (self.num_groups / factor).max(16);
         let init_cap = (per_part * 10 / 7 + 1).next_power_of_two();
@@ -595,7 +622,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
             .collect();
         let ctxs = self.keys.prepare_split_targets(&mut parts, self.num_groups);
         let null_group = self.keys.null_group();
-        if self.accs.has_flat_distinct() {
+        if self.accs.needs_bulk_merge() {
             let mut part_map = Vec::with_capacity(self.num_groups);
             for o_gid in 0..self.num_groups {
                 let h = self.keys.hash_at(&self.hashes, o_gid);
@@ -610,7 +637,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
                     .accs
                     .merge_non_distinct_group_from(t_gid as usize, &self.accs, o_gid);
             }
-            self.accs.split_flat_distinct_bulk(&mut parts, &part_map);
+            self.accs.split_bulk(&mut parts, &part_map)?;
         } else {
             for o_gid in 0..self.num_groups {
                 let h = self.keys.hash_at(&self.hashes, o_gid);
@@ -625,7 +652,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
                     .merge_group_from(t_gid as usize, &self.accs, o_gid);
             }
         }
-        parts
+        Ok(parts)
     }
 
     pub(crate) fn emit_batches_with(

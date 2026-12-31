@@ -167,9 +167,9 @@ fn scalar_func_classification_and_capability_predicates() {
 
     // Deterministic aggregate (`MIN(x)`): CSE-eligible, not scalar/speculatable/foldable.
     let min_x = Expr::Aggregate {
-        func: AggFunc::Min,
+        func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Min),
         args: vec![col("x")],
-        order_by: vec![],
+        order_by: Box::default(),
         distinct: false,
         ignore_nulls: false,
         limit: None,
@@ -184,13 +184,13 @@ fn scalar_func_classification_and_capability_predicates() {
 
     // Volatile inside aggregate (`MIN(UUID())`): NOT CSE-eligible, NOT cacheable.
     let min_uuid = Expr::Aggregate {
-        func: AggFunc::Min,
+        func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Min),
         args: vec![Expr::ScalarFunction {
             func: ScalarFunc::Uuid,
             args: vec![],
             data_type: DataType::Utf8,
         }],
-        order_by: vec![],
+        order_by: Box::default(),
         distinct: false,
         ignore_nulls: false,
         limit: None,

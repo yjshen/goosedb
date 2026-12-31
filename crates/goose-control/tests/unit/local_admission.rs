@@ -24,16 +24,16 @@ use goose_ir::LogicalPlan;
 #[test]
 fn global_aggregate_admission_tracks_growing_state() {
     let input = LogicalPlan::empty(goose_ir::Schema::empty());
-    let aggregate = |func, distinct| LogicalPlan::Aggregate {
+    let aggregate = |func: goose_ir::AggFunc, distinct| LogicalPlan::Aggregate {
         input: Box::new(input.clone()),
         default_groups: Vec::new(),
         group_exprs: Vec::new(),
         grouping_sets: Vec::new(),
         aggr_exprs: vec![Expr::Aggregate {
-            func,
+            func: func.into(),
             distinct,
             args: vec![],
-            order_by: vec![],
+            order_by: Box::default(),
             filter: None,
             data_type: goose_ir::DataType::Int64,
             ignore_nulls: false,

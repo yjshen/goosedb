@@ -281,10 +281,16 @@ fn validate_split_policy(policy: &StageSplitPolicy) -> exn::Result<(), Distribut
 
 pub(crate) fn validate_wire_message(msg: &mut WireMessage) -> exn::Result<(), DistributedError> {
     match msg {
-        WireMessage::OpenJob { required_udfs, .. } => {
-            if required_udfs.iter().any(|id| !id.valid()) {
+        WireMessage::OpenJob {
+            required_udfs,
+            required_aggregates,
+            ..
+        } => {
+            if required_udfs.iter().any(|id| !id.valid())
+                || required_aggregates.iter().any(|call| !call.valid())
+            {
                 exn::bail!(DistributedError::data_corruption(
-                    "Invalid required scalar name"
+                    "Invalid required function descriptor"
                 ));
             }
         }

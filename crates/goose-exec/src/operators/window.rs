@@ -903,9 +903,9 @@ fn execute_charged(
             .map(|func| {
                 AggSpec::from_expr(
                     &Expr::Aggregate {
-                        func,
+                        func: func.into(),
                         args: expr.args.clone(),
-                        order_by: Vec::new(),
+                        order_by: Box::default(),
                         distinct: false,
                         ignore_nulls: false,
                         limit: None,

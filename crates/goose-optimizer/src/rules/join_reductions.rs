@@ -227,7 +227,7 @@ fn pull_scalar_cross_above_aggregate(
             placements.push(AggPlacement::Main);
         } else if !touches_main {
             let Expr::Aggregate {
-                func: AggFunc::Min | AggFunc::Max,
+                func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Min | AggFunc::Max),
                 filter: None,
                 args,
                 ..

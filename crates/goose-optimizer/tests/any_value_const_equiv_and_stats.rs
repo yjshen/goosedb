@@ -46,9 +46,9 @@ fn bind(name: &str, dt: DataType, nullable: bool) -> Field {
 
 fn agg_expr(func: AggFunc, arg: Expr, dt: DataType, filter: Option<Expr>) -> Expr {
     Expr::Aggregate {
-        func,
+        func: func.into(),
         args: vec![arg],
-        order_by: vec![],
+        order_by: Box::default(),
         distinct: false,
         filter: filter.map(Box::new),
         data_type: dt,

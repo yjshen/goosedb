@@ -104,11 +104,11 @@ fn q01_specs(schema: &Schema) -> Arc<Vec<AggSpec>> {
         data_type: charge_dt,
     };
     let agg = |func: AggFunc, arg: Option<Expr>| Expr::Aggregate {
-        func,
+        func: func.into(),
         args: arg.into_iter().collect(),
         distinct: false,
         filter: None,
-        order_by: vec![],
+        order_by: Box::default(),
         data_type: DataType::Null,
         ignore_nulls: false,
         limit: None,
@@ -357,11 +357,11 @@ fn fused_plan_bails_atomically_on_nulls_wide_values_and_prefix_wrap() {
     let s1_specs = Arc::new(vec![
         AggSpec::from_expr(
             &Expr::Aggregate {
-                func: AggFunc::Sum,
+                func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum),
                 args: vec![rev_prod],
                 distinct: false,
                 filter: None,
-                order_by: vec![],
+                order_by: Box::default(),
                 data_type: DataType::Null,
                 ignore_nulls: false,
                 limit: None,
@@ -371,7 +371,7 @@ fn fused_plan_bails_atomically_on_nulls_wide_values_and_prefix_wrap() {
         .unwrap(),
         AggSpec::from_expr(
             &Expr::Aggregate {
-                func: AggFunc::Sum,
+                func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum),
                 args: vec![binary(
                     col("ep"),
                     BinaryOp::Mul,
@@ -379,7 +379,7 @@ fn fused_plan_bails_atomically_on_nulls_wide_values_and_prefix_wrap() {
                 )],
                 distinct: false,
                 filter: None,
-                order_by: vec![],
+                order_by: Box::default(),
                 data_type: DataType::Null,
                 ignore_nulls: false,
                 limit: None,
@@ -480,11 +480,11 @@ fn step1_specs(schema: &Schema) -> Arc<Vec<AggSpec>> {
         data_type: disc_price_dt,
     };
     let agg = |func: AggFunc, arg: Option<Expr>| Expr::Aggregate {
-        func,
+        func: func.into(),
         args: arg.into_iter().collect(),
         distinct: false,
         filter: None,
-        order_by: vec![],
+        order_by: Box::default(),
         data_type: DataType::Null,
         ignore_nulls: false,
         limit: None,

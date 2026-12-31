@@ -390,6 +390,37 @@ fn check_node(
             for a in std::mem::take(args) {
                 typed.push(check_node(a, schema, registry)?);
             }
+            let func = match func {
+                goose_ir::AggregateFunctionRef::Builtin(func) => func,
+                goose_ir::AggregateFunctionRef::External(call) => {
+                    if *distinct || *ignore_nulls || limit.is_some() || !order_by.is_empty() {
+                        exn::bail!(FunctionError::new(
+                            goose_ir::ErrorCode::NotSupported,
+                            "Unsupported external aggregate modifier"
+                        ));
+                    }
+                    if !call.valid() || !call.accepts(&typed) {
+                        exn::bail!(FunctionError::new(
+                            goose_ir::ErrorCode::Internal,
+                            "Invalid bound aggregate"
+                        ));
+                    }
+                    let filter = filter
+                        .take()
+                        .map(|e| check_aggregate_filter(registry, *e, schema))
+                        .transpose()?;
+                    return Ok(Expr::Aggregate {
+                        data_type: call.return_type.clone(),
+                        func: goose_ir::AggregateFunctionRef::External(call.clone()),
+                        args: typed,
+                        filter,
+                        distinct: false,
+                        ignore_nulls: false,
+                        limit: None,
+                        order_by: Box::default(),
+                    });
+                }
+            };
             if *ignore_nulls && !func.supports_ignore_nulls() {
                 exn::bail!(FunctionError::invalid_sql(format!(
                     "IGNORE NULLS is not supported for {func}"
@@ -558,12 +589,12 @@ fn check_node(
                 *func
             };
             Ok(Expr::Aggregate {
-                func,
+                func: func.into(),
                 args: typed,
-                order_by,
+                order_by: order_by.into(),
                 distinct: *distinct,
                 ignore_nulls: *ignore_nulls,
-                limit: *limit,
+                limit: limit.and_then(std::num::NonZeroU64::new),
                 filter,
                 data_type,
             })

@@ -106,11 +106,11 @@ fn excess_discount(outer: [Expr; 2], inner: [Expr; 2]) -> LogicalPlan {
         group_exprs: vec![],
         grouping_sets: vec![],
         aggr_exprs: vec![Expr::Aggregate {
-            func: AggFunc::Avg,
+            func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Avg),
             args: vec![col_ref(&inner_discount)],
             distinct: false,
             filter: None,
-            order_by: vec![],
+            order_by: Box::default(),
             data_type: average_type,
             ignore_nulls: false,
             limit: None,
@@ -369,7 +369,7 @@ fn decimal_average_and_sample_deviation_share_one_stage() {
     let x = col_ref(inner.schema().field(0));
     let mut deviation = avg(x.clone());
     if let Expr::Aggregate { func, .. } = &mut deviation {
-        *func = AggFunc::StddevSampCentered;
+        *func = AggFunc::StddevSampCentered.into();
     }
     let row = aggregate_row(inner, vec![], vec![avg(x), deviation]);
     let post = col_ref(row.schema().field(0)) + lit(2.0) * col_ref(row.schema().field(1));

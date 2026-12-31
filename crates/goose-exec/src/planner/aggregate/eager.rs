@@ -297,14 +297,14 @@ fn conditional_parts<'a>(
 
 pub(crate) fn agg_expr(func: AggFunc, args: Vec<Expr>, data_type: DataType) -> Expr {
     Expr::Aggregate {
-        func,
+        func: func.into(),
         args,
         data_type,
         distinct: false,
         ignore_nulls: false,
         limit: None,
         filter: None,
-        order_by: vec![],
+        order_by: Box::default(),
     }
 }
 
@@ -476,11 +476,11 @@ pub(crate) fn join_with_cost(
                     distinct: false,
                     filter: None,
                     order_by,
-                    func: AggFunc::Sum
+                    func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum
                         | AggFunc::Min
                         | AggFunc::Max
                         | AggFunc::Avg
-                        | AggFunc::Count,
+                        | AggFunc::Count),
                     ..
                 } if order_by.is_empty()
             )
@@ -523,7 +523,7 @@ pub(crate) fn join_with_cost(
     }
     let shared_key = |e: &Expr| {
         let Expr::Aggregate {
-            func,
+            func: goose_ir::AggregateFunctionRef::Builtin(func),
             args,
             data_type,
             ..
@@ -569,7 +569,7 @@ pub(crate) fn join_with_cost(
     };
     for agg in &args {
         let Expr::Aggregate {
-            func,
+            func: goose_ir::AggregateFunctionRef::Builtin(func),
             args: inputs,
             data_type,
             ..
@@ -611,11 +611,11 @@ pub(crate) fn join_with_cost(
     // COUNT and wide decimal SUM carry exact partial states without finalizing a discarded group.
     let exact = partials.iter().all(|agg| match agg {
         Expr::Aggregate {
-            func: AggFunc::Count,
+            func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Count),
             ..
         } => true,
         Expr::Aggregate {
-            func: AggFunc::Sum,
+            func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum),
             args,
             ..
         } => matches!(
@@ -881,11 +881,9 @@ pub(crate) fn join_with_cost(
             matches!(
                 agg,
                 Expr::Aggregate {
-                    func: AggFunc::Count
-                        | AggFunc::Sum
-                        | AggFunc::Min
-                        | AggFunc::Max
-                        | AggFunc::Avg,
+                    func: goose_ir::AggregateFunctionRef::Builtin(
+                        AggFunc::Count | AggFunc::Sum | AggFunc::Min | AggFunc::Max | AggFunc::Avg
+                    ),
                     ..
                 }
             )
@@ -1062,13 +1060,13 @@ pub fn plan(
                     distinct: false,
                     filter: None,
                     order_by,
-                    func: AggFunc::Sum
+                    func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum
                         | AggFunc::Min
                         | AggFunc::Max
                         | AggFunc::Avg
                         | AggFunc::StddevSamp
                         | AggFunc::StddevSampCentered
-                        | AggFunc::Count,
+                        | AggFunc::Count),
                     ..
                 } if order_by.is_empty()
             )

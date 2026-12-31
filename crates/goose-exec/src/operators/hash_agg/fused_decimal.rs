@@ -492,8 +492,10 @@ impl FusedDecimalPlan {
                 count_stars.push(index);
                 continue;
             }
-            if !matches!(spec.func, AggFunc::Sum | AggFunc::Avg)
-                || !matches!(spec.input_type, DataType::Decimal(1..=38, _))
+            if !matches!(
+                spec.func,
+                goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum | AggFunc::Avg)
+            ) || !matches!(spec.input_type, DataType::Decimal(1..=38, _))
             {
                 return None;
             }

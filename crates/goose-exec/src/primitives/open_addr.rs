@@ -390,7 +390,7 @@ impl<K: Copy + Eq + Default> OpenAddrTable<K> {
     /// growth or rollbacks are possible once the index has been dropped.
     pub(super) fn release_index(&mut self, charge: &mut MemoryReservation) {
         let before = self.approx_memory_bytes();
-        self.slots = Vec::new();
+        self.slots = GroupIndex::default();
         self.hashes = Vec::new();
         charge.shrink(before - self.approx_memory_bytes());
         charge.flush_slack();

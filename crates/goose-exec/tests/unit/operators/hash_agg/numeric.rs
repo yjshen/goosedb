@@ -933,7 +933,7 @@ fn filtered_input(schema: &Schema, active: usize, stride: usize, replay: bool) -
     }
     let mut input = schema.clone();
     if replay {
-        // The last tile cannot encode a newly nullable group key.
+        // The last tile introduces a nullable group key.
         input.fields[0] = schema.field(0).clone().with_nullable(true);
         keys[(active - 1) * stride] = Null(DataType::Int64);
     }
@@ -1052,12 +1052,10 @@ fn aggregate_filters_share_values_without_removing_groups() {
     let tables = Default::default();
     let ctx = goose_exec::ExecutionContext::local(&config, &tables);
     let first = filtered_input(&schema, 1, 1, false);
-    for grouped in [false, true] {
-        let groups = if grouped {
-            vec![col_ref(schema.field(0))]
-        } else {
-            vec![]
-        };
+    // Two full words leave no tag to encode a late NULL. A direct
+    // single-word key always has the table's separate NULL group.
+    for width in 0..=2 {
+        let groups = vec![col_ref(schema.field(0)); width];
         let only_star = single_aggregate(
             &schema,
             groups.clone(),
@@ -1114,7 +1112,7 @@ fn aggregate_filters_share_values_without_removing_groups() {
             sink.ingest(batch.clone(), None).unwrap();
             assert_eq!(
                 matches!(sink.finish().unwrap(), AggregateOutcome::Ordinary(..)),
-                grouped && replay
+                width == 2 && replay
             );
             assert_eq!(pool.reserved_bytes(), 0);
 
@@ -1132,15 +1130,15 @@ fn aggregate_filters_share_values_without_removing_groups() {
             assert_eq!(
                 actual,
                 sorted(&ordinary),
-                "grouped={grouped} active={active} replay={replay}"
+                "width={width} active={active} replay={replay}"
             );
-            if grouped {
+            if width != 0 {
                 let skipped = actual
                     .iter()
                     .find(|r| r[0] == ScalarValue::Int64(1))
                     .unwrap();
                 assert_eq!(
-                    &skipped[1..5],
+                    &skipped[width..width + 4],
                     &[
                         ScalarValue::Null(DataType::Int64),
                         ScalarValue::Int64((active / 2) as i64),
@@ -1188,11 +1186,11 @@ fn fused_groups_keep_their_budget_when_the_source_adds_a_qualifier() {
 }
 
 #[test]
-fn fused_groups_replay_nulls_that_do_not_fit_the_packed_key() {
+fn fused_groups_distinguish_late_nulls_from_zero_across_key_widths() {
     let config = goose_exec::ExecutionConfig::default().with_num_drivers(2);
     let tables = Default::default();
     let ctx = goose_exec::ExecutionContext::local(&config, &tables);
-    // Direct and two-word layouts both omit the NULL tag on a non-nullable key.
+    // Only the direct key can use a dedicated NULL group.
     for width in [1, 2] {
         let schema = Schema::new(
             (0..width)
@@ -1353,7 +1351,7 @@ fn evicted_and_resident_groups_merge_with_a_late_null_key() {
     assert_eq!(probe.reserved_bytes(), 0);
 
     // Driver two fills the same table. Its next tile needs one new group,
-    // then revisits zero 63 times. The following tile cannot pack its NULL.
+    // then revisits zero 63 times. The following tile adds a late NULL.
     // Driver three finishes with a packed zero still resident.
     let mut second = keys;
     second.push(ScalarValue::Int64(GROUPS));
@@ -1438,6 +1436,8 @@ fn fused_agg_reports_expression_errors_before_charging_for_migration() {
 
 #[test]
 fn high_cardinality_fused_groups_keep_their_packed_budget() {
+    use goose_vector::SpillRuntime;
+
     // Ordinary radix staging must not require a second group table for packed keys.
     let _guard = goose_ir::GlobalContext::isolated()
         .simulation(goose_ir::runtime::SimRuntime::from_seed(7))
@@ -1460,7 +1460,7 @@ fn high_cardinality_fused_groups_keep_their_packed_budget() {
         let keys = schema.fields[..width].iter().map(col_ref).collect();
         let agg = single_aggregate(&schema, keys, &[count_star()]);
         let inputs = [input(groups), input(65)];
-        let run = |drivers, configured, limit| {
+        let run = |drivers, configured, limit, spill: Option<Arc<dyn SpillRuntime>>| {
             let config = goose_exec::ExecutionConfig::default().with_num_drivers(drivers);
             let budget = goose_exec::test_utils::fault::FailAfterNBytes::new(limit);
             let mut op = agg.as_ref().clone().with_memory_pool(Some(&budget.pool()));
@@ -1469,8 +1469,11 @@ fn high_cardinality_fused_groups_keep_their_packed_budget() {
                 op.enable_shared_partitions(&schema, 2, Some(limit), false);
                 assert!(op.uses_radix());
             }
-            let ctx = goose_exec::ExecutionContext::local(&config, &catalog)
+            let mut ctx = goose_exec::ExecutionContext::local(&config, &catalog)
                 .with_memory_pool(budget.pool());
+            if let Some(disk) = spill {
+                ctx = ctx.with_spill_runtime(disk);
+            }
             let out = Arc::new(op).fused_merge(inputs.to_vec(), &ctx).unwrap();
             let mut seen = vec![false; groups];
             for batch in &out {
@@ -1497,13 +1500,21 @@ fn high_cardinality_fused_groups_keep_their_packed_budget() {
         };
         // The simulator runs one partition at a time. Keep its table and gid
         // index within a quarter of the sequential merge's peak.
-        let serial = run(1, false, 32 << 20);
-        let packed = run(2, false, 32 << 20);
+        let serial = run(1, false, 32 << 20, None);
+        let packed = run(2, false, 32 << 20, None);
         assert!(
             packed <= serial + serial / 4,
             "{width} keys: {packed} vs {serial}"
         );
-        assert_eq!(run(2, true, packed), packed);
+        assert_eq!(run(2, true, packed, None), packed);
+
+        // The output alone exceeds a quarter of the pool. Once the tables
+        // retire, retaining it still leaves over half the pool free.
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Arc::new(goose_io::DiskSpillRuntime::new(dir.path()));
+        let limit = groups * (width + 1) * size_of::<i64>() * 3;
+        run(1, false, limit, Some(disk.clone()));
+        assert_eq!(disk.files_created(), 0);
     }
 }
 

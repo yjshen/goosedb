@@ -2480,3 +2480,76 @@ fn stddev_and_var_decimal128_scale38_matches_scalar_single_rounding() {
     let expect_sd = (m2 / (n - 1) as f64).sqrt();
     assert_eq!(got_sd.to_bits(), expect_sd.to_bits());
 }
+
+#[test]
+fn packed_decimal_partials_preserve_selected_limbs_and_narrow_overflow() {
+    use goose_exec::test_utils::operators::hash_agg::slot::ColumnarAccs;
+    use goose_exec::test_utils::primitives::scatter_agg::PrimitiveAccSpec;
+    use goose_exec::test_utils::primitives::scatter_agg::PrimitiveAccTable;
+
+    for precision in [18, 38] {
+        let ty = DataType::Decimal(precision, 2);
+        let schema = Schema::from_fields([Field::nullable("v", ty.clone())]);
+        let arg = col_ref(schema.field(0));
+        let specs = Arc::new(
+            [
+                sum(arg.clone()),
+                avg(arg.clone()),
+                min(arg.clone()),
+                max(arg),
+            ]
+            .iter()
+            .map(|expr| AggSpec::from_expr(expr, &schema).unwrap())
+            .collect::<Vec<_>>(),
+        );
+        let kinds = specs
+            .iter()
+            .map(|s| PrimitiveAccSpec::from_agg_spec(s).unwrap())
+            .collect::<Vec<_>>();
+        let mut source = ColumnarAccs::new(specs.clone());
+        for _ in 0..3 {
+            source.push_group();
+        }
+        // At precision 38 each nonempty group has a total outside i128.
+        let limit = 10i128.pow(u32::from(precision)) - 1;
+        let dec = |v| ScalarValue::Decimal128(v, precision, 2);
+        let input =
+            Vector::from_scalars(&ty, &[limit, limit, -limit, -limit, 125].map(dec)).unwrap();
+        for (col, spec) in source.cols.iter_mut().zip(specs.iter()) {
+            col.update_grouped(spec, &[0, 0, 2, 2, 2], &[], Some(&input));
+        }
+        let states = source.emit_columns(0, 3, HashAggMode::Partial).unwrap();
+        let mut packed = PrimitiveAccTable::new(&kinds, 2);
+        packed.resize_groups(2);
+        packed
+            .merge_partials(&[0, 1, 0], &[2, 1, 0], &states)
+            .unwrap();
+        let expected = [
+            ScalarValue::Decimal128(125, 38, 2),
+            ScalarValue::Float64(0.25),
+            dec(-limit),
+            dec(limit),
+        ];
+        for ((col, spec), value) in packed.cols.iter().zip(specs.iter()).zip(expected) {
+            let out = col.emit_slice(0, 2, spec, HashAggMode::Single).unwrap();
+            assert_eq!(out[0].get_scalar(0), value);
+            assert!(out[0].get_scalar(1).is_null());
+        }
+        if precision == 18 {
+            // The last negative partial brings the total back into range.
+            let x = 10i128.pow(38) - 1;
+            let partials = Vector::from_scalars(
+                &DataType::Decimal(38, 2),
+                &[x, x, -x].map(|v| ScalarValue::Decimal128(v, 38, 2)),
+            )
+            .unwrap();
+            let mut narrow = PrimitiveAccTable::new(&kinds[..1], 1);
+            narrow.resize_groups(1);
+            narrow.merge_partials(&[0; 3], &[], &[partials]).unwrap();
+            let error = narrow.cols[0]
+                .emit_slice(0, 1, &specs[0], HashAggMode::Single)
+                .unwrap_err();
+            assert_eq!(error.code, goose_ir::ErrorCode::Overflow);
+        }
+    }
+}

@@ -25,6 +25,7 @@ use crate::operators::hash_agg::slot::typed::TypedAccCol;
 use crate::operators::hash_agg::slot::typed::encode_u64_extremum;
 use crate::operators::hash_agg::slot::typed::update_float_extremum;
 use crate::operators::hash_agg::slot::typed::update_integer_extremum;
+use crate::operators::hash_agg::slot::update::sum_wide_slice;
 use crate::primitives::hash::DEFAULT_HASH_SEED;
 use crate::primitives::hash::hash_mix64;
 use crate::primitives::lane_ir::Reg;
@@ -163,18 +164,6 @@ impl Groups<'_> {
     }
 }
 
-/// Every sum of 64 signed or unsigned 64-bit words fits exactly in i128.
-#[inline]
-fn dense_total(words: &[u64; TILE_LANES], widen: impl Fn(u64) -> i128) -> i128 {
-    let mut partials = [0i128; PARTIALS];
-    for chunk in words.as_chunks::<PARTIALS>().0 {
-        for (sum, &word) in partials.iter_mut().zip(chunk) {
-            *sum += widen(word);
-        }
-    }
-    partials.into_iter().sum()
-}
-
 /// A narrow SUM must observe overflow of any prefix, even if later lanes
 /// cancel it. Only fold the tile when every prefix fits the destination.
 #[inline]
@@ -188,18 +177,14 @@ fn try_decimal_tile(
 ) -> bool {
     // Bound the sum of absolute coefficients in any one group by i64::MAX.
     const LIMIT: u64 = i64::MAX as u64 / TILE_LANES as u64;
-    let small = |lane: usize| {
+    // LIMIT is a low-bit mask. Fold the sign-extension check and every
+    // out-of-range bit into one word so the dense scan can vectorize.
+    const { assert!(TILE_LANES.is_power_of_two()) }
+    let excess = |lane: usize| {
         let word = lo[lane] as i64;
-        (hi[lane] == word >> 63) & (word.unsigned_abs() <= LIMIT)
+        ((hi[lane] ^ (word >> 63)) as u64) | (word.unsigned_abs() & !LIMIT)
     };
-    // Accumulate the whole dense check without a branch per coefficient.
-    let dense_small = || {
-        let mut fits = true;
-        for lane in 0..TILE_LANES {
-            fits &= small(lane);
-        }
-        fits
-    };
+    let dense_small = || (0..TILE_LANES).fold(0u64, |bits, lane| bits | excess(lane)) == 0;
     if groups.dense_global(valid) {
         if !dense_small() {
             return false;
@@ -231,7 +216,7 @@ fn try_decimal_tile(
     let fits = if lanes.len() == TILE_LANES {
         dense_small()
     } else {
-        lanes.iter().all(|&lane| small(lane as usize))
+        lanes.iter().all(|&lane| excess(lane as usize) == 0)
     };
     if fits {
         let mut partials = [[0i64; PARTIALS]; SMALL_GROUP_LIMIT];
@@ -267,7 +252,8 @@ fn try_decimal_tile(
     true
 }
 
-#[inline]
+// Specialize the shared column loop once per group destination.
+#[inline(always)]
 fn reduce(
     accs: &mut PrimitiveAccTable,
     arg_regs: &[Option<Reg>],
@@ -309,7 +295,12 @@ fn reduce(
                     }
                 };
                 if groups.dense_global(valid) {
-                    sums[0] = sums[0].saturating_add(dense_total(lo, widen));
+                    let total = if unsigned {
+                        sum_wide_slice(lo, i128::from)
+                    } else {
+                        sum_wide_slice(lo, |v| i128::from(v as i64))
+                    };
+                    sums[0] = sums[0].saturating_add(total);
                     has_val[0] = 1;
                 } else {
                     groups.update(valid, sums, has_val, |sums, has_val, g, lane| {
@@ -333,7 +324,7 @@ fn reduce(
             TypedAccCol::Numeric(NumericAcc::IntAvg { sums, counts }) => {
                 // UInt8..UInt32 lanes also fit in i64. UInt64 AVG is lowered to F64.
                 if groups.dense_global(valid) {
-                    sums[0] = sums[0].wrapping_add(dense_total(lo, |v| i128::from(v as i64)));
+                    sums[0] = sums[0].wrapping_add(sum_wide_slice(lo, |v| i128::from(v as i64)));
                     counts[0] += TILE_LANES as u64;
                 } else {
                     groups.update(valid, sums, counts, |sums, counts, g, lane| {

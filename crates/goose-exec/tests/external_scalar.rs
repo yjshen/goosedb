@@ -954,3 +954,505 @@ fn external_udaf_multi_driver_small_int_and_dict_utf8_group_by_never_panics() {
         assert_eq!(actual, expected);
     }
 }
+
+#[test]
+fn volatile_builtin_window_filter_preprojects_under_forced_spill() {
+    use goose_exec::test_utils::fault::tight_memory_pool;
+    use goose_exec::{ExecutionContext, PhysicalPlanner, execute_physical_plan_stream};
+    use goose_io::DiskSpillRuntime;
+    use goose_ir::{
+        BinaryOp, FrameBound, LogicalPlan, ScalarFunc, SortExpr, WindowExpr, WindowFrame,
+        WindowFunc, col_ref, next_column_id,
+    };
+    use goose_vector::{MemoryTableSource, RowVector, SpillRuntime, TableSource};
+
+    // Build 4,096 rows with a wide payload column so the window operator must spill under a
+    // tight memory limit.
+    let k_field = Field::new("k", DataType::Int64, false).with_id(next_column_id());
+    let pad_field = Field::new("pad", DataType::Utf8, false).with_id(next_column_id());
+    let scan_schema = Schema::new(vec![k_field.clone(), pad_field.clone()]);
+    let pad_str = "x".repeat(256);
+    let mut batches = Vec::new();
+    for chunk in 0..32_i64 {
+        let ks: Vec<ScalarValue> = (0..128_i64)
+            .map(|i| ScalarValue::Int64(chunk * 128 + i))
+            .collect();
+        let pads = vec![ScalarValue::Utf8(pad_str.clone()); 128];
+        batches.push(
+            RowVector::new(
+                Arc::new(scan_schema.clone()),
+                vec![
+                    Vector::from_scalars(&DataType::Int64, &ks).unwrap(),
+                    Vector::from_scalars(&DataType::Utf8, &pads).unwrap(),
+                ],
+            )
+            .unwrap(),
+        );
+    }
+    let source = Arc::new(MemoryTableSource::new("t", scan_schema.clone(), batches))
+        as Arc<dyn TableSource>;
+    let catalog = std::collections::HashMap::from([("t".into(), source)]);
+
+    // count(*) FILTER (WHERE random() < 0.5) OVER (ORDER BY k ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)
+    let rand_filter = Expr::BinaryExpr {
+        left: Box::new(Expr::ScalarFunction {
+            func: ScalarFunc::Random,
+            args: vec![],
+            data_type: DataType::Float64,
+        }),
+        op: BinaryOp::Lt,
+        right: Box::new(lit(0.5_f64)),
+        data_type: DataType::Boolean,
+    };
+    let win_expr = WindowExpr {
+        func: WindowFunc::Count,
+        args: vec![],
+        partition_by: vec![],
+        order_by: vec![SortExpr::new(col_ref(&k_field), true, false)],
+        frame: Some(WindowFrame::Rows {
+            start: FrameBound::Preceding(1),
+            end: FrameBound::CurrentRow,
+        }),
+        filter: Some(Box::new(rand_filter)),
+        ignore_nulls: false,
+        data_type: DataType::Int64,
+    };
+    let mut win_schema =
+        WindowExpr::stage_schema(&[win_expr.clone()], &["__win_input_2"], None, &scan_schema)
+            .unwrap();
+    win_schema.fields[2].id = next_column_id();
+    let logical = LogicalPlan::Window {
+        input: Box::new(LogicalPlan::TableScan(goose_ir::TableScanSpec::new(
+            "t",
+            scan_schema,
+        ))),
+        window_exprs: vec![win_expr],
+        partition_limit: None,
+        schema: win_schema,
+    };
+
+    let config = ExecutionConfig::default().with_num_drivers(1);
+    let planner = PhysicalPlanner::new(&config, &catalog);
+    let physical = planner.plan(&logical).unwrap();
+
+    // Verify the planner pre-projected the volatile filter into a plain Column before WindowExec
+    // (avoiding both double-evaluation under spill and alias collision with `__win_input_2`).
+    fn find_window(plan: &PhysicalPlan) -> Option<&[WindowExpr]> {
+        match plan {
+            PhysicalPlan::Window { window_exprs, .. } => Some(window_exprs),
+            PhysicalPlan::Project { input, .. } => find_window(input),
+            _ => None,
+        }
+    }
+    let phys_windows = find_window(&physical).expect("expected PhysicalPlan::Window");
+    assert!(
+        matches!(
+            phys_windows[0].filter.as_deref(),
+            Some(Expr::Column { .. })
+        ),
+        "volatile built-in FILTER must be pre-projected to a plain Column before WindowExec, got {:?}",
+        phys_windows[0].filter
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let disk = Arc::new(DiskSpillRuntime::new(tmp.path().to_path_buf()));
+    let pool = tight_memory_pool(128 << 10);
+    let exec = ExecutionContext::local(&config, &catalog)
+        .with_memory_pool(pool)
+        .with_spill_runtime(disk.clone());
+
+    let mut total_rows = 0usize;
+    for batch in execute_physical_plan_stream(&physical, &exec).unwrap() {
+        let batch = batch.unwrap();
+        for row in batch.active_indices() {
+            let ScalarValue::Int64(k) = batch.columns[0].get_scalar(row) else {
+                panic!("expected Int64 key");
+            };
+            let ScalarValue::Int64(cnt) = batch.columns[2].get_scalar(row) else {
+                panic!("expected Int64 count");
+            };
+            let max_allowed = if k == 0 { 1 } else { 2 };
+            assert!(
+                (0..=max_allowed).contains(&cnt),
+                "sliding count out of valid [0, {max_allowed}] range at k={k}: got {cnt} (volatile filter evaluated inconsistently across spill cursors!)"
+            );
+            total_rows += 1;
+        }
+    }
+    assert_eq!(total_rows, 4096);
+    assert!(
+        disk.bytes_spilled() > 0,
+        "expected WindowExec to spill under 128 KiB limit"
+    );
+}
+
+#[test]
+fn volatile_builtin_window_arg_and_order_preproject_under_forced_spill() {
+    use goose_exec::test_utils::fault::tight_memory_pool;
+    use goose_exec::{ExecutionContext, PhysicalPlanner, execute_physical_plan_stream};
+    use goose_io::DiskSpillRuntime;
+    use goose_ir::{
+        BinaryOp, FrameBound, LogicalPlan, ScalarFunc, SortExpr, WindowExpr, WindowFrame,
+        WindowFunc, col_ref, next_column_id,
+    };
+    use goose_vector::{MemoryTableSource, RowVector, SpillRuntime, TableSource};
+
+    fn find_window(plan: &PhysicalPlan) -> Option<&[WindowExpr]> {
+        match plan {
+            PhysicalPlan::Window { window_exprs, .. } => Some(window_exprs),
+            PhysicalPlan::Project { input, .. } => find_window(input),
+            _ => None,
+        }
+    }
+
+    let k_field = Field::new("k", DataType::Int64, false).with_id(next_column_id());
+    let pad_field = Field::new("pad", DataType::Utf8, false).with_id(next_column_id());
+    let scan_schema = Schema::new(vec![k_field.clone(), pad_field.clone()]);
+    let pad_str = "x".repeat(256);
+    let mut batches = Vec::new();
+    for chunk in 0..32_i64 {
+        let ks: Vec<ScalarValue> = (0..128_i64)
+            .map(|i| ScalarValue::Int64(chunk * 128 + i))
+            .collect();
+        let pads = vec![ScalarValue::Utf8(pad_str.clone()); 128];
+        batches.push(
+            RowVector::new(
+                Arc::new(scan_schema.clone()),
+                vec![
+                    Vector::from_scalars(&DataType::Int64, &ks).unwrap(),
+                    Vector::from_scalars(&DataType::Utf8, &pads).unwrap(),
+                ],
+            )
+            .unwrap(),
+        );
+    }
+    let source = Arc::new(MemoryTableSource::new("t", scan_schema.clone(), batches))
+        as Arc<dyn TableSource>;
+    let catalog = std::collections::HashMap::from([("t".into(), source)]);
+
+    // 1. SUM(random()) OVER (ORDER BY k ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)
+    let rand_expr = || Expr::ScalarFunction {
+        func: ScalarFunc::Random,
+        args: vec![],
+        data_type: DataType::Float64,
+    };
+    let win_expr = WindowExpr {
+        func: WindowFunc::Sum,
+        args: vec![rand_expr()],
+        partition_by: vec![],
+        order_by: vec![SortExpr::new(col_ref(&k_field), true, false)],
+        frame: Some(WindowFrame::Rows {
+            start: FrameBound::Preceding(1),
+            end: FrameBound::CurrentRow,
+        }),
+        filter: None,
+        ignore_nulls: false,
+        data_type: DataType::Float64,
+    };
+    let mut win_schema =
+        WindowExpr::stage_schema(&[win_expr.clone()], &["sum_rand"], None, &scan_schema).unwrap();
+    win_schema.fields[2].id = next_column_id();
+    let logical = LogicalPlan::Window {
+        input: Box::new(LogicalPlan::TableScan(goose_ir::TableScanSpec::new(
+            "t",
+            scan_schema.clone(),
+        ))),
+        window_exprs: vec![win_expr],
+        partition_limit: None,
+        schema: win_schema,
+    };
+
+    let config = ExecutionConfig::default().with_num_drivers(1);
+    let planner = PhysicalPlanner::new(&config, &catalog);
+    let physical = planner.plan(&logical).unwrap();
+
+    let phys_windows = find_window(&physical).expect("expected PhysicalPlan::Window");
+    assert!(
+        matches!(phys_windows[0].args.as_slice(), [Expr::Column { .. }]),
+        "volatile built-in SUM(random()) arg must be pre-projected to a plain Expr::Column before WindowExec, got {:?}",
+        phys_windows[0].args
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let disk = Arc::new(DiskSpillRuntime::new(tmp.path().to_path_buf()));
+    let pool = tight_memory_pool(128 << 10);
+    let exec = ExecutionContext::local(&config, &catalog)
+        .with_memory_pool(pool)
+        .with_spill_runtime(disk.clone());
+
+    let mut total_rows = 0usize;
+    for batch in execute_physical_plan_stream(&physical, &exec).unwrap() {
+        let batch = batch.unwrap();
+        for row in batch.active_indices() {
+            let ScalarValue::Int64(k) = batch.columns[0].get_scalar(row) else {
+                panic!("expected Int64 key");
+            };
+            let ScalarValue::Float64(sum) = batch.columns[2].get_scalar(row) else {
+                panic!("expected Float64 sum");
+            };
+            let max_allowed = if k == 0 { 1.0 } else { 2.0 };
+            assert!(
+                sum >= -1e-9 && sum <= max_allowed + 1e-9,
+                "sliding SUM(random()) out of [0, {max_allowed}] at k={k}: got {sum} (volatile arg evaluated inconsistently across spill cursors!)"
+            );
+            total_rows += 1;
+        }
+    }
+    assert_eq!(total_rows, 4096);
+    assert!(
+        disk.bytes_spilled() > 0,
+        "expected WindowExec to spill under 128 KiB limit"
+    );
+
+    // 2. Volatile ORDER BY key (e.g., k + random()) is also pre-projected to a plain Expr::Column.
+    let volatile_order_key = Expr::BinaryExpr {
+        left: Box::new(Expr::Cast {
+            expr: Box::new(col_ref(&k_field)),
+            data_type: DataType::Float64,
+        }),
+        op: BinaryOp::Add,
+        right: Box::new(rand_expr()),
+        data_type: DataType::Float64,
+    };
+    let order_win = WindowExpr {
+        func: WindowFunc::Sum,
+        args: vec![col_ref(&k_field)],
+        partition_by: vec![],
+        order_by: vec![SortExpr::new(volatile_order_key, true, false)],
+        frame: Some(WindowFrame::Range {
+            start: FrameBound::Preceding(goose_ir::RangeOffset::Float(
+                goose_vector::OrderedF64(1.0),
+            )),
+            end: FrameBound::CurrentRow,
+        }),
+        filter: None,
+        ignore_nulls: false,
+        data_type: DataType::Int64,
+    };
+    let mut order_win_schema =
+        WindowExpr::stage_schema(&[order_win.clone()], &["sum_k"], None, &scan_schema).unwrap();
+    order_win_schema.fields[2].id = next_column_id();
+    let order_logical = LogicalPlan::Window {
+        input: Box::new(LogicalPlan::TableScan(goose_ir::TableScanSpec::new(
+            "t",
+            scan_schema.clone(),
+        ))),
+        window_exprs: vec![order_win],
+        partition_limit: None,
+        schema: order_win_schema,
+    };
+    let order_physical = planner.plan(&order_logical).unwrap();
+    let order_phys_windows = find_window(&order_physical).expect("expected PhysicalPlan::Window");
+    assert!(
+        matches!(order_phys_windows[0].order_by.as_slice(), [s] if matches!(s.expr, Expr::Column { .. })),
+        "volatile built-in ORDER BY key must be pre-projected to a plain Expr::Column before WindowExec, got {:?}",
+        order_phys_windows[0].order_by
+    );
+
+    // 3. Volatile PARTITION BY key is also pre-projected to a plain Expr::Column.
+    let part_key = Expr::BinaryExpr {
+        left: Box::new(Expr::Cast {
+            expr: Box::new(col_ref(&k_field)),
+            data_type: DataType::Float64,
+        }),
+        op: BinaryOp::Add,
+        right: Box::new(rand_expr()),
+        data_type: DataType::Float64,
+    };
+    let part_win = WindowExpr {
+        func: WindowFunc::Count,
+        args: vec![],
+        partition_by: vec![part_key],
+        order_by: vec![],
+        frame: None,
+        filter: None,
+        ignore_nulls: false,
+        data_type: DataType::Int64,
+    };
+    let mut part_win_schema =
+        WindowExpr::stage_schema(&[part_win.clone()], &["cnt"], None, &scan_schema).unwrap();
+    part_win_schema.fields[2].id = next_column_id();
+    let part_logical = LogicalPlan::Window {
+        input: Box::new(LogicalPlan::TableScan(goose_ir::TableScanSpec::new(
+            "t",
+            scan_schema,
+        ))),
+        window_exprs: vec![part_win],
+        partition_limit: None,
+        schema: part_win_schema,
+    };
+    let part_physical = planner.plan(&part_logical).unwrap();
+    let part_phys_windows = find_window(&part_physical).expect("expected PhysicalPlan::Window");
+    assert!(
+        matches!(part_phys_windows[0].partition_by.as_slice(), [Expr::Column { .. }]),
+        "volatile built-in PARTITION BY key must be pre-projected to a plain Expr::Column before WindowExec, got {:?}",
+        part_phys_windows[0].partition_by
+    );
+
+    // 4. Built-in volatile LAG/LEAD default (`args[2]`) must NOT be pre-projected eagerly:
+    //    LEAD(k, 0, (72 DIV (k - 3)) + random()) OVER (ORDER BY k) on (3, 7, 11) must evaluate
+    //    lazily on the miss mask (which is empty for offset 0) and return [3.0, 7.0, 11.0].
+    let k3_field = Field::new("k", DataType::Int64, false).with_id(next_column_id());
+    let k3_schema = Schema::new(vec![k3_field.clone()]);
+    let k3_batch = RowVector::new(
+        Arc::new(k3_schema.clone()),
+        vec![Vector::from_scalars(
+            &DataType::Int64,
+            &[
+                ScalarValue::Int64(3),
+                ScalarValue::Int64(7),
+                ScalarValue::Int64(11),
+            ],
+        )
+        .unwrap()],
+    )
+    .unwrap();
+    let k3_source = Arc::new(MemoryTableSource::new("q", k3_schema.clone(), vec![k3_batch]))
+        as Arc<dyn TableSource>;
+    let k3_catalog = std::collections::HashMap::from([("q".into(), k3_source)]);
+    let div_expr = Expr::BinaryExpr {
+        left: Box::new(Expr::Literal(ScalarValue::Int64(72))),
+        op: BinaryOp::IntDiv,
+        right: Box::new(Expr::BinaryExpr {
+            left: Box::new(col_ref(&k3_field)),
+            op: BinaryOp::Sub,
+            right: Box::new(Expr::Literal(ScalarValue::Int64(3))),
+            data_type: DataType::Int64,
+        }),
+        data_type: DataType::Int64,
+    };
+    let volatile_fallible_default = Expr::BinaryExpr {
+        left: Box::new(Expr::Cast {
+            expr: Box::new(div_expr),
+            data_type: DataType::Float64,
+        }),
+        op: BinaryOp::Add,
+        right: Box::new(rand_expr()),
+        data_type: DataType::Float64,
+    };
+    let lead_win = WindowExpr {
+        func: WindowFunc::Lead,
+        args: vec![
+            Expr::Cast {
+                expr: Box::new(col_ref(&k3_field)),
+                data_type: DataType::Float64,
+            },
+            Expr::Literal(ScalarValue::Int64(0)),
+            volatile_fallible_default,
+        ],
+        partition_by: vec![],
+        order_by: vec![SortExpr::new(col_ref(&k3_field), true, false)],
+        frame: None,
+        filter: None,
+        ignore_nulls: false,
+        data_type: DataType::Float64,
+    };
+    let mut lead_schema =
+        WindowExpr::stage_schema(&[lead_win.clone()], &["v"], None, &k3_schema).unwrap();
+    lead_schema.fields[1].id = next_column_id();
+    let lead_logical = LogicalPlan::Window {
+        input: Box::new(LogicalPlan::TableScan(goose_ir::TableScanSpec::new(
+            "q",
+            k3_schema,
+        ))),
+        window_exprs: vec![lead_win],
+        partition_limit: None,
+        schema: lead_schema,
+    };
+    let k3_planner = PhysicalPlanner::new(&config, &k3_catalog);
+    let lead_physical = k3_planner.plan(&lead_logical).unwrap();
+    let lead_exec = ExecutionContext::local(&config, &k3_catalog);
+    let mut lead_vals = Vec::new();
+    for batch in execute_physical_plan_stream(&lead_physical, &lead_exec).unwrap() {
+        let batch = batch.unwrap();
+        for row in batch.active_indices() {
+            let ScalarValue::Float64(v) = batch.columns[1].get_scalar(row) else {
+                panic!("expected Float64 lead result");
+            };
+            lead_vals.push(v);
+        }
+    }
+    assert_eq!(lead_vals, vec![3.0, 7.0, 11.0]);
+}
+
+#[test]
+fn planner_rejects_fallible_or_volatile_external_lead_default_and_volatile_filtered_arg() {
+    use goose_exec::PhysicalPlanner;
+    use goose_ir::{
+        LogicalPlan, SortExpr, WindowExpr, WindowFunc, col_ref, next_column_id,
+    };
+
+    let k_field = Field::new("k", DataType::Int64, false).with_id(next_column_id());
+    let flag_field = Field::new("flag", DataType::Boolean, false).with_id(next_column_id());
+    let scan_schema = Schema::new(vec![k_field.clone(), flag_field.clone()]);
+    let scan = LogicalPlan::TableScan(goose_ir::TableScanSpec::new("t", scan_schema.clone()));
+
+    let ext_expr = |volatility: Volatility, fallibility: Fallibility| Expr::ExternalScalar {
+        udf: Box::new(ExternalScalarRef {
+            id: goose_ir::FunctionId::new("test", "EXT_FN", 1),
+            payload: vec![],
+            argument_types: vec![DataType::Int64],
+            return_type: DataType::Int64,
+            volatility,
+            fallibility,
+            nullable: false,
+            null_handling: goose_ir::NullHandling::Strict,
+        }),
+        args: vec![col_ref(&k_field)],
+    };
+
+    let config = ExecutionConfig::default().with_num_drivers(1);
+    let empty_catalog = std::collections::HashMap::new();
+    let planner = PhysicalPlanner::new(&config, &empty_catalog);
+
+    // Fallible external LEAD default rejected in project_window_inputs.
+    let fallible_lead = WindowExpr {
+        func: WindowFunc::Lead,
+        args: vec![
+            col_ref(&k_field),
+            lit(1i64),
+            ext_expr(Volatility::Immutable, Fallibility::Fallible),
+        ],
+        partition_by: vec![],
+        order_by: vec![SortExpr::new(col_ref(&k_field), true, false)],
+        frame: None,
+        filter: None,
+        ignore_nulls: false,
+        data_type: DataType::Int64,
+    };
+    let win_schema =
+        WindowExpr::stage_schema(&[fallible_lead.clone()], &["w"], None, &scan_schema).unwrap();
+    let err = planner
+        .plan(&LogicalPlan::Window {
+            input: Box::new(scan.clone()),
+            window_exprs: vec![fallible_lead],
+            partition_limit: None,
+            schema: win_schema,
+        })
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotSupported);
+
+    // Volatile external arg under FILTER rejected in project_window_inputs.
+    let volatile_filtered = WindowExpr {
+        func: WindowFunc::Sum,
+        args: vec![ext_expr(Volatility::Volatile, Fallibility::Infallible)],
+        partition_by: vec![],
+        order_by: vec![],
+        frame: None,
+        filter: Some(Box::new(col_ref(&flag_field))),
+        ignore_nulls: false,
+        data_type: DataType::Int64,
+    };
+    let win_schema =
+        WindowExpr::stage_schema(&[volatile_filtered.clone()], &["w"], None, &scan_schema)
+            .unwrap();
+    let err = planner
+        .plan(&LogicalPlan::Window {
+            input: Box::new(scan),
+            window_exprs: vec![volatile_filtered],
+            partition_limit: None,
+            schema: win_schema,
+        })
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotSupported);
+}

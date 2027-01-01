@@ -18,19 +18,15 @@
 //! [`PlanEnvelope::exprs`], referenced by [`NodeId`] / [`ExprId`]. Keeping the JSON
 //! representation flat removes wire recursion limits and prevents stack overflow on deep
 //! pipelines.
+//!
+//! This module intentionally depends only on `serde` and `base64` so wire-only clients can
+//! depend on `goose-plan` with `default-features = false`.
 
-use goose_common::ErrorCode;
-use goose_ir::BinaryOp;
-use goose_ir::DataType;
-use goose_ir::JoinType;
-use goose_ir::UnaryOp;
 use serde::Deserialize;
 use serde::Serialize;
 
-use crate::bind::PlanBindError;
-
 /// Current version of the [`PlanEnvelope`] JSON wire schema.
-pub const PLAN_PROTOCOL_VERSION: u32 = 1;
+pub const PLAN_PROTOCOL_VERSION: u32 = 2;
 
 /// Maximum relational operator nodes accepted in a single [`PlanEnvelope`].
 pub const MAX_PLAN_NODES: usize = 4096;
@@ -38,10 +34,22 @@ pub const MAX_PLAN_NODES: usize = 4096;
 pub const MAX_PLAN_EXPRS: usize = 16384;
 /// Maximum scan bindings accepted in a single [`PlanEnvelope`].
 pub const MAX_PLAN_SCANS: usize = 64;
+/// Maximum CTE definitions accepted across a single [`PlanEnvelope`].
+pub const MAX_PLAN_CTES: usize = 256;
+/// Maximum unified relational/subquery nesting depth accepted in a single [`PlanEnvelope`].
+pub const MAX_PLAN_DEPTH: usize = 256;
+/// Maximum nested subquery depth accepted in a single [`PlanEnvelope`].
+pub const MAX_SUBQUERY_DEPTH: usize = 16;
+/// Maximum total expression node visits across all root expressions in a [`PlanEnvelope`].
+pub const MAX_EXPR_VISITS: usize = 65536;
 /// Maximum rows in a single inline `Values` node.
 pub const MAX_VALUES_ROWS: usize = 65536;
 /// Maximum total cells (`rows * cols`) across a single inline `Values` node.
 pub const MAX_VALUES_CELLS: usize = 1_000_000;
+/// Maximum output schema width (columns) allowed for any single relational operator node.
+pub const MAX_OUTPUT_FIELDS: usize = 4096;
+/// Maximum cumulative bound schema fields allocated across a single plan binding pass.
+pub const MAX_TOTAL_BOUND_FIELDS: usize = 65536;
 
 /// Dense index into [`PlanEnvelope::nodes`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -53,11 +61,30 @@ pub struct NodeId(pub u32);
 #[serde(transparent)]
 pub struct ExprId(pub u32);
 
+/// Lexically scoped CTE identifier referenced by [`PlanNode::WithCtes`] and [`PlanNode::CteRef`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PlanCteId(pub u32);
+
+/// Single non-recursive CTE definition inside [`PlanNode::WithCtes`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanCteDef {
+    pub id: PlanCteId,
+    pub plan: NodeId,
+    #[serde(default)]
+    pub materialized: bool,
+}
+
 /// Optional plan-level execution hints.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlanOptions {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_i64_str_or_num"
+    )]
     pub statement_timestamp_micros: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_timezone: Option<String>,
@@ -88,13 +115,20 @@ pub enum PlanType {
     Int16,
     Int32,
     Int64,
+    #[serde(rename = "uint8")]
     UInt8,
+    #[serde(rename = "uint16")]
     UInt16,
+    #[serde(rename = "uint32")]
     UInt32,
+    #[serde(rename = "uint64")]
     UInt64,
     Float32,
     Float64,
-    Decimal { precision: u8, scale: i8 },
+    Decimal {
+        precision: u8,
+        scale: i8,
+    },
     Utf8,
     Binary,
     Date32,
@@ -102,15 +136,23 @@ pub enum PlanType {
     Variant,
 }
 
+fn deserialize_present_opt<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PlanTypeWire {
     #[serde(rename = "type")]
     kind: String,
-    #[serde(default)]
-    precision: Option<u8>,
-    #[serde(default)]
-    scale: Option<i8>,
+    #[serde(default, deserialize_with = "deserialize_present_opt")]
+    precision: Option<Option<u8>>,
+    #[serde(default, deserialize_with = "deserialize_present_opt")]
+    scale: Option<Option<i8>>,
 }
 
 impl TryFrom<PlanTypeWire> for PlanType {
@@ -120,9 +162,11 @@ impl TryFrom<PlanTypeWire> for PlanType {
         if wire.kind == "decimal" {
             let precision = wire
                 .precision
+                .flatten()
                 .ok_or_else(|| "missing field `precision` for decimal type".to_owned())?;
             let scale = wire
                 .scale
+                .flatten()
                 .ok_or_else(|| "missing field `scale` for decimal type".to_owned())?;
             return Ok(Self::Decimal { precision, scale });
         }
@@ -139,10 +183,10 @@ impl TryFrom<PlanTypeWire> for PlanType {
             "int16" => Ok(Self::Int16),
             "int32" => Ok(Self::Int32),
             "int64" => Ok(Self::Int64),
-            "u_int8" => Ok(Self::UInt8),
-            "u_int16" => Ok(Self::UInt16),
-            "u_int32" => Ok(Self::UInt32),
-            "u_int64" => Ok(Self::UInt64),
+            "uint8" => Ok(Self::UInt8),
+            "uint16" => Ok(Self::UInt16),
+            "uint32" => Ok(Self::UInt32),
+            "uint64" => Ok(Self::UInt64),
             "float32" => Ok(Self::Float32),
             "float64" => Ok(Self::Float64),
             "utf8" => Ok(Self::Utf8),
@@ -155,65 +199,8 @@ impl TryFrom<PlanTypeWire> for PlanType {
     }
 }
 
-impl PlanType {
-    pub fn try_from_ir(dt: &DataType) -> Result<Self, PlanBindError> {
-        match dt {
-            DataType::Null => Ok(Self::Null),
-            DataType::Boolean => Ok(Self::Boolean),
-            DataType::Int8 => Ok(Self::Int8),
-            DataType::Int16 => Ok(Self::Int16),
-            DataType::Int32 => Ok(Self::Int32),
-            DataType::Int64 => Ok(Self::Int64),
-            DataType::UInt8 => Ok(Self::UInt8),
-            DataType::UInt16 => Ok(Self::UInt16),
-            DataType::UInt32 => Ok(Self::UInt32),
-            DataType::UInt64 => Ok(Self::UInt64),
-            DataType::Float32 => Ok(Self::Float32),
-            DataType::Float64 => Ok(Self::Float64),
-            DataType::Decimal(precision, scale) => Ok(Self::Decimal {
-                precision: *precision,
-                scale: *scale,
-            }),
-            DataType::Utf8 => Ok(Self::Utf8),
-            DataType::Binary => Ok(Self::Binary),
-            DataType::Date32 => Ok(Self::Date32),
-            DataType::TimestampMicros => Ok(Self::TimestampMicros),
-            DataType::Variant => Ok(Self::Variant),
-            other => Err(PlanBindError::new(
-                ErrorCode::NotSupported,
-                format!("Unsupported plan DataType: {other}"),
-            )),
-        }
-    }
-
-    pub fn to_ir(&self) -> Result<DataType, PlanBindError> {
-        match self {
-            Self::Null => Ok(DataType::Null),
-            Self::Boolean => Ok(DataType::Boolean),
-            Self::Int8 => Ok(DataType::Int8),
-            Self::Int16 => Ok(DataType::Int16),
-            Self::Int32 => Ok(DataType::Int32),
-            Self::Int64 => Ok(DataType::Int64),
-            Self::UInt8 => Ok(DataType::UInt8),
-            Self::UInt16 => Ok(DataType::UInt16),
-            Self::UInt32 => Ok(DataType::UInt32),
-            Self::UInt64 => Ok(DataType::UInt64),
-            Self::Float32 => Ok(DataType::Float32),
-            Self::Float64 => Ok(DataType::Float64),
-            Self::Decimal { precision, scale } => {
-                goose_ir::decimal::decimal_type(i32::from(*precision), i32::from(*scale))
-                    .map_err(|e| PlanBindError::invalid_request(e.to_string()))
-            }
-            Self::Utf8 => Ok(DataType::Utf8),
-            Self::Binary => Ok(DataType::Binary),
-            Self::Date32 => Ok(DataType::Date32),
-            Self::TimestampMicros => Ok(DataType::TimestampMicros),
-            Self::Variant => Ok(DataType::Variant),
-        }
-    }
-}
-
-/// Column declaration for [`PlanNode::Values`].
+/// Column declaration shared by [`PlanNode::Values::schema`] and
+/// [`PlanNode::TableScan::expected_schema`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlanField {
@@ -222,13 +209,16 @@ pub struct PlanField {
     pub nullable: bool,
 }
 
-/// Client-expected field contract checked against the host-resolved scan schema.
+/// Shared external function identifier and opaque bind payload used by
+/// [`ExprNode::ExternalScalar`] and [`PlanAggExpr::External`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ExpectedField {
+pub struct PlanExternalFunc {
+    pub namespace: String,
     pub name: String,
-    pub data_type: PlanType,
-    pub nullable: bool,
+    pub version: u32,
+    #[serde(default, with = "bytes_serde")]
+    pub payload: Vec<u8>,
 }
 
 /// One projected expression and its output column alias.
@@ -262,8 +252,9 @@ pub struct PlanGroupExpr {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlanGroupingSet {
+    #[serde(with = "i64_str_or_num")]
     pub id: i64,
-    pub keys: Vec<usize>,
+    pub keys: Vec<u32>,
 }
 
 /// One aggregate expression in [`PlanNode::Aggregate::aggr_exprs`].
@@ -286,11 +277,7 @@ pub enum PlanAggExpr {
         alias: String,
     },
     External {
-        namespace: String,
-        name: String,
-        version: u32,
-        #[serde(default, with = "bytes_serde")]
-        payload: Vec<u8>,
+        func: PlanExternalFunc,
         #[serde(default)]
         args: Vec<ExprId>,
         #[serde(default)]
@@ -309,16 +296,144 @@ impl PlanAggExpr {
     }
 }
 
+/// Row-based window frame endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum PlanRowFrameBound {
+    UnboundedPreceding,
+    Preceding(#[serde(with = "u64_str_or_num")] u64),
+    CurrentRow,
+    Following(#[serde(with = "u64_str_or_num")] u64),
+    UnboundedFollowing,
+}
+
+/// Non-negative offset carried by `RANGE` window frame bounds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum PlanRangeOffset {
+    Exact {
+        value: String,
+        scale: i8,
+    },
+    Float(PlanFloat64),
+    Interval {
+        #[serde(with = "i64_str_or_num")]
+        months: i64,
+        #[serde(with = "i64_str_or_num")]
+        micros: i64,
+    },
+}
+
+/// Range-based window frame endpoint.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum PlanRangeFrameBound {
+    UnboundedPreceding,
+    Preceding(PlanRangeOffset),
+    CurrentRow,
+    Following(PlanRangeOffset),
+    UnboundedFollowing,
+}
+
+/// Window frame specification for [`PlanWindowExpr`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "units", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PlanWindowFrame {
+    Rows {
+        start: PlanRowFrameBound,
+        end: PlanRowFrameBound,
+    },
+    Range {
+        start: PlanRangeFrameBound,
+        end: PlanRangeFrameBound,
+    },
+}
+
+/// One window function evaluation within a stage-level [`PlanNode::Window`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanWindowExpr {
+    pub func: String,
+    #[serde(default)]
+    pub args: Vec<ExprId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<PlanWindowFrame>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<ExprId>,
+    #[serde(default)]
+    pub ignore_nulls: bool,
+    pub alias: String,
+}
+
 /// Lossless JSON-compatible representation of an IEEE 754 `f32`, preserving `NaN`, `±Inf`,
 /// and `-0.0`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(
+    tag = "kind",
+    content = "value",
+    rename_all = "snake_case",
+    try_from = "PlanFloat32Wire"
+)]
 pub enum PlanFloat32 {
     Finite(f32),
     NegZero,
+    #[serde(rename = "nan")]
     NaN,
     PosInf,
     NegInf,
+}
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+enum PlanFloat32Wire {
+    Finite(f32),
+    NegZero,
+    #[serde(rename = "nan")]
+    NaN,
+    PosInf,
+    NegInf,
+}
+
+impl TryFrom<PlanFloat32Wire> for PlanFloat32 {
+    type Error = &'static str;
+
+    fn try_from(wire: PlanFloat32Wire) -> Result<Self, Self::Error> {
+        match wire {
+            PlanFloat32Wire::Finite(v) => {
+                if !v.is_finite() {
+                    return Err("PlanFloat32::Finite must contain a finite number");
+                }
+                if v == 0.0 && v.is_sign_negative() {
+                    return Err("PlanFloat32::Finite(-0.0) is non-canonical; use kind \"neg_zero\"");
+                }
+                Ok(Self::Finite(v))
+            }
+            PlanFloat32Wire::NegZero => Ok(Self::NegZero),
+            PlanFloat32Wire::NaN => Ok(Self::NaN),
+            PlanFloat32Wire::PosInf => Ok(Self::PosInf),
+            PlanFloat32Wire::NegInf => Ok(Self::NegInf),
+        }
+    }
 }
 
 impl PlanFloat32 {
@@ -335,19 +450,6 @@ impl PlanFloat32 {
             Self::NegZero
         } else {
             Self::Finite(v)
-        }
-    }
-
-    pub fn to_f32(self) -> Result<f32, PlanBindError> {
-        match self {
-            Self::Finite(v) if v.is_finite() => Ok(v),
-            Self::Finite(_) => Err(PlanBindError::invalid_request(
-                "PlanFloat32::Finite must contain a finite number",
-            )),
-            Self::NegZero => Ok(-0.0_f32),
-            Self::NaN => Ok(f32::NAN),
-            Self::PosInf => Ok(f32::INFINITY),
-            Self::NegInf => Ok(f32::NEG_INFINITY),
         }
     }
 }
@@ -368,13 +470,57 @@ impl PartialEq for PlanFloat32 {
 /// Lossless JSON-compatible representation of an IEEE 754 `f64`, preserving `NaN`, `±Inf`,
 /// and `-0.0`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(
+    tag = "kind",
+    content = "value",
+    rename_all = "snake_case",
+    try_from = "PlanFloat64Wire"
+)]
 pub enum PlanFloat64 {
     Finite(f64),
     NegZero,
+    #[serde(rename = "nan")]
     NaN,
     PosInf,
     NegInf,
+}
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+enum PlanFloat64Wire {
+    Finite(f64),
+    NegZero,
+    #[serde(rename = "nan")]
+    NaN,
+    PosInf,
+    NegInf,
+}
+
+impl TryFrom<PlanFloat64Wire> for PlanFloat64 {
+    type Error = &'static str;
+
+    fn try_from(wire: PlanFloat64Wire) -> Result<Self, Self::Error> {
+        match wire {
+            PlanFloat64Wire::Finite(v) => {
+                if !v.is_finite() {
+                    return Err("PlanFloat64::Finite must contain a finite number");
+                }
+                if v == 0.0 && v.is_sign_negative() {
+                    return Err("PlanFloat64::Finite(-0.0) is non-canonical; use kind \"neg_zero\"");
+                }
+                Ok(Self::Finite(v))
+            }
+            PlanFloat64Wire::NegZero => Ok(Self::NegZero),
+            PlanFloat64Wire::NaN => Ok(Self::NaN),
+            PlanFloat64Wire::PosInf => Ok(Self::PosInf),
+            PlanFloat64Wire::NegInf => Ok(Self::NegInf),
+        }
+    }
 }
 
 impl PlanFloat64 {
@@ -391,19 +537,6 @@ impl PlanFloat64 {
             Self::NegZero
         } else {
             Self::Finite(v)
-        }
-    }
-
-    pub fn to_f64(self) -> Result<f64, PlanBindError> {
-        match self {
-            Self::Finite(v) if v.is_finite() => Ok(v),
-            Self::Finite(_) => Err(PlanBindError::invalid_request(
-                "PlanFloat64::Finite must contain a finite number",
-            )),
-            Self::NegZero => Ok(-0.0_f64),
-            Self::NaN => Ok(f64::NAN),
-            Self::PosInf => Ok(f64::INFINITY),
-            Self::NegInf => Ok(f64::NEG_INFINITY),
         }
     }
 }
@@ -423,18 +556,27 @@ impl PartialEq for PlanFloat64 {
 
 /// Typed scalar literal carried in [`ExprNode::Literal`] and [`PlanNode::Values`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(
+    tag = "kind",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 pub enum PlanLiteral {
     Null(PlanType),
     Boolean(bool),
     Int8(i8),
     Int16(i16),
     Int32(i32),
-    Int64(i64),
+    Int64(#[serde(with = "i64_str_or_num")] i64),
+    #[serde(rename = "uint8")]
     UInt8(u8),
+    #[serde(rename = "uint16")]
     UInt16(u16),
+    #[serde(rename = "uint32")]
     UInt32(u32),
-    UInt64(u64),
+    #[serde(rename = "uint64")]
+    UInt64(#[serde(with = "u64_str_or_num")] u64),
     Float32(PlanFloat32),
     Float64(PlanFloat64),
     Decimal128 {
@@ -445,11 +587,11 @@ pub enum PlanLiteral {
     Utf8(String),
     Binary(#[serde(with = "bytes_serde")] Vec<u8>),
     Date32(i32),
-    TimestampMicros(i64),
+    TimestampMicros(#[serde(with = "i64_str_or_num")] i64),
     Variant(String),
 }
 
-/// Binary operator wire enum mapped exhaustively to [`goose_ir::BinaryOp`].
+/// Binary operator wire enum mapped exhaustively to `goose_ir::BinaryOp`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlanBinaryOp {
@@ -479,51 +621,13 @@ pub enum PlanBinaryOp {
     ShiftRight,
 }
 
-impl PlanBinaryOp {
-    pub const fn to_ir(self) -> BinaryOp {
-        match self {
-            Self::Add => BinaryOp::Add,
-            Self::Sub => BinaryOp::Sub,
-            Self::Mul => BinaryOp::Mul,
-            Self::Div => BinaryOp::Div,
-            Self::IntDiv => BinaryOp::IntDiv,
-            Self::Mod => BinaryOp::Mod,
-            Self::Eq => BinaryOp::Eq,
-            Self::NotEq => BinaryOp::NotEq,
-            Self::Lt => BinaryOp::Lt,
-            Self::LtEq => BinaryOp::LtEq,
-            Self::Gt => BinaryOp::Gt,
-            Self::GtEq => BinaryOp::GtEq,
-            Self::IsDistinctFrom => BinaryOp::IsDistinctFrom,
-            Self::IsNotDistinctFrom => BinaryOp::IsNotDistinctFrom,
-            Self::And => BinaryOp::And,
-            Self::Or => BinaryOp::Or,
-            Self::BitAnd => BinaryOp::BitAnd,
-            Self::BitOr => BinaryOp::BitOr,
-            Self::BitXor => BinaryOp::BitXor,
-            Self::ShiftLeft => BinaryOp::ShiftLeft,
-            Self::ShiftRight => BinaryOp::ShiftRight,
-        }
-    }
-}
-
-/// Unary operator wire enum mapped exhaustively to [`goose_ir::UnaryOp`].
+/// Unary operator wire enum mapped exhaustively to `goose_ir::UnaryOp`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlanUnaryOp {
     Not,
     Neg,
     BitNot,
-}
-
-impl PlanUnaryOp {
-    pub const fn to_ir(self) -> UnaryOp {
-        match self {
-            Self::Not => UnaryOp::Not,
-            Self::Neg => UnaryOp::Neg,
-            Self::BitNot => UnaryOp::BitNot,
-        }
-    }
 }
 
 /// Logical join semantics carried on [`PlanNode::Join`].
@@ -540,31 +644,18 @@ pub enum PlanJoinKind {
     RightSemi,
 }
 
-impl PlanJoinKind {
-    pub const fn to_ir(self) -> JoinType {
-        match self {
-            Self::Inner => JoinType::Inner,
-            Self::Left => JoinType::Left,
-            Self::Right => JoinType::Right,
-            Self::Full => JoinType::Full,
-            Self::Cross => JoinType::Cross,
-            Self::LeftSemi => JoinType::LeftSemi,
-            Self::LeftAnti => JoinType::LeftAnti,
-            Self::RightSemi => JoinType::RightSemi,
-        }
-    }
-}
-
 /// Flat relational operator node stored in [`PlanEnvelope::nodes`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PlanNode {
     TableScan {
         scan_id: u32,
+        /// 0-based ordinals into the host table's visible `schema()` (never hidden physical
+        /// scan columns).
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        projection: Option<Vec<usize>>,
+        projection: Option<Vec<u32>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        expected_schema: Option<Vec<ExpectedField>>,
+        expected_schema: Option<Vec<PlanField>>,
     },
     Values {
         schema: Vec<PlanField>,
@@ -600,24 +691,38 @@ pub enum PlanNode {
 
     Limit {
         input: NodeId,
-        #[serde(default)]
-        skip: usize,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        fetch: Option<usize>,
+        #[serde(default, with = "u64_str_or_num")]
+        skip: u64,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "opt_u64_str_or_num"
+        )]
+        fetch: Option<u64>,
     },
     Sort {
         input: NodeId,
         exprs: Vec<PlanSortExpr>,
     },
-    RowNumber {
+    Window {
         input: NodeId,
         #[serde(default)]
+        partition_by: Vec<ExprId>,
+        #[serde(default)]
         order_by: Vec<PlanSortExpr>,
-        alias: String,
+        window_exprs: Vec<PlanWindowExpr>,
     },
 
     Union {
         inputs: Vec<NodeId>,
+    },
+
+    WithCtes {
+        ctes: Vec<PlanCteDef>,
+        body: NodeId,
+    },
+    CteRef {
+        id: PlanCteId,
     },
 }
 
@@ -629,7 +734,12 @@ pub enum PlanNode {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ExprNode {
     Column {
-        index: usize,
+        index: u32,
+    },
+    OuterColumn {
+        /// 1-based subquery nesting depth (`1` = immediate enclosing query).
+        depth: u32,
+        index: u32,
     },
     Literal {
         value: PlanLiteral,
@@ -686,12 +796,23 @@ pub enum ExprNode {
         args: Vec<ExprId>,
     },
     ExternalScalar {
-        namespace: String,
-        name: String,
-        version: u32,
-        #[serde(default, with = "bytes_serde")]
-        payload: Vec<u8>,
+        func: PlanExternalFunc,
         args: Vec<ExprId>,
+    },
+
+    ScalarSubquery {
+        subquery: NodeId,
+    },
+    Exists {
+        subquery: NodeId,
+        #[serde(default)]
+        negated: bool,
+    },
+    InSubquery {
+        expr: ExprId,
+        subquery: NodeId,
+        #[serde(default)]
+        negated: bool,
     },
 }
 
@@ -705,13 +826,19 @@ fn default_range_step() -> i64 {
 pub enum ScanBinding {
     CatalogTable {
         name: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "opt_i64_str_or_num"
+        )]
         snapshot_id: Option<i64>,
     },
     Range {
+        #[serde(with = "i64_str_or_num")]
         start: i64,
+        #[serde(with = "i64_str_or_num")]
         end: i64,
-        #[serde(default = "default_range_step")]
+        #[serde(default = "default_range_step", with = "i64_str_or_num")]
         step: i64,
     },
     ParquetFiles {
@@ -719,7 +846,11 @@ pub enum ScanBinding {
     },
     IcebergTable {
         location: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "opt_i64_str_or_num"
+        )]
         snapshot_id: Option<i64>,
     },
     InlineArrow {
@@ -729,6 +860,142 @@ pub enum ScanBinding {
     UploadRef {
         upload_id: String,
     },
+}
+
+/// Serializes `i64` as a decimal JSON string for lossless cross-language transport while
+/// accepting either a decimal string or a JSON integer on deserialization.
+mod i64_str_or_num {
+    use serde::Deserializer;
+    use serde::Serializer;
+    use serde::de;
+
+    pub fn serialize<S: Serializer>(val: &i64, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&val.to_string())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
+        struct Visitor;
+
+        impl de::Visitor<'_> for Visitor {
+            type Value = i64;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a 64-bit signed integer or decimal string")
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(v)
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                i64::try_from(v).map_err(|_| E::custom(format!("i64 value out of range: {v}")))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                if v.starts_with('+') {
+                    return Err(E::custom(
+                        "leading '+' is not allowed in canonical integer strings",
+                    ));
+                }
+                v.parse::<i64>().map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// Serializes `u64` as a decimal JSON string for lossless cross-language transport while
+/// accepting either a decimal string or a JSON integer on deserialization.
+mod u64_str_or_num {
+    use serde::Deserializer;
+    use serde::Serializer;
+    use serde::de;
+
+    pub fn serialize<S: Serializer>(val: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&val.to_string())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+        struct Visitor;
+
+        impl de::Visitor<'_> for Visitor {
+            type Value = u64;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a 64-bit unsigned integer or decimal string")
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(v)
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                u64::try_from(v).map_err(|_| E::custom(format!("u64 value out of range: {v}")))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                if v.starts_with('+') {
+                    return Err(E::custom(
+                        "leading '+' is not allowed in canonical integer strings",
+                    ));
+                }
+                v.parse::<u64>().map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+mod opt_i64_str_or_num {
+    use serde::Deserialize;
+    use serde::Deserializer;
+    use serde::Serializer;
+
+    use super::i64_str_or_num;
+
+    #[derive(Deserialize)]
+    #[serde(transparent)]
+    struct Wrapper(#[serde(with = "i64_str_or_num")] i64);
+
+    pub fn serialize<S: Serializer>(val: &Option<i64>, serializer: S) -> Result<S::Ok, S::Error> {
+        match val {
+            Some(v) => i64_str_or_num::serialize(v, serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<i64>, D::Error> {
+        Option::<Wrapper>::deserialize(deserializer).map(|opt| opt.map(|w| w.0))
+    }
+}
+
+mod opt_u64_str_or_num {
+    use serde::Deserialize;
+    use serde::Deserializer;
+    use serde::Serializer;
+
+    use super::u64_str_or_num;
+
+    #[derive(Deserialize)]
+    #[serde(transparent)]
+    struct Wrapper(#[serde(with = "u64_str_or_num")] u64);
+
+    pub fn serialize<S: Serializer>(val: &Option<u64>, serializer: S) -> Result<S::Ok, S::Error> {
+        match val {
+            Some(v) => u64_str_or_num::serialize(v, serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<u64>, D::Error> {
+        Option::<Wrapper>::deserialize(deserializer).map(|opt| opt.map(|w| w.0))
+    }
 }
 
 /// Serializes byte vectors as compact standard base64 strings while accepting either a

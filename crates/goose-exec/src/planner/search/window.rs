@@ -14,12 +14,18 @@
 
 //! Window prefix pruning and its pushdown into distributed rollup.
 
+use std::collections::HashSet;
+
 use goose_ir::DataType;
+use goose_ir::ErrorCode;
 use goose_ir::Expr;
+use goose_ir::Field;
 use goose_ir::LogicalPlan;
 use goose_ir::Partitioning;
 use goose_ir::Schema;
+use goose_ir::Volatility;
 use goose_ir::col_ref;
+use goose_ir::next_column_id;
 use goose_ir::properties::LogicalProperties;
 
 use crate::error::ExecError;
@@ -323,6 +329,170 @@ fn window_input_presorted(
     false
 }
 
+fn needs_window_preproject(expr: &Expr) -> bool {
+    expr.contains_external() || !expr.is_deterministic_scalar()
+}
+
+/// Returns true when window argument `arg_idx` must be pre-projected before `WindowExec`.
+/// Built-in `LAG`/`LEAD` defaults (`args[2]`) evaluate lazily on the miss mask in both in-memory
+/// and spill operators, so built-in volatile defaults must NOT be hoisted eagerly.
+fn needs_window_arg_preproject(func: goose_ir::WindowFunc, arg_idx: usize, expr: &Expr) -> bool {
+    if func.is_offset() && arg_idx == 2 {
+        return expr.contains_external();
+    }
+    needs_window_preproject(expr)
+}
+
+/// Pre-projects any external-scalar or volatile built-in expressions appearing in a window
+/// stage's `partition_by`, `order_by`, `filter`, or `args` into inner `PhysicalPlan::Project`
+/// nodes so `PhysicalPlan::Window` and `Partitioning::Hash` only see plain `Expr::Column`
+/// references (preventing spill cursors from re-evaluating volatile expressions per cursor).
+/// When a window expression carries a `filter`, pre-projected arguments are guarded via
+/// `CASE WHEN filter THEN arg ELSE NULL END` so filtered-out rows are never evaluated eagerly.
+fn project_window_inputs(
+    mut input: PhysicalPlan,
+    windows: &mut [goose_ir::WindowExpr],
+    output_aliases: &[&str],
+) -> exn::Result<PhysicalPlan, ExecError> {
+    if windows.is_empty() {
+        return Ok(input);
+    }
+    // Pass 1: external or volatile partition keys, sort keys, and filter predicates.
+    let mut schema = input.schema();
+    let mut forbidden: HashSet<String> = schema
+        .fields
+        .iter()
+        .map(|f| f.name.clone())
+        .chain(output_aliases.iter().map(|s| (*s).to_owned()))
+        .collect();
+    let mut next_temp = schema.len();
+    let mut alloc_temp_name = || -> String {
+        loop {
+            let candidate = format!("__win_input_{next_temp}");
+            next_temp += 1;
+            if forbidden.insert(candidate.clone()) {
+                return candidate;
+            }
+        }
+    };
+    let mut exprs: Vec<Expr> = schema.fields.iter().map(col_ref).collect();
+    let mut added_pass1 = false;
+
+    for k in 0..windows[0].partition_by.len() {
+        if needs_window_preproject(&windows[0].partition_by[k]) {
+            let field = windows[0].partition_by[k]
+                .to_named_field(&schema, alloc_temp_name())
+                .map_err(ExecError::from)?
+                .with_id(next_column_id());
+            let col = col_ref(&field);
+            let orig = std::mem::replace(&mut windows[0].partition_by[k], col.clone());
+            for w in windows.iter_mut().skip(1) {
+                w.partition_by[k] = col.clone();
+            }
+            exprs.push(orig);
+            schema.fields.push(field);
+            added_pass1 = true;
+        }
+    }
+    for k in 0..windows[0].order_by.len() {
+        if needs_window_preproject(&windows[0].order_by[k].expr) {
+            let field = windows[0].order_by[k]
+                .expr
+                .to_named_field(&schema, alloc_temp_name())
+                .map_err(ExecError::from)?
+                .with_id(next_column_id());
+            let col = col_ref(&field);
+            let orig = std::mem::replace(&mut windows[0].order_by[k].expr, col.clone());
+            for w in windows.iter_mut().skip(1) {
+                w.order_by[k].expr = col.clone();
+            }
+            exprs.push(orig);
+            schema.fields.push(field);
+            added_pass1 = true;
+        }
+    }
+    for w in windows.iter_mut() {
+        if let Some(filter) = w.filter.as_deref_mut()
+            && needs_window_preproject(filter)
+        {
+            let field = filter
+                .to_named_field(&schema, alloc_temp_name())
+                .map_err(ExecError::from)?
+                .with_id(next_column_id());
+            exprs.push(std::mem::replace(filter, col_ref(&field)));
+            schema.fields.push(field);
+            added_pass1 = true;
+        }
+    }
+    if added_pass1 {
+        input = PhysicalPlan::Project {
+            input: Box::new(input),
+            exprs,
+            schema,
+        };
+    }
+
+    // Pass 2: external or volatile window arguments, guarded by each expression's FILTER
+    // predicate when present so filtered-out rows cannot raise errors from fallible
+    // external scalars or evaluate volatile arguments eagerly.
+    let has_preprojected_args = windows.iter().any(|w| {
+        w.args
+            .iter()
+            .enumerate()
+            .any(|(i, e)| needs_window_arg_preproject(w.func, i, e))
+    });
+    if has_preprojected_args {
+        let mut schema = input.schema();
+        let mut exprs: Vec<Expr> = schema.fields.iter().map(col_ref).collect();
+        for w in windows.iter_mut() {
+            if w.func.is_offset()
+                && let Some(default_arg) = w.args.get(2)
+                && default_arg.contains_external()
+            {
+                let props = goose_function::expr_properties(default_arg, Some(&schema));
+                if !props.is_infallible() || props.volatility == Volatility::Volatile {
+                    exn::bail!(ExecError::new(
+                        ErrorCode::NotSupported,
+                        "Fallible or volatile external scalar default in LAG/LEAD is not supported",
+                    ));
+                }
+            }
+            for (arg_idx, arg) in w.args.iter_mut().enumerate() {
+                if !needs_window_arg_preproject(w.func, arg_idx, arg) {
+                    continue;
+                }
+                if let Some(predicate) = w.filter.as_deref() {
+                    if arg.contains_volatile_external() {
+                        exn::bail!(ExecError::new(
+                            ErrorCode::NotSupported,
+                            "Volatile external scalar argument in filtered window expression is not supported",
+                        ));
+                    }
+                    *arg = Expr::Case {
+                        data_type: arg.get_type(),
+                        operand: None,
+                        when_then: vec![(predicate.clone(), arg.take())],
+                        else_expr: None,
+                    };
+                }
+                let field = arg
+                    .to_named_field(&schema, alloc_temp_name())
+                    .map_err(ExecError::from)?
+                    .with_id(next_column_id());
+                exprs.push(std::mem::replace(arg, col_ref(&field)));
+                schema.fields.push(field);
+            }
+        }
+        input = PhysicalPlan::Project {
+            input: Box::new(input),
+            exprs,
+            schema,
+        };
+    }
+
+    Ok(input)
+}
+
 impl PhysicalSearchEngine<'_, '_> {
     #[stacksafe::stacksafe]
     pub(crate) fn search_window(
@@ -346,6 +516,16 @@ impl PhysicalSearchEngine<'_, '_> {
             .first()
             .ok_or_else(|| ExecError::internal("Empty window stage"))?;
         let in_schema = input.schema();
+        let needs_preproject = window_exprs.iter().any(|w| {
+            w.partition_by.iter().any(needs_window_preproject)
+                || w.order_by.iter().any(|s| needs_window_preproject(&s.expr))
+                || w.filter.as_deref().is_some_and(needs_window_preproject)
+                || w.args
+                    .iter()
+                    .enumerate()
+                    .any(|(i, e)| needs_window_arg_preproject(w.func, i, e))
+        });
+        let has_preprojected_partition = first.partition_by.iter().any(needs_window_preproject);
 
         let cte_map = self.cte_envs.to_delivered_map(cte_env);
         let win_est = self.sizes.size(logical);
@@ -360,106 +540,26 @@ impl PhysicalSearchEngine<'_, '_> {
         );
         let workers = self.workers;
 
-        let build_window_candidate = |child_plan: PhysicalPlan,
-                                      child_del: DeliveredProps,
-                                      child_cost: PhysicalCost,
-                                      added_exchange: bool|
-         -> exn::Result<
-            (PhysicalPlan, DeliveredProps, PhysicalCost, Option<String>),
-            ExecError,
-        > {
-            let mut child_plan = child_plan;
-            let mut child_cost = child_cost;
-            let mut note = None;
-
-            // When an unpartitioned Window sits directly over a Sort with identical
-            // `(expr, asc, nulls_first)` keys on a single worker, WindowExec performs
-            // the same sort and delivers the same order; elide the duplicate SortExec.
-            let mut presorted = !added_exchange
-                && window_input_presorted(&child_plan, &child_del, first, &in_schema, Some(lprops));
-            if workers == 1
-                && !added_exchange
-                && partition_limit.is_none()
-                && first.partition_by.is_empty()
-                && !first.order_by.is_empty()
-                && let PhysicalPlan::Sort {
-                    input: sort_in,
-                    exprs,
-                } = &child_plan
-                && exprs.as_slice() == first.order_by.as_slice()
-            {
-                child_plan = (**sort_in).clone();
-                child_cost = PhysicalCost::new(
-                    child_cost
-                        .exchange_bytes
-                        .saturating_sub(input_sort_cost.exchange_bytes),
-                    child_cost
-                        .work_bytes
-                        .saturating_sub(input_sort_cost.work_bytes),
-                    child_cost
-                        .state_bytes
-                        .saturating_sub(input_sort_cost.state_bytes),
-                );
-                presorted = false;
-                note = Some("elided redundant SortExec below identical Window".to_owned());
-            }
-
-            let child_schema = child_plan.schema();
-            let orig_win_start = schema.len().saturating_sub(window_exprs.len());
-            let win_names: Vec<&str> = schema.fields[orig_win_start..]
-                .iter()
-                .map(|f| f.name.as_str())
-                .collect();
-            let mut phys_schema = goose_ir::WindowExpr::stage_schema(
-                window_exprs,
-                &win_names,
-                partition_limit,
-                &child_schema,
-            )
-            .map_err(ExecError::from)?;
-            let base_len = child_schema.len();
-            for (pf, orig_f) in phys_schema.fields[base_len..]
-                .iter_mut()
-                .zip(&schema.fields[orig_win_start..])
-            {
-                pf.id = orig_f.id;
-            }
-            let raw = PhysicalPlan::Window {
-                input: Box::new(child_plan),
-                window_exprs: window_exprs.to_vec(),
-                partition_limit,
-                partial: false,
-                schema: phys_schema,
-            };
-            let raw_del = derive_delivered(&raw, workers, &cte_map, Some(lprops));
-            let op_cost = if presorted {
-                if note.is_none() {
-                    note = Some("reuses upstream ordering (no re-sort)".to_owned());
-                }
-                PhysicalCost::new(0, (full_win_cost.work_bytes / 4).max(1), 0)
-            } else {
-                full_win_cost
-            };
-            let total_cost = child_cost.saturating_add(op_cost);
-            Ok((raw, raw_del, total_cost, note))
-        };
-
         let (mut child_plan, mut child_del, mut child_cost, can_try_ordered) =
-            if let Some((rollup_planned, rollup_cost)) = self.planner.try_plan_window_rollup_input(
-                input,
-                window_exprs,
-                partition_limit,
-                self,
-                SearchCtx {
-                    workers,
-                    scope,
-                    cte_env,
-                    preferred: HashPreference::default(),
-                },
-            )? {
+            if !needs_preproject
+                && let Some((rollup_planned, rollup_cost)) =
+                    self.planner.try_plan_window_rollup_input(
+                        input,
+                        window_exprs,
+                        partition_limit,
+                        self,
+                        SearchCtx {
+                            workers,
+                            scope,
+                            cte_env,
+                            preferred: HashPreference::default(),
+                        },
+                    )?
+            {
                 let del = derive_delivered(&rollup_planned, self.workers, &cte_map, None);
                 (rollup_planned, del, rollup_cost, false)
-            } else if self.workers > 1
+            } else if !has_preprojected_partition
+                && self.workers > 1
                 && let Some(limit_k) = partition_limit.filter(|&k| k > 0)
                 && goose_ir::WindowExpr::prefix_function(window_exprs).is_some()
             {
@@ -500,8 +600,10 @@ impl PhysicalSearchEngine<'_, '_> {
                 )?;
                 ((*winner.plan).clone(), winner.delivered, winner.cost, false)
             } else {
-                let part_req = if self.workers > 1 {
+                let part_req = if self.workers > 1 && !has_preprojected_partition {
                     RequiredProps::grouped(&first.partition_by, &in_schema, self.workers)
+                } else if self.workers > 1 {
+                    RequiredProps::any(self.workers)
                 } else {
                     RequiredProps::any(1)
                 }
@@ -516,7 +618,8 @@ impl PhysicalSearchEngine<'_, '_> {
                     (*child.plan).clone(),
                     child.delivered,
                     child.cost,
-                    !self.in_greedy_fallback
+                    !needs_preproject
+                        && !self.in_greedy_fallback
                         && self.workers == 1
                         && partition_limit.is_none()
                         && first.partition_by.is_empty()
@@ -524,17 +627,142 @@ impl PhysicalSearchEngine<'_, '_> {
                 )
             };
 
+        let orig_child_len = child_plan.schema().len();
+        let orig_win_start = schema.len().saturating_sub(window_exprs.len());
+        let win_output_aliases: Vec<&str> = schema.fields[orig_win_start..]
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        let mut rewritten_windows = None;
+        if needs_preproject {
+            let mut win_vec = window_exprs.to_vec();
+            child_plan = project_window_inputs(child_plan, &mut win_vec, &win_output_aliases)?;
+            child_del = derive_delivered(&child_plan, self.workers, &cte_map, None);
+            rewritten_windows = Some(win_vec);
+        }
+        let eff_windows: &[goose_ir::WindowExpr] =
+            rewritten_windows.as_deref().unwrap_or(window_exprs);
+        let eff_first = eff_windows
+            .first()
+            .ok_or_else(|| ExecError::internal("Empty window stage"))?;
+        let eff_in_schema = child_plan.schema();
+
+        let build_window_candidate = |child_plan: PhysicalPlan,
+                                      child_del: DeliveredProps,
+                                      child_cost: PhysicalCost,
+                                      added_exchange: bool|
+         -> exn::Result<
+            (PhysicalPlan, DeliveredProps, PhysicalCost, Option<String>),
+            ExecError,
+        > {
+            let mut child_plan = child_plan;
+            let mut child_cost = child_cost;
+            let mut note = None;
+
+            // When an unpartitioned Window sits directly over a Sort with identical
+            // `(expr, asc, nulls_first)` keys on a single worker, WindowExec performs
+            // the same sort and delivers the same order; elide the duplicate SortExec.
+            let mut presorted = !added_exchange
+                && window_input_presorted(
+                    &child_plan,
+                    &child_del,
+                    eff_first,
+                    &eff_in_schema,
+                    Some(lprops),
+                );
+            if workers == 1
+                && !added_exchange
+                && partition_limit.is_none()
+                && eff_first.partition_by.is_empty()
+                && !eff_first.order_by.is_empty()
+                && let PhysicalPlan::Sort {
+                    input: sort_in,
+                    exprs,
+                } = &child_plan
+                && exprs.as_slice() == eff_first.order_by.as_slice()
+            {
+                child_plan = (**sort_in).clone();
+                child_cost = PhysicalCost::new(
+                    child_cost
+                        .exchange_bytes
+                        .saturating_sub(input_sort_cost.exchange_bytes),
+                    child_cost
+                        .work_bytes
+                        .saturating_sub(input_sort_cost.work_bytes),
+                    child_cost
+                        .state_bytes
+                        .saturating_sub(input_sort_cost.state_bytes),
+                );
+                presorted = false;
+                note = Some("elided redundant SortExec below identical Window".to_owned());
+            }
+
+            let child_schema = child_plan.schema();
+            let orig_win_start = schema.len().saturating_sub(eff_windows.len());
+            let win_names: Vec<&str> = schema.fields[orig_win_start..]
+                .iter()
+                .map(|f| f.name.as_str())
+                .collect();
+            let mut phys_schema = goose_ir::WindowExpr::stage_schema(
+                eff_windows,
+                &win_names,
+                partition_limit,
+                &child_schema,
+            )
+            .map_err(ExecError::from)?;
+            let base_len = child_schema.len();
+            for (pf, orig_f) in phys_schema.fields[base_len..]
+                .iter_mut()
+                .zip(&schema.fields[orig_win_start..])
+            {
+                pf.id = orig_f.id;
+            }
+            let raw_window = PhysicalPlan::Window {
+                input: Box::new(child_plan),
+                window_exprs: eff_windows.to_vec(),
+                partition_limit,
+                partial: false,
+                schema: phys_schema.clone(),
+            };
+            let raw = if base_len > orig_child_len {
+                let keep_fields: Vec<Field> = phys_schema.fields[..orig_child_len]
+                    .iter()
+                    .chain(&phys_schema.fields[base_len..])
+                    .cloned()
+                    .collect();
+                let keep_exprs: Vec<Expr> = keep_fields.iter().map(col_ref).collect();
+                PhysicalPlan::Project {
+                    input: Box::new(raw_window),
+                    exprs: keep_exprs,
+                    schema: Schema::new(keep_fields),
+                }
+            } else {
+                raw_window
+            };
+            let raw_del = derive_delivered(&raw, workers, &cte_map, Some(lprops));
+            let op_cost = if presorted {
+                if note.is_none() {
+                    note = Some("reuses upstream ordering (no re-sort)".to_owned());
+                }
+                PhysicalCost::new(0, (full_win_cost.work_bytes / 4).max(1), 0)
+            } else {
+                full_win_cost
+            };
+            let total_cost = child_cost.saturating_add(op_cost);
+            Ok((raw, raw_del, total_cost, note))
+        };
+
         let mut added_exchange = false;
         if self.workers > 1 {
-            let partitioning = if first.partition_by.is_empty() {
+            let partitioning = if eff_first.partition_by.is_empty() {
                 Partitioning::Single
             } else {
-                Partitioning::Hash(first.partition_by.clone(), self.workers)
+                Partitioning::Hash(eff_first.partition_by.clone(), self.workers)
             };
             let layout = OutputLayout::partition(partitioning, self.workers, true);
             if let Some(part) = layout.required_exchange(&child_plan) {
                 added_exchange = true;
-                child_plan = push_local_window_prefix(child_plan, window_exprs, partition_limit)?;
+                child_plan = push_local_window_prefix(child_plan, eff_windows, partition_limit)?;
                 let est = self.sizes.size(input);
                 child_cost = child_cost.saturating_add(
                     self.planner
@@ -551,7 +779,13 @@ impl PhysicalSearchEngine<'_, '_> {
         let mut bound = upper_bound;
 
         let primary_presorted = !added_exchange
-            && window_input_presorted(&child_plan, &child_del, first, &in_schema, Some(lprops));
+            && window_input_presorted(
+                &child_plan,
+                &child_del,
+                eff_first,
+                &eff_in_schema,
+                Some(lprops),
+            );
         let (raw, raw_del, total_cost, note) =
             build_window_candidate(child_plan, child_del, child_cost, added_exchange)?;
         if let Some((winner, action)) = self.try_enforce_candidate(
@@ -571,10 +805,10 @@ impl PhysicalSearchEngine<'_, '_> {
         // Propagate `OrderReq::Prefix` into the child when an unpartitioned ordered window did
         // not already receive a presorted stream, letting naturally ordered children avoid a sort.
         if can_try_ordered && !primary_presorted {
-            let order_keys: Vec<OrderKeyProp> = first
+            let order_keys: Vec<OrderKeyProp> = eff_first
                 .order_by
                 .iter()
-                .map(|s| OrderKeyProp::from_sort_expr(s, &in_schema))
+                .map(|s| OrderKeyProp::from_sort_expr(s, &eff_in_schema))
                 .collect();
             let ordered_req = RequiredProps::any(1)
                 .with_order(order_keys)

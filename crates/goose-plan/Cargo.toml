@@ -27,15 +27,25 @@ version.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["bind"]
+bind = [
+    "dep:exn",
+    "dep:goose-common",
+    "dep:goose-function",
+    "dep:goose-ir",
+    "dep:goose-optimizer",
+]
+
 [dependencies]
 base64 = { workspace = true }
-exn = { workspace = true }
-goose-common = { workspace = true }
-goose-function = { workspace = true }
-goose-ir = { workspace = true }
-goose-optimizer = { workspace = true }
+exn = { workspace = true, optional = true }
+goose-common = { workspace = true, optional = true }
+goose-function = { workspace = true, optional = true }
+goose-ir = { workspace = true, optional = true }
+goose-optimizer = { workspace = true, optional = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 
 [dev-dependencies]
 goose-vector = { workspace = true }

@@ -27,22 +27,29 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::UserErrorDetail;
 use goose_ir::Volatility;
-use goose_plan::ExpectedField;
 use goose_plan::ExprId;
 use goose_plan::ExprNode;
 use goose_plan::NodeId;
 use goose_plan::PLAN_PROTOCOL_VERSION;
 use goose_plan::PlanAggExpr;
 use goose_plan::PlanBinaryOp;
+use goose_plan::PlanCteDef;
+use goose_plan::PlanCteId;
 use goose_plan::PlanEnvelope;
+use goose_plan::PlanExternalFunc;
 use goose_plan::PlanField;
 use goose_plan::PlanGroupExpr;
 use goose_plan::PlanJoinKind;
 use goose_plan::PlanLiteral;
 use goose_plan::PlanNode;
 use goose_plan::PlanOptions;
+use goose_plan::PlanRangeFrameBound;
+use goose_plan::PlanRangeOffset;
+use goose_plan::PlanRowFrameBound;
 use goose_plan::PlanSortExpr;
 use goose_plan::PlanType;
+use goose_plan::PlanWindowExpr;
+use goose_plan::PlanWindowFrame;
 use goose_plan::ProjectItem;
 use goose_plan::ScanBinding;
 use goose_vector::RowVector;
@@ -384,10 +391,12 @@ fn embedded_structured_user_error_try_and_guard_dominance() {
         exprs: vec![
             ExprNode::Column { index: 0 },
             ExprNode::ExternalScalar {
-                namespace: "spark".into(),
-                name: "RAISE_ERROR".into(),
-                version: 1,
-                payload: vec![],
+                func: PlanExternalFunc {
+                    namespace: "spark".into(),
+                    name: "RAISE_ERROR".into(),
+                    version: 1,
+                    payload: vec![],
+                },
                 args: vec![ExprId(0)],
             },
         ],
@@ -431,10 +440,12 @@ fn embedded_structured_user_error_try_and_guard_dominance() {
         exprs: vec![
             ExprNode::Column { index: 0 },
             ExprNode::ExternalScalar {
-                namespace: "spark".into(),
-                name: "RAISE_ERROR".into(),
-                version: 1,
-                payload: vec![],
+                func: PlanExternalFunc {
+                    namespace: "spark".into(),
+                    name: "RAISE_ERROR".into(),
+                    version: 1,
+                    payload: vec![],
+                },
                 args: vec![ExprId(0)],
             },
             ExprNode::Try { expr: ExprId(1) },
@@ -476,10 +487,12 @@ fn embedded_structured_user_error_try_and_guard_dominance() {
         exprs: vec![
             ExprNode::Column { index: 0 },
             ExprNode::ExternalScalar {
-                namespace: "spark".into(),
-                name: "CHECKED_DOUBLE".into(),
-                version: 1,
-                payload: vec![],
+                func: PlanExternalFunc {
+                    namespace: "spark".into(),
+                    name: "CHECKED_DOUBLE".into(),
+                    version: 1,
+                    payload: vec![],
+                },
                 args: vec![ExprId(0)],
             },
             ExprNode::Try { expr: ExprId(1) },
@@ -506,10 +519,12 @@ fn embedded_structured_user_error_try_and_guard_dominance() {
         exprs: vec![
             ExprNode::Column { index: 0 },
             ExprNode::ExternalScalar {
-                namespace: "spark".into(),
-                name: "CHECKED_DOUBLE".into(),
-                version: 1,
-                payload: vec![],
+                func: PlanExternalFunc {
+                    namespace: "spark".into(),
+                    name: "CHECKED_DOUBLE".into(),
+                    version: 1,
+                    payload: vec![],
+                },
                 args: vec![ExprId(0)],
             },
         ],
@@ -566,10 +581,12 @@ fn embedded_structured_user_error_try_and_guard_dominance() {
             },
             ExprNode::Column { index: 0 },
             ExprNode::ExternalScalar {
-                namespace: "spark".into(),
-                name: "RAISE_ERROR".into(),
-                version: 1,
-                payload: vec![],
+                func: PlanExternalFunc {
+                    namespace: "spark".into(),
+                    name: "RAISE_ERROR".into(),
+                    version: 1,
+                    payload: vec![],
+                },
                 args: vec![ExprId(3)],
             },
         ],
@@ -612,10 +629,12 @@ fn embedded_structured_user_error_try_and_guard_dominance() {
             },
             ExprNode::Column { index: 0 },
             ExprNode::ExternalScalar {
-                namespace: "spark".into(),
-                name: "RAISE_ERROR".into(),
-                version: 1,
-                payload: vec![],
+                func: PlanExternalFunc {
+                    namespace: "spark".into(),
+                    name: "RAISE_ERROR".into(),
+                    version: 1,
+                    payload: vec![],
+                },
                 args: vec![ExprId(3)],
             },
             ExprNode::Literal {
@@ -663,10 +682,12 @@ fn embedded_structured_user_error_try_and_guard_dominance() {
             },
             ExprNode::Column { index: 0 },
             ExprNode::ExternalScalar {
-                namespace: "spark".into(),
-                name: "RAISE_ERROR".into(),
-                version: 1,
-                payload: vec![],
+                func: PlanExternalFunc {
+                    namespace: "spark".into(),
+                    name: "RAISE_ERROR".into(),
+                    version: 1,
+                    payload: vec![],
+                },
                 args: vec![ExprId(3)],
             },
             ExprNode::Literal {
@@ -1025,10 +1046,12 @@ fn embedded_aggregate_udaf_filter_empty_spill_parquet_iceberg_and_deep_plan() {
                         alias: "max_v".into(),
                     },
                     PlanAggExpr::External {
-                        namespace: "spark".into(),
-                        name: "LATCH_SUM".into(),
-                        version: 1,
-                        payload: vec![1],
+                        func: PlanExternalFunc {
+                            namespace: "spark".into(),
+                            name: "LATCH_SUM".into(),
+                            version: 1,
+                            payload: vec![1],
+                        },
                         args: vec![ExprId(1)],
                         distinct: false,
                         filter: Some(ExprId(2)),
@@ -1103,10 +1126,12 @@ fn embedded_aggregate_udaf_filter_empty_spill_parquet_iceberg_and_deep_plan() {
                         alias: "cnt".into(),
                     },
                     PlanAggExpr::External {
-                        namespace: "spark".into(),
-                        name: "LATCH_SUM".into(),
-                        version: 1,
-                        payload: vec![1],
+                        func: PlanExternalFunc {
+                            namespace: "spark".into(),
+                            name: "LATCH_SUM".into(),
+                            version: 1,
+                            payload: vec![1],
+                        },
                         args: vec![ExprId(0)],
                         distinct: false,
                         filter: None,
@@ -1149,10 +1174,12 @@ fn embedded_aggregate_udaf_filter_empty_spill_parquet_iceberg_and_deep_plan() {
                     alias: "val".into(),
                 }],
                 aggr_exprs: vec![PlanAggExpr::External {
-                    namespace: "spark".into(),
-                    name: "LATCH_SUM".into(),
-                    version: 1,
-                    payload: vec![1],
+                    func: PlanExternalFunc {
+                        namespace: "spark".into(),
+                        name: "LATCH_SUM".into(),
+                        version: 1,
+                        payload: vec![1],
+                    },
                     args: vec![ExprId(0)],
                     distinct: false,
                     filter: None,
@@ -1224,10 +1251,12 @@ fn embedded_aggregate_udaf_filter_empty_spill_parquet_iceberg_and_deep_plan() {
                         alias: "g".into(),
                     }],
                     aggr_exprs: vec![PlanAggExpr::External {
-                        namespace: "spark".into(),
-                        name: "LATCH_SUM".into(),
-                        version: 1,
-                        payload: vec![u8::from(strict)],
+                        func: PlanExternalFunc {
+                            namespace: "spark".into(),
+                            name: "LATCH_SUM".into(),
+                            version: 1,
+                            payload: vec![u8::from(strict)],
+                        },
                         args: vec![ExprId(1)],
                         distinct: false,
                         filter: None,
@@ -1332,12 +1361,12 @@ fn embedded_aggregate_udaf_filter_empty_spill_parquet_iceberg_and_deep_plan() {
                 scan_id: 0,
                 projection: Some(vec![2, 1]),
                 expected_schema: Some(vec![
-                    ExpectedField {
+                    PlanField {
                         name: "amount".into(),
                         data_type: PlanType::Int64,
                         nullable: true,
                     },
-                    ExpectedField {
+                    PlanField {
                         name: "grp".into(),
                         data_type: PlanType::Int64,
                         nullable: true,
@@ -1351,10 +1380,12 @@ fn embedded_aggregate_udaf_filter_empty_spill_parquet_iceberg_and_deep_plan() {
                     alias: "grp".into(),
                 }],
                 aggr_exprs: vec![PlanAggExpr::External {
-                    namespace: "spark".into(),
-                    name: "LATCH_SUM".into(),
-                    version: 1,
-                    payload: vec![1],
+                    func: PlanExternalFunc {
+                        namespace: "spark".into(),
+                        name: "LATCH_SUM".into(),
+                        version: 1,
+                        payload: vec![1],
+                    },
                     args: vec![ExprId(0)],
                     distinct: false,
                     filter: None,
@@ -1406,12 +1437,12 @@ fn embedded_aggregate_udaf_filter_empty_spill_parquet_iceberg_and_deep_plan() {
                 scan_id: 0,
                 projection: Some(vec![2, 1]),
                 expected_schema: Some(vec![
-                    ExpectedField {
+                    PlanField {
                         name: "amount".into(),
                         data_type: PlanType::Int64,
                         nullable: true,
                     },
-                    ExpectedField {
+                    PlanField {
                         name: "grp".into(),
                         data_type: PlanType::Int64,
                         nullable: true,
@@ -1425,10 +1456,12 @@ fn embedded_aggregate_udaf_filter_empty_spill_parquet_iceberg_and_deep_plan() {
                     alias: "grp".into(),
                 }],
                 aggr_exprs: vec![PlanAggExpr::External {
-                    namespace: "spark".into(),
-                    name: "LATCH_SUM".into(),
-                    version: 1,
-                    payload: vec![1],
+                    func: PlanExternalFunc {
+                        namespace: "spark".into(),
+                        name: "LATCH_SUM".into(),
+                        version: 1,
+                        payload: vec![1],
+                    },
                     args: vec![ExprId(0)],
                     distinct: false,
                     filter: None,
@@ -1466,10 +1499,12 @@ fn embedded_aggregate_udaf_filter_empty_spill_parquet_iceberg_and_deep_plan() {
         exprs.push(ExprNode::Column { index: 0 });
         let udf_id = ExprId(exprs.len() as u32);
         exprs.push(ExprNode::ExternalScalar {
-            namespace: "spark".into(),
-            name: "CHECKED_DOUBLE".into(),
-            version: 1,
-            payload: vec![],
+            func: PlanExternalFunc {
+                namespace: "spark".into(),
+                name: "CHECKED_DOUBLE".into(),
+                version: 1,
+                payload: vec![],
+            },
             args: vec![col_id],
         });
         nodes.push(PlanNode::Project {
@@ -2123,10 +2158,12 @@ fn embedded_plan_joins_nullability_and_external_residual() {
             ExprNode::Column { index: 1 },
             ExprNode::Column { index: 3 },
             ExprNode::ExternalScalar {
-                namespace: "spark".into(),
-                name: "CHECKED_ADD".into(),
-                version: 1,
-                payload: vec![],
+                func: PlanExternalFunc {
+                    namespace: "spark".into(),
+                    name: "CHECKED_ADD".into(),
+                    version: 1,
+                    payload: vec![],
+                },
                 args: vec![ExprId(3), ExprId(4)],
             },
             ExprNode::Literal {
@@ -2222,10 +2259,12 @@ fn embedded_plan_joins_nullability_and_external_residual() {
             ExprNode::Column { index: 1 },
             ExprNode::Column { index: 3 },
             ExprNode::ExternalScalar {
-                namespace: "spark".into(),
-                name: "CHECKED_DIV".into(),
-                version: 1,
-                payload: vec![],
+                func: PlanExternalFunc {
+                    namespace: "spark".into(),
+                    name: "CHECKED_DIV".into(),
+                    version: 1,
+                    payload: vec![],
+                },
                 args: vec![ExprId(3), ExprId(4)],
             },
             ExprNode::Literal {
@@ -2323,10 +2362,12 @@ fn embedded_plan_joins_nullability_and_external_residual() {
             },
             ExprNode::Column { index: 0 },
             ExprNode::ExternalScalar {
-                namespace: "spark".into(),
-                name: "VOLATILE_TICK".into(),
-                version: 1,
-                payload: vec![],
+                func: PlanExternalFunc {
+                    namespace: "spark".into(),
+                    name: "VOLATILE_TICK".into(),
+                    version: 1,
+                    payload: vec![],
+                },
                 args: vec![ExprId(3)],
             },
             ExprNode::Literal {
@@ -2406,12 +2447,12 @@ fn embedded_plan_inline_arrow_list_row_number_distinct_clock_upload_ref_and_iceb
             scan_id: 0,
             projection: None,
             expected_schema: Some(vec![
-                ExpectedField {
+                PlanField {
                     name: "id".into(),
                     data_type: PlanType::Int64,
                     nullable: false,
                 },
-                ExpectedField {
+                PlanField {
                     name: "tags".into(),
                     data_type: PlanType::Variant,
                     nullable: true,
@@ -2453,7 +2494,7 @@ fn embedded_plan_inline_arrow_list_row_number_distinct_clock_upload_ref_and_iceb
     };
     assert_eq!(upload_err.code, ErrorCode::NotSupported);
 
-    // 3. PlanNode::RowNumber executes deterministically with ordering.
+    // 3. PlanNode::Window(row_number) executes deterministically with ordering.
     let rn_plan = PlanEnvelope {
         protocol_version: PLAN_PROTOCOL_VERSION,
         root: NodeId(2),
@@ -2470,14 +2511,22 @@ fn embedded_plan_inline_arrow_list_row_number_distinct_clock_upload_ref_and_iceb
                     vec![PlanLiteral::Int64(20)],
                 ],
             },
-            PlanNode::RowNumber {
+            PlanNode::Window {
                 input: NodeId(0),
+                partition_by: vec![],
                 order_by: vec![PlanSortExpr {
                     expr: ExprId(0),
                     asc: true,
                     nulls_first: false,
                 }],
-                alias: "rn".into(),
+                window_exprs: vec![PlanWindowExpr {
+                    func: "row_number".into(),
+                    args: vec![],
+                    frame: None,
+                    filter: None,
+                    ignore_nulls: false,
+                    alias: "rn".into(),
+                }],
             },
             PlanNode::Sort {
                 input: NodeId(1),
@@ -2701,10 +2750,12 @@ fn embedded_external_udaf_multi_driver_small_int_and_dict_utf8_group_by() {
                     },
                 ],
                 aggr_exprs: vec![PlanAggExpr::External {
-                    namespace: "spark".into(),
-                    name: "LATCH_SUM".into(),
-                    version: 1,
-                    payload: vec![1],
+                    func: PlanExternalFunc {
+                        namespace: "spark".into(),
+                        name: "LATCH_SUM".into(),
+                        version: 1,
+                        payload: vec![1],
+                    },
                     args: vec![ExprId(2)],
                     distinct: false,
                     filter: None,
@@ -2759,10 +2810,12 @@ fn embedded_external_udaf_multi_driver_small_int_and_dict_utf8_group_by() {
                     },
                 ],
                 aggr_exprs: vec![PlanAggExpr::External {
-                    namespace: "spark".into(),
-                    name: "LATCH_SUM".into(),
-                    version: 1,
-                    payload: vec![1],
+                    func: PlanExternalFunc {
+                        namespace: "spark".into(),
+                        name: "LATCH_SUM".into(),
+                        version: 1,
+                        payload: vec![1],
+                    },
                     args: vec![ExprId(2)],
                     distinct: false,
                     filter: None,
@@ -2891,4 +2944,911 @@ fn embedded_plan_internal_alias_allocation_propagates_catalog_errors_without_loo
     };
     let mut stream = session.execute_plan(&plan).unwrap();
     assert_eq!(collect_i64_col(&mut stream), vec![Some(7)]);
+}
+
+#[test]
+fn embedded_plan_window_frames_and_external_scalar_guarded_filter() {
+    let mut builder = UdfRegistry::builder();
+    builder.register_scalar(Arc::new(CheckedDoubleUdf)).unwrap();
+    builder.register_scalar(Arc::new(CheckedDivUdf)).unwrap();
+    let db = Database::open(
+        ":memory:",
+        DatabaseOptions::new()
+            .with_num_threads(2)
+            .with_udf_registry(Arc::new(builder.build())),
+    )
+    .unwrap();
+    let session = db.session(SessionOptions::new()).unwrap();
+
+    // 1. Multi-expr Window stage with partition_by, order_by, ROWS + RANGE Exact frames.
+    let multi_win = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(2),
+        nodes: vec![
+            PlanNode::Values {
+                schema: vec![
+                    PlanField {
+                        name: "p".into(),
+                        data_type: PlanType::Int64,
+                        nullable: false,
+                    },
+                    PlanField {
+                        name: "o".into(),
+                        data_type: PlanType::Int64,
+                        nullable: false,
+                    },
+                    PlanField {
+                        name: "v".into(),
+                        data_type: PlanType::Int64,
+                        nullable: false,
+                    },
+                ],
+                rows: vec![
+                    vec![PlanLiteral::Int64(1), PlanLiteral::Int64(10), PlanLiteral::Int64(5)],
+                    vec![PlanLiteral::Int64(1), PlanLiteral::Int64(20), PlanLiteral::Int64(15)],
+                    vec![PlanLiteral::Int64(1), PlanLiteral::Int64(25), PlanLiteral::Int64(30)],
+                    vec![PlanLiteral::Int64(2), PlanLiteral::Int64(10), PlanLiteral::Int64(7)],
+                ],
+            },
+            PlanNode::Window {
+                input: NodeId(0),
+                partition_by: vec![ExprId(0)],
+                order_by: vec![PlanSortExpr {
+                    expr: ExprId(1),
+                    asc: true,
+                    nulls_first: false,
+                }],
+                window_exprs: vec![
+                    PlanWindowExpr {
+                        func: "row_number".into(),
+                        args: vec![],
+                        frame: None,
+                        filter: None,
+                        ignore_nulls: false,
+                        alias: "rn".into(),
+                    },
+                    PlanWindowExpr {
+                        func: "sum".into(),
+                        args: vec![ExprId(2)],
+                        frame: Some(PlanWindowFrame::Rows {
+                            start: PlanRowFrameBound::Preceding(1),
+                            end: PlanRowFrameBound::CurrentRow,
+                        }),
+                        filter: None,
+                        ignore_nulls: false,
+                        alias: "rows_sum".into(),
+                    },
+                    PlanWindowExpr {
+                        func: "sum".into(),
+                        args: vec![ExprId(2)],
+                        frame: Some(PlanWindowFrame::Range {
+                            start: PlanRangeFrameBound::Preceding(PlanRangeOffset::Exact {
+                                value: "10".into(),
+                                scale: 0,
+                            }),
+                            end: PlanRangeFrameBound::CurrentRow,
+                        }),
+                        filter: None,
+                        ignore_nulls: false,
+                        alias: "range_sum".into(),
+                    },
+                ],
+            },
+            PlanNode::Sort {
+                input: NodeId(1),
+                exprs: vec![
+                    PlanSortExpr {
+                        expr: ExprId(0),
+                        asc: true,
+                        nulls_first: false,
+                    },
+                    PlanSortExpr {
+                        expr: ExprId(1),
+                        asc: true,
+                        nulls_first: false,
+                    },
+                ],
+            },
+        ],
+        exprs: vec![
+            ExprNode::Column { index: 0 },
+            ExprNode::Column { index: 1 },
+            ExprNode::Column { index: 2 },
+        ],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    let mut stream = session.execute_plan(&multi_win).unwrap();
+    let rows = collect_all_rows(&mut stream);
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0][3], ScalarValue::Int64(1));
+    assert_eq!(rows[0][4], ScalarValue::Int64(5));
+    assert_eq!(rows[0][5], ScalarValue::Int64(5));
+    assert_eq!(rows[1][3], ScalarValue::Int64(2));
+    assert_eq!(rows[1][4], ScalarValue::Int64(20));
+    assert_eq!(rows[1][5], ScalarValue::Int64(20));
+    assert_eq!(rows[2][3], ScalarValue::Int64(3));
+    assert_eq!(rows[2][4], ScalarValue::Int64(45));
+    assert_eq!(rows[2][5], ScalarValue::Int64(45));
+    assert_eq!(rows[3][3], ScalarValue::Int64(1));
+    assert_eq!(rows[3][4], ScalarValue::Int64(7));
+    assert_eq!(rows[3][5], ScalarValue::Int64(7));
+
+    // 2. Window with ExternalScalar in partition_by, order_by, args, AND guarded filter!
+    let make_ext_window = |filter_guard: bool| PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(2),
+        nodes: vec![
+            PlanNode::Values {
+                schema: vec![
+                    PlanField {
+                        name: "p".into(),
+                        data_type: PlanType::Int64,
+                        nullable: false,
+                    },
+                    PlanField {
+                        name: "o".into(),
+                        data_type: PlanType::Int64,
+                        nullable: false,
+                    },
+                    PlanField {
+                        name: "b".into(),
+                        data_type: PlanType::Int64,
+                        nullable: false,
+                    },
+                ],
+                rows: vec![
+                    vec![PlanLiteral::Int64(1), PlanLiteral::Int64(1), PlanLiteral::Int64(2)],
+                    vec![PlanLiteral::Int64(1), PlanLiteral::Int64(2), PlanLiteral::Int64(0)],
+                    vec![PlanLiteral::Int64(1), PlanLiteral::Int64(3), PlanLiteral::Int64(5)],
+                    vec![PlanLiteral::Int64(2), PlanLiteral::Int64(1), PlanLiteral::Int64(4)],
+                ],
+            },
+            PlanNode::Window {
+                input: NodeId(0),
+                partition_by: vec![ExprId(3)],
+                order_by: vec![PlanSortExpr {
+                    expr: ExprId(4),
+                    asc: true,
+                    nulls_first: false,
+                }],
+                window_exprs: vec![PlanWindowExpr {
+                    func: "sum".into(),
+                    args: vec![ExprId(6)],
+                    frame: Some(PlanWindowFrame::Rows {
+                        start: PlanRowFrameBound::UnboundedPreceding,
+                        end: PlanRowFrameBound::CurrentRow,
+                    }),
+                    filter: filter_guard.then_some(ExprId(9)),
+                    ignore_nulls: false,
+                    alias: "div_sum".into(),
+                }],
+            },
+            PlanNode::Sort {
+                input: NodeId(1),
+                exprs: vec![
+                    PlanSortExpr {
+                        expr: ExprId(0),
+                        asc: true,
+                        nulls_first: false,
+                    },
+                    PlanSortExpr {
+                        expr: ExprId(1),
+                        asc: true,
+                        nulls_first: false,
+                    },
+                ],
+            },
+        ],
+        exprs: vec![
+            ExprNode::Column { index: 0 },
+            ExprNode::Column { index: 1 },
+            ExprNode::Column { index: 2 },
+            ExprNode::ExternalScalar {
+                func: PlanExternalFunc {
+                    namespace: "spark".into(),
+                    name: "CHECKED_DOUBLE".into(),
+                    version: 1,
+                    payload: vec![],
+                },
+                args: vec![ExprId(0)],
+            },
+            ExprNode::ExternalScalar {
+                func: PlanExternalFunc {
+                    namespace: "spark".into(),
+                    name: "CHECKED_DOUBLE".into(),
+                    version: 1,
+                    payload: vec![],
+                },
+                args: vec![ExprId(1)],
+            },
+            ExprNode::Literal {
+                value: PlanLiteral::Int64(100),
+            },
+            ExprNode::ExternalScalar {
+                func: PlanExternalFunc {
+                    namespace: "spark".into(),
+                    name: "CHECKED_DIV".into(),
+                    version: 1,
+                    payload: vec![],
+                },
+                args: vec![ExprId(5), ExprId(2)],
+            },
+            ExprNode::ExternalScalar {
+                func: PlanExternalFunc {
+                    namespace: "spark".into(),
+                    name: "CHECKED_DOUBLE".into(),
+                    version: 1,
+                    payload: vec![],
+                },
+                args: vec![ExprId(2)],
+            },
+            ExprNode::Literal {
+                value: PlanLiteral::Int64(0),
+            },
+            ExprNode::Binary {
+                left: ExprId(7),
+                op: PlanBinaryOp::Gt,
+                right: ExprId(8),
+            },
+        ],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+
+    let mut stream = session.execute_plan(&make_ext_window(true)).unwrap();
+    let rows = collect_all_rows(&mut stream);
+    assert_eq!(
+        rows.iter().map(|r| &r[3]).collect::<Vec<_>>(),
+        vec![
+            &ScalarValue::Int64(50),
+            &ScalarValue::Int64(50),
+            &ScalarValue::Int64(70),
+            &ScalarValue::Int64(25),
+        ]
+    );
+
+    let mut bad_stream = session.execute_plan(&make_ext_window(false)).unwrap();
+    let err = bad_stream.next_batch().unwrap_err();
+    assert_eq!(err.code, ErrorCode::DivisionByZero);
+    assert_eq!(
+        err.error_report().user_error.unwrap().error_class,
+        "DIVIDE_BY_ZERO"
+    );
+}
+
+#[test]
+fn embedded_plan_cte_self_join_union_and_nested_shadowing() {
+    let db = open_db_with_udfs();
+    let session = db.session(SessionOptions::new()).unwrap();
+
+    // 1. Nested WithCtes shadowing => [4].
+    let shadow_plan = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(5),
+        nodes: vec![
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "a".into(),
+                    data_type: PlanType::Int64,
+                    nullable: false,
+                }],
+                rows: vec![vec![PlanLiteral::Int64(1)]],
+            },
+            PlanNode::CteRef { id: PlanCteId(0) },
+            PlanNode::Project {
+                input: NodeId(1),
+                items: vec![ProjectItem {
+                    expr: ExprId(2),
+                    alias: "a".into(),
+                }],
+            },
+            PlanNode::CteRef { id: PlanCteId(0) },
+            PlanNode::WithCtes {
+                ctes: vec![PlanCteDef {
+                    id: PlanCteId(0),
+                    plan: NodeId(2),
+                    materialized: true,
+                }],
+                body: NodeId(3),
+            },
+            PlanNode::WithCtes {
+                ctes: vec![PlanCteDef {
+                    id: PlanCteId(0),
+                    plan: NodeId(0),
+                    materialized: false,
+                }],
+                body: NodeId(4),
+            },
+        ],
+        exprs: vec![
+            ExprNode::Column { index: 0 },
+            ExprNode::Literal {
+                value: PlanLiteral::Int64(3),
+            },
+            ExprNode::Binary {
+                left: ExprId(0),
+                op: PlanBinaryOp::Add,
+                right: ExprId(1),
+            },
+        ],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    let mut stream = session.execute_plan(&shadow_plan).unwrap();
+    assert_eq!(collect_i64_col(&mut stream), vec![Some(4)]);
+
+    // 2. Materialized CTE consumed by self-join + Union arms!
+    let self_join_union = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(8),
+        nodes: vec![
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "k".into(),
+                    data_type: PlanType::Int64,
+                    nullable: false,
+                }],
+                rows: vec![vec![PlanLiteral::Int64(10)], vec![PlanLiteral::Int64(20)]],
+            },
+            PlanNode::CteRef { id: PlanCteId(0) },
+            PlanNode::CteRef { id: PlanCteId(0) },
+            PlanNode::Join {
+                left: NodeId(1),
+                right: NodeId(2),
+                kind: PlanJoinKind::Inner,
+                condition: Some(ExprId(2)),
+            },
+            PlanNode::Project {
+                input: NodeId(3),
+                items: vec![ProjectItem {
+                    expr: ExprId(3),
+                    alias: "v".into(),
+                }],
+            },
+            PlanNode::CteRef { id: PlanCteId(0) },
+            PlanNode::Union {
+                inputs: vec![NodeId(4), NodeId(5)],
+            },
+            PlanNode::Sort {
+                input: NodeId(6),
+                exprs: vec![PlanSortExpr {
+                    expr: ExprId(4),
+                    asc: true,
+                    nulls_first: false,
+                }],
+            },
+            PlanNode::WithCtes {
+                ctes: vec![PlanCteDef {
+                    id: PlanCteId(0),
+                    plan: NodeId(0),
+                    materialized: true,
+                }],
+                body: NodeId(7),
+            },
+        ],
+        exprs: vec![
+            ExprNode::Column { index: 0 },
+            ExprNode::Column { index: 1 },
+            ExprNode::Binary {
+                left: ExprId(0),
+                op: PlanBinaryOp::Eq,
+                right: ExprId(1),
+            },
+            ExprNode::Column { index: 0 },
+            ExprNode::Column { index: 0 },
+        ],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    let mut stream = session.execute_plan(&self_join_union).unwrap();
+    assert_eq!(
+        collect_i64_col(&mut stream),
+        vec![Some(10), Some(10), Some(20), Some(20)]
+    );
+}
+
+#[test]
+fn embedded_plan_subqueries_scalar_exists_in_correlated_and_errors() {
+    let db = open_db_with_udfs();
+    let session = db.session(SessionOptions::new()).unwrap();
+
+    // 1. Correlated ScalarSubquery in Project (0 rows -> NULL, 1 row -> value)
+    //    with ExternalScalar inside subquery Project!
+    let corr_scalar = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(5),
+        nodes: vec![
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "k".into(),
+                    data_type: PlanType::Int64,
+                    nullable: false,
+                }],
+                rows: vec![vec![PlanLiteral::Int64(1)], vec![PlanLiteral::Int64(2)]],
+            },
+            PlanNode::Values {
+                schema: vec![
+                    PlanField {
+                        name: "rk".into(),
+                        data_type: PlanType::Int64,
+                        nullable: false,
+                    },
+                    PlanField {
+                        name: "rv".into(),
+                        data_type: PlanType::Int64,
+                        nullable: false,
+                    },
+                ],
+                rows: vec![vec![PlanLiteral::Int64(1), PlanLiteral::Int64(7)]],
+            },
+            PlanNode::Filter {
+                input: NodeId(1),
+                predicate: ExprId(2),
+            },
+            PlanNode::Project {
+                input: NodeId(2),
+                items: vec![ProjectItem {
+                    expr: ExprId(4),
+                    alias: "doubled".into(),
+                }],
+            },
+            PlanNode::Project {
+                input: NodeId(0),
+                items: vec![
+                    ProjectItem {
+                        expr: ExprId(5),
+                        alias: "k".into(),
+                    },
+                    ProjectItem {
+                        expr: ExprId(6),
+                        alias: "sub".into(),
+                    },
+                ],
+            },
+            PlanNode::Sort {
+                input: NodeId(4),
+                exprs: vec![PlanSortExpr {
+                    expr: ExprId(7),
+                    asc: true,
+                    nulls_first: false,
+                }],
+            },
+        ],
+        exprs: vec![
+            ExprNode::Column { index: 0 },
+            ExprNode::OuterColumn { depth: 1, index: 0 },
+            ExprNode::Binary {
+                left: ExprId(0),
+                op: PlanBinaryOp::Eq,
+                right: ExprId(1),
+            },
+            ExprNode::Column { index: 1 },
+            ExprNode::ExternalScalar {
+                func: PlanExternalFunc {
+                    namespace: "spark".into(),
+                    name: "CHECKED_DOUBLE".into(),
+                    version: 1,
+                    payload: vec![],
+                },
+                args: vec![ExprId(3)],
+            },
+            ExprNode::Column { index: 0 },
+            ExprNode::ScalarSubquery {
+                subquery: NodeId(3),
+            },
+            ExprNode::Column { index: 0 },
+        ],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    let mut stream = session.execute_plan(&corr_scalar).unwrap();
+    assert_eq!(
+        collect_all_rows(&mut stream),
+        vec![
+            vec![ScalarValue::Int64(1), ScalarValue::Int64(14)],
+            vec![ScalarValue::Int64(2), ScalarValue::Null(DataType::Int64)],
+        ]
+    );
+
+    // 2. Scalar subquery returning >1 row raises InvalidSql.
+    let multi_row_scalar = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(2),
+        nodes: vec![
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "k".into(),
+                    data_type: PlanType::Int64,
+                    nullable: false,
+                }],
+                rows: vec![vec![PlanLiteral::Int64(1)]],
+            },
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "v".into(),
+                    data_type: PlanType::Int64,
+                    nullable: false,
+                }],
+                rows: vec![vec![PlanLiteral::Int64(10)], vec![PlanLiteral::Int64(20)]],
+            },
+            PlanNode::Project {
+                input: NodeId(0),
+                items: vec![ProjectItem {
+                    expr: ExprId(0),
+                    alias: "s".into(),
+                }],
+            },
+        ],
+        exprs: vec![ExprNode::ScalarSubquery {
+            subquery: NodeId(1),
+        }],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    let mut stream = session.execute_plan(&multi_row_scalar).unwrap();
+    let err = stream.next_batch().unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidSql);
+    assert!(
+        err.message
+            .contains("Scalar subquery returned more than one row"),
+        "unexpected error: {}",
+        err.message
+    );
+
+    // 3. IN / NOT IN 3VL with NULLs.
+    let in_not_in = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(4),
+        nodes: vec![
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "x".into(),
+                    data_type: PlanType::Int64,
+                    nullable: true,
+                }],
+                rows: vec![
+                    vec![PlanLiteral::Int64(1)],
+                    vec![PlanLiteral::Int64(2)],
+                    vec![PlanLiteral::Null(PlanType::Int64)],
+                ],
+            },
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "y".into(),
+                    data_type: PlanType::Int64,
+                    nullable: true,
+                }],
+                rows: vec![
+                    vec![PlanLiteral::Int64(1)],
+                    vec![PlanLiteral::Null(PlanType::Int64)],
+                ],
+            },
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "y".into(),
+                    data_type: PlanType::Int64,
+                    nullable: true,
+                }],
+                rows: vec![
+                    vec![PlanLiteral::Int64(1)],
+                    vec![PlanLiteral::Null(PlanType::Int64)],
+                ],
+            },
+            PlanNode::Project {
+                input: NodeId(0),
+                items: vec![
+                    ProjectItem {
+                        expr: ExprId(0),
+                        alias: "x".into(),
+                    },
+                    ProjectItem {
+                        expr: ExprId(2),
+                        alias: "is_in".into(),
+                    },
+                    ProjectItem {
+                        expr: ExprId(4),
+                        alias: "not_in".into(),
+                    },
+                ],
+            },
+            PlanNode::Sort {
+                input: NodeId(3),
+                exprs: vec![PlanSortExpr {
+                    expr: ExprId(5),
+                    asc: true,
+                    nulls_first: false,
+                }],
+            },
+        ],
+        exprs: vec![
+            ExprNode::Column { index: 0 },
+            ExprNode::Column { index: 0 },
+            ExprNode::InSubquery {
+                expr: ExprId(1),
+                subquery: NodeId(1),
+                negated: false,
+            },
+            ExprNode::Column { index: 0 },
+            ExprNode::InSubquery {
+                expr: ExprId(3),
+                subquery: NodeId(2),
+                negated: true,
+            },
+            ExprNode::Column { index: 0 },
+        ],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    let mut stream = session.execute_plan(&in_not_in).unwrap();
+    assert_eq!(
+        collect_all_rows(&mut stream),
+        vec![
+            vec![
+                ScalarValue::Int64(1),
+                ScalarValue::Boolean(true),
+                ScalarValue::Boolean(false),
+            ],
+            vec![
+                ScalarValue::Int64(2),
+                ScalarValue::Null(DataType::Boolean),
+                ScalarValue::Null(DataType::Boolean),
+            ],
+            vec![
+                ScalarValue::Null(DataType::Int64),
+                ScalarValue::Null(DataType::Boolean),
+                ScalarValue::Null(DataType::Boolean),
+            ],
+        ]
+    );
+
+    // 4. 2-level correlated EXISTS with OuterColumn(depth=2).
+    let two_level_exec = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(6),
+        nodes: vec![
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "a".into(),
+                    data_type: PlanType::Int64,
+                    nullable: false,
+                }],
+                rows: vec![
+                    vec![PlanLiteral::Int64(1)],
+                    vec![PlanLiteral::Int64(2)],
+                    vec![PlanLiteral::Int64(3)],
+                ],
+            },
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "b".into(),
+                    data_type: PlanType::Int64,
+                    nullable: false,
+                }],
+                rows: vec![vec![PlanLiteral::Int64(2)], vec![PlanLiteral::Int64(3)]],
+            },
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "c".into(),
+                    data_type: PlanType::Int64,
+                    nullable: false,
+                }],
+                rows: vec![vec![PlanLiteral::Int64(1)], vec![PlanLiteral::Int64(2)]],
+            },
+            PlanNode::Filter {
+                input: NodeId(2),
+                predicate: ExprId(6),
+            },
+            PlanNode::Filter {
+                input: NodeId(1),
+                predicate: ExprId(7),
+            },
+            PlanNode::Filter {
+                input: NodeId(0),
+                predicate: ExprId(8),
+            },
+            PlanNode::Sort {
+                input: NodeId(5),
+                exprs: vec![PlanSortExpr {
+                    expr: ExprId(9),
+                    asc: true,
+                    nulls_first: false,
+                }],
+            },
+        ],
+        exprs: vec![
+            ExprNode::Column { index: 0 },
+            ExprNode::OuterColumn { depth: 2, index: 0 },
+            ExprNode::Binary {
+                left: ExprId(0),
+                op: PlanBinaryOp::Eq,
+                right: ExprId(1),
+            },
+            ExprNode::Column { index: 0 },
+            ExprNode::OuterColumn { depth: 1, index: 0 },
+            ExprNode::Binary {
+                left: ExprId(3),
+                op: PlanBinaryOp::Eq,
+                right: ExprId(4),
+            },
+            ExprNode::Binary {
+                left: ExprId(2),
+                op: PlanBinaryOp::And,
+                right: ExprId(5),
+            },
+            ExprNode::Exists {
+                subquery: NodeId(3),
+                negated: false,
+            },
+            ExprNode::Exists {
+                subquery: NodeId(4),
+                negated: false,
+            },
+            ExprNode::Column { index: 0 },
+        ],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    let mut stream = session.execute_plan(&two_level_exec).unwrap();
+    assert_eq!(collect_i64_col(&mut stream), vec![Some(2)]);
+}
+
+#[test]
+fn embedded_plan_window_alias_collision_and_external_lead_default_rejection() {
+    let mut builder = UdfRegistry::builder();
+    builder.register_scalar(Arc::new(CheckedDivUdf)).unwrap();
+    builder.register_scalar(Arc::new(CheckedDoubleUdf)).unwrap();
+    builder.register_scalar(Arc::new(VolatileTickUdf)).unwrap();
+    let db = Database::open(
+        ":memory:",
+        DatabaseOptions::new()
+            .with_num_threads(1)
+            .with_udf_registry(Arc::new(builder.build())),
+    )
+    .unwrap();
+    let session = db.session(SessionOptions::new()).unwrap();
+
+    // 1. Single-column input with window output aliased as `"__win_input_1"` (collides with
+    //    naive `format!("__win_input_{}", exprs.len())`) plus an external scalar arg must succeed
+    //    and preserve the user's `"__win_input_1"` alias cleanly!
+    let alias_collision = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(2),
+        nodes: vec![
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "k".into(),
+                    data_type: PlanType::Int64,
+                    nullable: false,
+                }],
+                rows: vec![
+                    vec![PlanLiteral::Int64(1)],
+                    vec![PlanLiteral::Int64(2)],
+                    vec![PlanLiteral::Int64(3)],
+                ],
+            },
+            PlanNode::Window {
+                input: NodeId(0),
+                partition_by: vec![],
+                order_by: vec![PlanSortExpr {
+                    expr: ExprId(0),
+                    asc: true,
+                    nulls_first: false,
+                }],
+                window_exprs: vec![PlanWindowExpr {
+                    func: "sum".into(),
+                    args: vec![ExprId(1)],
+                    frame: Some(PlanWindowFrame::Rows {
+                        start: PlanRowFrameBound::UnboundedPreceding,
+                        end: PlanRowFrameBound::CurrentRow,
+                    }),
+                    filter: None,
+                    ignore_nulls: false,
+                    alias: "__win_input_1".into(),
+                }],
+            },
+            PlanNode::Sort {
+                input: NodeId(1),
+                exprs: vec![PlanSortExpr {
+                    expr: ExprId(0),
+                    asc: true,
+                    nulls_first: false,
+                }],
+            },
+        ],
+        exprs: vec![
+            ExprNode::Column { index: 0 },
+            ExprNode::ExternalScalar {
+                func: PlanExternalFunc {
+                    namespace: "spark".into(),
+                    name: "CHECKED_DOUBLE".into(),
+                    version: 1,
+                    payload: vec![],
+                },
+                args: vec![ExprId(0)],
+            },
+        ],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    let mut stream = session.execute_plan(&alias_collision).unwrap();
+    assert_eq!(stream.schema().field(1).name, "__win_input_1");
+    assert_eq!(
+        collect_all_rows(&mut stream),
+        vec![
+            vec![ScalarValue::Int64(1), ScalarValue::Int64(2)],
+            vec![ScalarValue::Int64(2), ScalarValue::Int64(6)],
+            vec![ScalarValue::Int64(3), ScalarValue::Int64(12)],
+        ]
+    );
+
+    // 2. Fallible external LEAD default is rejected cleanly at bind time (never eagerly evaluated).
+    let fallible_lead_default = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(1),
+        nodes: vec![
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "k".into(),
+                    data_type: PlanType::Int64,
+                    nullable: false,
+                }],
+                rows: vec![
+                    vec![PlanLiteral::Int64(3)],
+                    vec![PlanLiteral::Int64(7)],
+                    vec![PlanLiteral::Int64(11)],
+                ],
+            },
+            PlanNode::Window {
+                input: NodeId(0),
+                partition_by: vec![],
+                order_by: vec![PlanSortExpr {
+                    expr: ExprId(0),
+                    asc: true,
+                    nulls_first: false,
+                }],
+                window_exprs: vec![PlanWindowExpr {
+                    func: "lead".into(),
+                    args: vec![ExprId(0), ExprId(1), ExprId(5)],
+                    frame: None,
+                    filter: None,
+                    ignore_nulls: false,
+                    alias: "next_k".into(),
+                }],
+            },
+        ],
+        exprs: vec![
+            ExprNode::Column { index: 0 },
+            ExprNode::Literal {
+                value: PlanLiteral::Int64(1),
+            },
+            ExprNode::Literal {
+                value: PlanLiteral::Int64(72),
+            },
+            ExprNode::Literal {
+                value: PlanLiteral::Int64(3),
+            },
+            ExprNode::Binary {
+                left: ExprId(0),
+                op: PlanBinaryOp::Sub,
+                right: ExprId(3),
+            },
+            ExprNode::ExternalScalar {
+                func: PlanExternalFunc {
+                    namespace: "spark".into(),
+                    name: "CHECKED_DIV".into(),
+                    version: 1,
+                    payload: vec![],
+                },
+                args: vec![ExprId(2), ExprId(4)],
+            },
+        ],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    let err = match session.execute_plan(&fallible_lead_default) {
+        Ok(_) => panic!("expected fallible external LEAD default to be rejected"),
+        Err(e) => e,
+    };
+    assert_eq!(err.code, ErrorCode::NotSupported);
 }

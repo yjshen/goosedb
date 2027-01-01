@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#![cfg(feature = "bind")]
+
 use std::sync::Arc;
 
 use goose_common::ErrorCode;
@@ -45,17 +47,25 @@ use goose_ir::NullHandling;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::Volatility;
-use goose_plan::ExpectedField;
 use goose_plan::ExprId;
 use goose_plan::ExprNode;
+use goose_plan::MAX_EXPR_VISITS;
+use goose_plan::MAX_OUTPUT_FIELDS;
+use goose_plan::MAX_PLAN_CTES;
+use goose_plan::MAX_PLAN_DEPTH;
 use goose_plan::MAX_PLAN_NODES;
+use goose_plan::MAX_SUBQUERY_DEPTH;
+use goose_plan::MAX_TOTAL_BOUND_FIELDS;
 use goose_plan::NodeId;
 use goose_plan::PLAN_PROTOCOL_VERSION;
 use goose_plan::PlanAggExpr;
 use goose_plan::PlanBinaryOp;
 use goose_plan::PlanBindContext;
 use goose_plan::PlanBindError;
+use goose_plan::PlanCteDef;
+use goose_plan::PlanCteId;
 use goose_plan::PlanEnvelope;
+use goose_plan::PlanExternalFunc;
 use goose_plan::PlanField;
 use goose_plan::PlanFloat32;
 use goose_plan::PlanFloat64;
@@ -65,8 +75,13 @@ use goose_plan::PlanJoinKind;
 use goose_plan::PlanLiteral;
 use goose_plan::PlanNode;
 use goose_plan::PlanOptions;
+use goose_plan::PlanRangeFrameBound;
+use goose_plan::PlanRangeOffset;
+use goose_plan::PlanRowFrameBound;
 use goose_plan::PlanSortExpr;
 use goose_plan::PlanType;
+use goose_plan::PlanWindowExpr;
+use goose_plan::PlanWindowFrame;
 use goose_plan::ProjectItem;
 use goose_plan::ScanBinding;
 use goose_plan::bind_plan;
@@ -289,7 +304,7 @@ fn deep_250_node_linear_chain_binds_without_stack_overflow() {
     nodes.push(PlanNode::TableScan {
         scan_id: 0,
         projection: Some(vec![0]),
-        expected_schema: Some(vec![ExpectedField {
+        expected_schema: Some(vec![PlanField {
             name: "id".into(),
             data_type: PlanType::Int64,
             nullable: false,
@@ -503,7 +518,7 @@ fn rejects_malformed_cyclic_oob_and_type_lying_plans_without_panic() {
         nodes: vec![PlanNode::TableScan {
             scan_id: 0,
             projection: Some(vec![0]),
-            expected_schema: Some(vec![ExpectedField {
+            expected_schema: Some(vec![PlanField {
                 name: "id".into(),
                 data_type: PlanType::Utf8,
                 nullable: false,
@@ -602,10 +617,12 @@ fn external_scalar_is_rebound_authoritatively_via_host_udf_registry() {
         exprs: vec![
             ExprNode::Column { index: 0 },
             ExprNode::ExternalScalar {
-                namespace: "spark".into(),
-                name: "TAG_VALUE".into(),
-                version: 1,
-                payload,
+                func: PlanExternalFunc {
+                    namespace: "spark".into(),
+                    name: "TAG_VALUE".into(),
+                    version: 1,
+                    payload,
+                },
                 args: vec![ExprId(0)],
             },
         ],
@@ -792,10 +809,12 @@ fn aggregate_json_round_trip_rebind_and_rejections() {
                         alias: "min_val".into(),
                     },
                     PlanAggExpr::External {
-                        namespace: "spark".into(),
-                        name: "LATCH_SUM".into(),
-                        version: 1,
-                        payload: vec![1],
+                        func: PlanExternalFunc {
+                            namespace: "spark".into(),
+                            name: "LATCH_SUM".into(),
+                            version: 1,
+                            payload: vec![1],
+                        },
                         args: vec![ExprId(1)],
                         distinct: false,
                         filter: Some(ExprId(2)),
@@ -879,10 +898,12 @@ fn aggregate_json_round_trip_rebind_and_rejections() {
                         alias: "max_v".into(),
                     },
                     PlanAggExpr::External {
-                        namespace: "spark".into(),
-                        name: "LATCH_SUM".into(),
-                        version: 1,
-                        payload: vec![0],
+                        func: PlanExternalFunc {
+                            namespace: "spark".into(),
+                            name: "LATCH_SUM".into(),
+                            version: 1,
+                            payload: vec![0],
+                        },
                         args: vec![ExprId(0)],
                         distinct: false,
                         filter: None,
@@ -957,10 +978,12 @@ fn aggregate_json_round_trip_rebind_and_rejections() {
     let mut unknown_udaf = global.clone();
     if let PlanNode::Aggregate { aggr_exprs, .. } = &mut unknown_udaf.nodes[1] {
         aggr_exprs[1] = PlanAggExpr::External {
-            namespace: "spark".into(),
-            name: "MISSING_UDAF".into(),
-            version: 1,
-            payload: vec![],
+            func: PlanExternalFunc {
+                namespace: "spark".into(),
+                name: "MISSING_UDAF".into(),
+                version: 1,
+                payload: vec![],
+            },
             args: vec![ExprId(0)],
             distinct: false,
             filter: None,
@@ -975,10 +998,12 @@ fn aggregate_json_round_trip_rebind_and_rejections() {
     let mut bad_payload = global.clone();
     if let PlanNode::Aggregate { aggr_exprs, .. } = &mut bad_payload.nodes[1] {
         aggr_exprs[1] = PlanAggExpr::External {
-            namespace: "spark".into(),
-            name: "LATCH_SUM".into(),
-            version: 1,
-            payload: vec![9, 9],
+            func: PlanExternalFunc {
+                namespace: "spark".into(),
+                name: "LATCH_SUM".into(),
+                version: 1,
+                payload: vec![9, 9],
+            },
             args: vec![ExprId(0)],
             distinct: false,
             filter: None,
@@ -993,10 +1018,12 @@ fn aggregate_json_round_trip_rebind_and_rejections() {
     let mut distinct_udaf = global.clone();
     if let PlanNode::Aggregate { aggr_exprs, .. } = &mut distinct_udaf.nodes[1] {
         aggr_exprs[1] = PlanAggExpr::External {
-            namespace: "spark".into(),
-            name: "LATCH_SUM".into(),
-            version: 1,
-            payload: vec![1],
+            func: PlanExternalFunc {
+                namespace: "spark".into(),
+                name: "LATCH_SUM".into(),
+                version: 1,
+                payload: vec![1],
+            },
             args: vec![ExprId(0)],
             distinct: true,
             filter: None,
@@ -1316,7 +1343,7 @@ fn join_json_round_trip_nullability_and_rejections() {
 fn binds_row_number_variant_literal_statement_clock_and_distinct_aggs() {
     let mut ctx = MockBindCtx::default();
 
-    // 1. PlanNode::RowNumber lowers to LogicalPlan::Window with Int64 non-null output column.
+    // 1. PlanNode::Window(row_number) lowers to LogicalPlan::Window with Int64 non-null output column.
     let rn_env = PlanEnvelope {
         protocol_version: PLAN_PROTOCOL_VERSION,
         root: NodeId(1),
@@ -1329,14 +1356,22 @@ fn binds_row_number_variant_literal_statement_clock_and_distinct_aggs() {
                 }],
                 rows: vec![vec![PlanLiteral::Int64(2)], vec![PlanLiteral::Int64(1)]],
             },
-            PlanNode::RowNumber {
+            PlanNode::Window {
                 input: NodeId(0),
+                partition_by: vec![],
                 order_by: vec![PlanSortExpr {
                     expr: ExprId(0),
                     asc: true,
                     nulls_first: false,
                 }],
-                alias: "__rn".into(),
+                window_exprs: vec![PlanWindowExpr {
+                    func: "row_number".into(),
+                    args: vec![],
+                    frame: None,
+                    filter: None,
+                    ignore_nulls: false,
+                    alias: "__rn".into(),
+                }],
             },
         ],
         exprs: vec![ExprNode::Column { index: 0 }],
@@ -1351,10 +1386,10 @@ fn binds_row_number_variant_literal_statement_clock_and_distinct_aggs() {
     assert_eq!(rn_plan.schema().field(1).data_type, DataType::Int64);
     assert!(!rn_plan.schema().field(1).nullable);
 
-    // Reject conflicting RowNumber alias.
+    // Reject conflicting window alias.
     let mut bad_rn = rn_env.clone();
-    if let PlanNode::RowNumber { alias, .. } = &mut bad_rn.nodes[1] {
-        *alias = "k".into();
+    if let PlanNode::Window { window_exprs, .. } = &mut bad_rn.nodes[1] {
+        window_exprs[0].alias = "k".into();
     }
     assert_eq!(
         bind_plan(&bad_rn, &mut ctx).unwrap_err().code,
@@ -1522,7 +1557,7 @@ fn binds_row_number_variant_literal_statement_clock_and_distinct_aggs() {
 fn rejects_unknown_fields_in_wire_json() {
     // Typo "condtion" on PlanNode::Join must fail deserialization instead of silently dropping the filter.
     let join_typo = r#"{
-        "protocol_version": 1,
+        "protocol_version": 2,
         "root": 2,
         "nodes": [
             {"op": "values", "schema": [{"name": "a", "data_type": {"type": "int64"}, "nullable": false}], "rows": []},
@@ -1540,7 +1575,7 @@ fn rejects_unknown_fields_in_wire_json() {
 
     // Typo "negate" on ExprNode::InList must fail deserialization instead of inverting semantics.
     let in_list_typo = r#"{
-        "protocol_version": 1,
+        "protocol_version": 2,
         "root": 1,
         "nodes": [
             {"op": "values", "schema": [{"name": "a", "data_type": {"type": "int64"}, "nullable": false}], "rows": []},
@@ -1561,7 +1596,7 @@ fn rejects_unknown_fields_in_wire_json() {
 
     // Removed PlanOptions field `ansi_mode` must fail deserialization.
     let removed_option = r#"{
-        "protocol_version": 1,
+        "protocol_version": 2,
         "root": 0,
         "nodes": [{"op": "values", "schema": [{"name": "a", "data_type": {"type": "int64"}, "nullable": false}], "rows": []}],
         "options": {"ansi_mode": true}
@@ -1574,7 +1609,7 @@ fn rejects_unknown_fields_in_wire_json() {
 
     // Unknown field on top-level PlanEnvelope and PlanType must fail deserialization.
     let top_level_extra = r#"{
-        "protocol_version": 1,
+        "protocol_version": 2,
         "root": 0,
         "nodes": [{"op": "values", "schema": [{"name": "a", "data_type": {"type": "int64"}, "nullable": false}], "rows": []}],
         "extra": 123
@@ -1582,7 +1617,7 @@ fn rejects_unknown_fields_in_wire_json() {
     assert!(serde_json::from_str::<PlanEnvelope>(top_level_extra).is_err());
 
     let type_extra = r#"{
-        "protocol_version": 1,
+        "protocol_version": 2,
         "root": 0,
         "nodes": [{"op": "values", "schema": [{"name": "a", "data_type": {"type": "int64", "precision": 10}, "nullable": false}], "rows": []}]
     }"#;
@@ -1614,4 +1649,1740 @@ fn rejects_duplicate_table_scan_projection_indices() {
         "unexpected error message: {}",
         err.message
     );
+}
+
+#[test]
+fn window_all_funcs_frames_external_scalar_and_rejections() {
+    let mut builder = UdfRegistry::builder();
+    builder.register_scalar(Arc::new(StrictTagUdf)).unwrap();
+    let mut ctx = MockBindCtx {
+        registry: builder.build(),
+        table_schema: Schema::new(vec![
+            Field::new("p", DataType::Int64, false),
+            Field::new("o", DataType::Int64, false),
+            Field::new("v", DataType::Float64, true),
+            Field::new("d", DataType::Date32, false),
+            Field::new("flag", DataType::Boolean, false),
+        ]),
+    };
+
+    // 1. All 21 built-in WindowFunc names (mixed case) + ROWS/RANGE frames + multi-expr stage
+    //    preserve input ColumnIds and assign fresh distinct ColumnIds to appended window fields.
+    let all_21 = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(1),
+        nodes: vec![
+            PlanNode::TableScan {
+                scan_id: 0,
+                projection: None,
+                expected_schema: None,
+            },
+            PlanNode::Window {
+                input: NodeId(0),
+                partition_by: vec![ExprId(0)],
+                order_by: vec![PlanSortExpr {
+                    expr: ExprId(1),
+                    asc: true,
+                    nulls_first: false,
+                }],
+                window_exprs: vec![
+                    PlanWindowExpr {
+                        func: "ROW_NUMBER".into(),
+                        args: vec![],
+                        frame: None,
+                        filter: None,
+                        ignore_nulls: false,
+                        alias: "w_rn".into(),
+                    },
+                    PlanWindowExpr {
+                        func: "rank".into(),
+                        args: vec![],
+                        frame: None,
+                        filter: None,
+                        ignore_nulls: false,
+                        alias: "w_rk".into(),
+                    },
+                    PlanWindowExpr {
+                        func: "dense_rank".into(),
+                        args: vec![],
+                        frame: None,
+                        filter: None,
+                        ignore_nulls: false,
+                        alias: "w_drk".into(),
+                    },
+                    PlanWindowExpr {
+                        func: "ntile".into(),
+                        args: vec![ExprId(5)],
+                        frame: None,
+                        filter: None,
+                        ignore_nulls: false,
+                        alias: "w_ntile".into(),
+                    },
+                    PlanWindowExpr {
+                        func: "percent_rank".into(),
+                        args: vec![],
+                        frame: None,
+                        filter: None,
+                        ignore_nulls: false,
+                        alias: "w_prk".into(),
+                    },
+                    PlanWindowExpr {
+                        func: "cume_dist".into(),
+                        args: vec![],
+                        frame: None,
+                        filter: None,
+                        ignore_nulls: false,
+                        alias: "w_cd".into(),
+                    },
+                    PlanWindowExpr {
+                        func: "sum".into(),
+                        args: vec![ExprId(2)],
+                        frame: Some(PlanWindowFrame::Rows {
+                            start: PlanRowFrameBound::Preceding(2),
+                            end: PlanRowFrameBound::Following(1),
+                        }),
+                        filter: Some(ExprId(4)),
+                        ignore_nulls: false,
+                        alias: "w_sum".into(),
+                    },
+                    PlanWindowExpr {
+                        func: "avg".into(),
+                        args: vec![ExprId(2)],
+                        frame: Some(PlanWindowFrame::Range {
+                            start: PlanRangeFrameBound::Preceding(PlanRangeOffset::Exact {
+                                value: "10".into(),
+                                scale: 0,
+                            }),
+                            end: PlanRangeFrameBound::CurrentRow,
+                        }),
+                        filter: None,
+                        ignore_nulls: false,
+                        alias: "w_avg".into(),
+                    },
+                    PlanWindowExpr {
+                        func: "min".into(),
+                        args: vec![ExprId(2)],
+                        frame: Some(PlanWindowFrame::Range {
+                            start: PlanRangeFrameBound::Preceding(PlanRangeOffset::Float(
+                                PlanFloat64::from_f64(2.5),
+                            )),
+                            end: PlanRangeFrameBound::UnboundedFollowing,
+                        }),
+                        filter: None,
+                        ignore_nulls: false,
+                        alias: "w_min".into(),
+                    },
+                    PlanWindowExpr {
+                        func: "max".into(),
+                        args: vec![ExprId(2)],
+                        frame: None,
+                        filter: None,
+                        ignore_nulls: false,
+                        alias: "w_max".into(),
+                    },
+                    PlanWindowExpr {
+                        func: "count".into(),
+                        args: vec![ExprId(2)],
+                        frame: None,
+                        filter: Some(ExprId(4)),
+                        ignore_nulls: false,
+                        alias: "w_cnt".into(),
+                    },
+                    PlanWindowExpr {
+                        func: "lag".into(),
+                        args: vec![ExprId(2), ExprId(5)],
+                        frame: None,
+                        filter: None,
+                        ignore_nulls: true,
+                        alias: "w_lag".into(),
+                    },
+                    PlanWindowExpr {
+                        func: "lead".into(),
+                        args: vec![ExprId(2)],
+                        frame: None,
+                        filter: None,
+                        ignore_nulls: true,
+                        alias: "w_lead".into(),
+                    },
+                    PlanWindowExpr {
+                        func: "first_value".into(),
+                        args: vec![ExprId(2)],
+                        frame: None,
+                        filter: None,
+                        ignore_nulls: true,
+                        alias: "w_fv".into(),
+                    },
+                    PlanWindowExpr {
+                        func: "last_value".into(),
+                        args: vec![ExprId(2)],
+                        frame: None,
+                        filter: None,
+                        ignore_nulls: false,
+                        alias: "w_lv".into(),
+                    },
+                    PlanWindowExpr {
+                        func: "nth_value".into(),
+                        args: vec![ExprId(2), ExprId(5)],
+                        frame: None,
+                        filter: None,
+                        ignore_nulls: false,
+                        alias: "w_nth".into(),
+                    },
+                    PlanWindowExpr {
+                        func: "stddev_samp".into(),
+                        args: vec![ExprId(2)],
+                        frame: None,
+                        filter: None,
+                        ignore_nulls: false,
+                        alias: "w_std".into(),
+                    },
+                    PlanWindowExpr {
+                        func: "skewness_samp".into(),
+                        args: vec![ExprId(2)],
+                        frame: None,
+                        filter: None,
+                        ignore_nulls: false,
+                        alias: "w_sks".into(),
+                    },
+                    PlanWindowExpr {
+                        func: "skewness_pop".into(),
+                        args: vec![ExprId(2)],
+                        frame: None,
+                        filter: None,
+                        ignore_nulls: false,
+                        alias: "w_skp".into(),
+                    },
+                    PlanWindowExpr {
+                        func: "kurtosis_samp".into(),
+                        args: vec![ExprId(2)],
+                        frame: None,
+                        filter: None,
+                        ignore_nulls: false,
+                        alias: "w_kts".into(),
+                    },
+                    PlanWindowExpr {
+                        func: "kurtosis_pop".into(),
+                        args: vec![ExprId(2)],
+                        frame: None,
+                        filter: None,
+                        ignore_nulls: false,
+                        alias: "w_ktp".into(),
+                    },
+                ],
+            },
+        ],
+        exprs: vec![
+            ExprNode::Column { index: 0 },
+            ExprNode::Column { index: 1 },
+            ExprNode::Column { index: 2 },
+            ExprNode::Column { index: 3 },
+            ExprNode::Column { index: 4 },
+            ExprNode::Literal {
+                value: PlanLiteral::Int64(2),
+            },
+        ],
+        scans: vec![ScanBinding::CatalogTable {
+            name: "t".into(),
+            snapshot_id: None,
+        }],
+        options: PlanOptions::default(),
+    };
+    let json = serde_json::to_string(&all_21).unwrap();
+    let decoded: PlanEnvelope = serde_json::from_str(&json).unwrap();
+    assert_eq!(decoded, all_21);
+    let bound = bind_plan(&decoded, &mut ctx).unwrap();
+    let LogicalPlan::Window {
+        input: win_in,
+        schema: win_schema,
+        ..
+    } = &bound
+    else {
+        panic!("expected Window");
+    };
+    assert_eq!(win_schema.len(), 5 + 21);
+    for (in_f, out_f) in win_in.schema().fields.iter().zip(&win_schema.fields[..5]) {
+        assert_eq!(in_f.column_id(), out_f.column_id());
+    }
+    let mut ids = std::collections::HashSet::new();
+    for f in &win_schema.fields {
+        assert!(f.column_id().is_bound());
+        assert!(ids.insert(f.column_id()));
+    }
+
+    // 2. RANGE Interval frame on Date32 order_by binds cleanly and round-trips JSON.
+    let interval_win = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(1),
+        nodes: vec![
+            PlanNode::TableScan {
+                scan_id: 0,
+                projection: None,
+                expected_schema: None,
+            },
+            PlanNode::Window {
+                input: NodeId(0),
+                partition_by: vec![ExprId(0)],
+                order_by: vec![PlanSortExpr {
+                    expr: ExprId(1),
+                    asc: true,
+                    nulls_first: false,
+                }],
+                window_exprs: vec![PlanWindowExpr {
+                    func: "sum".into(),
+                    args: vec![ExprId(2)],
+                    frame: Some(PlanWindowFrame::Range {
+                        start: PlanRangeFrameBound::Preceding(PlanRangeOffset::Interval {
+                            months: 1,
+                            micros: 86_400_000_000,
+                        }),
+                        end: PlanRangeFrameBound::CurrentRow,
+                    }),
+                    filter: None,
+                    ignore_nulls: false,
+                    alias: "rolling_sum".into(),
+                }],
+            },
+        ],
+        exprs: vec![
+            ExprNode::Column { index: 0 },
+            ExprNode::Column { index: 3 },
+            ExprNode::Column { index: 2 },
+        ],
+        scans: vec![ScanBinding::CatalogTable {
+            name: "t".into(),
+            snapshot_id: None,
+        }],
+        options: PlanOptions::default(),
+    };
+    let interval_json = serde_json::to_string(&interval_win).unwrap();
+    assert!(interval_json.contains(r#""micros":"86400000000""#));
+    let decoded_interval: PlanEnvelope = serde_json::from_str(&interval_json).unwrap();
+    bind_plan(&decoded_interval, &mut ctx).unwrap();
+
+    // 3. Single-expr Window with ExternalScalar binds cleanly; multi-expr Window with
+    //    ExternalScalar fails can_share_stage() with InvalidRequest.
+    let single_ext_win = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(1),
+        nodes: vec![
+            PlanNode::TableScan {
+                scan_id: 0,
+                projection: None,
+                expected_schema: None,
+            },
+            PlanNode::Window {
+                input: NodeId(0),
+                partition_by: vec![ExprId(1)],
+                order_by: vec![PlanSortExpr {
+                    expr: ExprId(2),
+                    asc: true,
+                    nulls_first: false,
+                }],
+                window_exprs: vec![PlanWindowExpr {
+                    func: "first_value".into(),
+                    args: vec![ExprId(1)],
+                    frame: None,
+                    filter: None,
+                    ignore_nulls: false,
+                    alias: "fv_tag".into(),
+                }],
+            },
+        ],
+        exprs: vec![
+            ExprNode::Column { index: 0 },
+            ExprNode::ExternalScalar {
+                func: PlanExternalFunc {
+                    namespace: "spark".into(),
+                    name: "TAG_VALUE".into(),
+                    version: 1,
+                    payload: b"ok".to_vec(),
+                },
+                args: vec![ExprId(0)],
+            },
+            ExprNode::Column { index: 1 },
+        ],
+        scans: vec![ScanBinding::CatalogTable {
+            name: "t".into(),
+            snapshot_id: None,
+        }],
+        options: PlanOptions::default(),
+    };
+    bind_plan(&single_ext_win, &mut ctx).unwrap();
+
+    let mut multi_ext_win = single_ext_win.clone();
+    if let PlanNode::Window { window_exprs, .. } = &mut multi_ext_win.nodes[1] {
+        window_exprs.push(PlanWindowExpr {
+            func: "row_number".into(),
+            args: vec![],
+            frame: None,
+            filter: None,
+            ignore_nulls: false,
+            alias: "rn".into(),
+        });
+    }
+    let err = bind_plan(&multi_ext_win, &mut ctx).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidRequest);
+    assert_eq!(err.node, Some(NodeId(1)));
+
+    // 4. Rejections: empty window_exprs, duplicate sibling alias, negative RANGE offset.
+    let empty_win = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(1),
+        nodes: vec![
+            PlanNode::TableScan {
+                scan_id: 0,
+                projection: None,
+                expected_schema: None,
+            },
+            PlanNode::Window {
+                input: NodeId(0),
+                partition_by: vec![],
+                order_by: vec![],
+                window_exprs: vec![],
+            },
+        ],
+        exprs: vec![],
+        scans: vec![ScanBinding::CatalogTable {
+            name: "t".into(),
+            snapshot_id: None,
+        }],
+        options: PlanOptions::default(),
+    };
+    let err = bind_plan(&empty_win, &mut ctx).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidRequest);
+    assert_eq!(err.node, Some(NodeId(1)));
+
+    let dup_sibling = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(1),
+        nodes: vec![
+            PlanNode::TableScan {
+                scan_id: 0,
+                projection: None,
+                expected_schema: None,
+            },
+            PlanNode::Window {
+                input: NodeId(0),
+                partition_by: vec![],
+                order_by: vec![],
+                window_exprs: vec![
+                    PlanWindowExpr {
+                        func: "row_number".into(),
+                        args: vec![],
+                        frame: None,
+                        filter: None,
+                        ignore_nulls: false,
+                        alias: "dup".into(),
+                    },
+                    PlanWindowExpr {
+                        func: "rank".into(),
+                        args: vec![],
+                        frame: None,
+                        filter: None,
+                        ignore_nulls: false,
+                        alias: "dup".into(),
+                    },
+                ],
+            },
+        ],
+        exprs: vec![],
+        scans: vec![ScanBinding::CatalogTable {
+            name: "t".into(),
+            snapshot_id: None,
+        }],
+        options: PlanOptions::default(),
+    };
+    assert_eq!(
+        bind_plan(&dup_sibling, &mut ctx).unwrap_err().code,
+        ErrorCode::InvalidRequest
+    );
+
+    let mut neg_range = interval_win;
+    if let PlanNode::Window { window_exprs, .. } = &mut neg_range.nodes[1] {
+        window_exprs[0].frame = Some(PlanWindowFrame::Range {
+            start: PlanRangeFrameBound::Preceding(PlanRangeOffset::Interval {
+                months: -1,
+                micros: 0,
+            }),
+            end: PlanRangeFrameBound::CurrentRow,
+        });
+    }
+    assert_eq!(
+        bind_plan(&neg_range, &mut ctx).unwrap_err().code,
+        ErrorCode::InvalidRequest
+    );
+}
+
+#[test]
+fn cte_scoping_shadowing_chained_self_join_and_rejections() {
+    let mut ctx = MockBindCtx::default();
+
+    // 1. Nested WithCtes with lexical shadowing + chained CTE + self-join + unused CTE.
+    let env = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(9),
+        nodes: vec![
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "a".into(),
+                    data_type: PlanType::Int64,
+                    nullable: false,
+                }],
+                rows: vec![vec![PlanLiteral::Int64(1)]],
+            },
+            PlanNode::CteRef { id: PlanCteId(0) },
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "u".into(),
+                    data_type: PlanType::Int64,
+                    nullable: false,
+                }],
+                rows: vec![vec![PlanLiteral::Int64(99)]],
+            },
+            PlanNode::CteRef { id: PlanCteId(0) },
+            PlanNode::Project {
+                input: NodeId(3),
+                items: vec![ProjectItem {
+                    expr: ExprId(2),
+                    alias: "a".into(),
+                }],
+            },
+            PlanNode::CteRef { id: PlanCteId(0) },
+            PlanNode::CteRef { id: PlanCteId(0) },
+            PlanNode::Join {
+                left: NodeId(5),
+                right: NodeId(6),
+                kind: PlanJoinKind::Inner,
+                condition: Some(ExprId(5)),
+            },
+            PlanNode::WithCtes {
+                ctes: vec![PlanCteDef {
+                    id: PlanCteId(0),
+                    plan: NodeId(4),
+                    materialized: true,
+                }],
+                body: NodeId(7),
+            },
+            PlanNode::WithCtes {
+                ctes: vec![
+                    PlanCteDef {
+                        id: PlanCteId(0),
+                        plan: NodeId(0),
+                        materialized: false,
+                    },
+                    PlanCteDef {
+                        id: PlanCteId(1),
+                        plan: NodeId(1),
+                        materialized: false,
+                    },
+                    PlanCteDef {
+                        id: PlanCteId(2),
+                        plan: NodeId(2),
+                        materialized: true,
+                    },
+                ],
+                body: NodeId(8),
+            },
+        ],
+        exprs: vec![
+            ExprNode::Column { index: 0 },
+            ExprNode::Literal {
+                value: PlanLiteral::Int64(3),
+            },
+            ExprNode::Binary {
+                left: ExprId(0),
+                op: PlanBinaryOp::Add,
+                right: ExprId(1),
+            },
+            ExprNode::Column { index: 0 },
+            ExprNode::Column { index: 1 },
+            ExprNode::Binary {
+                left: ExprId(3),
+                op: PlanBinaryOp::Eq,
+                right: ExprId(4),
+            },
+        ],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    let roundtrip: PlanEnvelope =
+        serde_json::from_str(&serde_json::to_string(&env).unwrap()).unwrap();
+    let bound = bind_plan(&roundtrip, &mut ctx).unwrap();
+    let schema = bound.schema();
+    assert_eq!(schema.len(), 2);
+    assert_ne!(schema.field(0).column_id(), schema.field(1).column_id());
+    let LogicalPlan::WithCtes {
+        ctes: outer_ctes,
+        body: outer_body,
+    } = &bound
+    else {
+        panic!("expected outer WithCtes");
+    };
+    let LogicalPlan::WithCtes {
+        ctes: inner_ctes, ..
+    } = outer_body.as_ref()
+    else {
+        panic!("expected inner WithCtes");
+    };
+    assert_ne!(outer_ctes[0].id, inner_ctes[0].id);
+
+    // 2. Reject forward CTE reference.
+    let forward_ref = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(3),
+        nodes: vec![
+            PlanNode::CteRef { id: PlanCteId(1) },
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "x".into(),
+                    data_type: PlanType::Int64,
+                    nullable: false,
+                }],
+                rows: vec![],
+            },
+            PlanNode::CteRef { id: PlanCteId(0) },
+            PlanNode::WithCtes {
+                ctes: vec![
+                    PlanCteDef {
+                        id: PlanCteId(0),
+                        plan: NodeId(0),
+                        materialized: false,
+                    },
+                    PlanCteDef {
+                        id: PlanCteId(1),
+                        plan: NodeId(1),
+                        materialized: false,
+                    },
+                ],
+                body: NodeId(2),
+            },
+        ],
+        exprs: vec![],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    let err = bind_plan(&forward_ref, &mut ctx).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidRequest);
+    assert_eq!(err.node, Some(NodeId(0)));
+
+    // 3. Reject self-referencing CTE.
+    let self_ref = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(2),
+        nodes: vec![
+            PlanNode::CteRef { id: PlanCteId(0) },
+            PlanNode::CteRef { id: PlanCteId(0) },
+            PlanNode::WithCtes {
+                ctes: vec![PlanCteDef {
+                    id: PlanCteId(0),
+                    plan: NodeId(0),
+                    materialized: false,
+                }],
+                body: NodeId(1),
+            },
+        ],
+        exprs: vec![],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    assert_eq!(
+        bind_plan(&self_ref, &mut ctx).unwrap_err().code,
+        ErrorCode::InvalidRequest
+    );
+
+    // 4. Reject duplicate PlanCteId within the same WithCtes block.
+    let dup_cte = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(3),
+        nodes: vec![
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "x".into(),
+                    data_type: PlanType::Int64,
+                    nullable: false,
+                }],
+                rows: vec![],
+            },
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "x".into(),
+                    data_type: PlanType::Int64,
+                    nullable: false,
+                }],
+                rows: vec![],
+            },
+            PlanNode::CteRef { id: PlanCteId(0) },
+            PlanNode::WithCtes {
+                ctes: vec![
+                    PlanCteDef {
+                        id: PlanCteId(0),
+                        plan: NodeId(0),
+                        materialized: false,
+                    },
+                    PlanCteDef {
+                        id: PlanCteId(0),
+                        plan: NodeId(1),
+                        materialized: false,
+                    },
+                ],
+                body: NodeId(2),
+            },
+        ],
+        exprs: vec![],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    let err = bind_plan(&dup_cte, &mut ctx).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidRequest);
+    assert_eq!(err.node, Some(NodeId(3)));
+
+    // 5. Reject exceeding MAX_PLAN_CTES.
+    let mut nodes = Vec::with_capacity(MAX_PLAN_CTES + 3);
+    let mut defs = Vec::with_capacity(MAX_PLAN_CTES + 1);
+    for i in 0..=(MAX_PLAN_CTES as u32) {
+        let nid = NodeId(nodes.len() as u32);
+        nodes.push(PlanNode::Values {
+            schema: vec![PlanField {
+                name: "x".into(),
+                data_type: PlanType::Int64,
+                nullable: false,
+            }],
+            rows: vec![],
+        });
+        defs.push(PlanCteDef {
+            id: PlanCteId(i),
+            plan: nid,
+            materialized: false,
+        });
+    }
+    let body_id = NodeId(nodes.len() as u32);
+    nodes.push(PlanNode::CteRef { id: PlanCteId(0) });
+    let root_id = NodeId(nodes.len() as u32);
+    nodes.push(PlanNode::WithCtes {
+        ctes: defs,
+        body: body_id,
+    });
+    let too_many_ctes = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: root_id,
+        nodes,
+        exprs: vec![],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    let err = bind_plan(&too_many_ctes, &mut ctx).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidRequest);
+    assert_eq!(err.node, Some(root_id));
+}
+
+#[test]
+fn subqueries_correlated_2_level_outer_column_budgets_and_diagnostics() {
+    let mut ctx = MockBindCtx::default();
+
+    // 1. 2-level correlated subquery with OuterColumn(depth=1) and OuterColumn(depth=2).
+    let two_level = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(5),
+        nodes: vec![
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "a".into(),
+                    data_type: PlanType::Int64,
+                    nullable: false,
+                }],
+                rows: vec![vec![PlanLiteral::Int64(1)]],
+            },
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "b".into(),
+                    data_type: PlanType::Int64,
+                    nullable: false,
+                }],
+                rows: vec![vec![PlanLiteral::Int64(1)]],
+            },
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "c".into(),
+                    data_type: PlanType::Int64,
+                    nullable: false,
+                }],
+                rows: vec![vec![PlanLiteral::Int64(1)]],
+            },
+            PlanNode::Filter {
+                input: NodeId(2),
+                predicate: ExprId(6),
+            },
+            PlanNode::Filter {
+                input: NodeId(1),
+                predicate: ExprId(7),
+            },
+            PlanNode::Filter {
+                input: NodeId(0),
+                predicate: ExprId(8),
+            },
+        ],
+        exprs: vec![
+            ExprNode::Column { index: 0 },
+            ExprNode::OuterColumn { depth: 2, index: 0 },
+            ExprNode::Binary {
+                left: ExprId(0),
+                op: PlanBinaryOp::Eq,
+                right: ExprId(1),
+            },
+            ExprNode::Column { index: 0 },
+            ExprNode::OuterColumn { depth: 1, index: 0 },
+            ExprNode::Binary {
+                left: ExprId(3),
+                op: PlanBinaryOp::Eq,
+                right: ExprId(4),
+            },
+            ExprNode::Binary {
+                left: ExprId(2),
+                op: PlanBinaryOp::And,
+                right: ExprId(5),
+            },
+            ExprNode::Exists {
+                subquery: NodeId(3),
+                negated: false,
+            },
+            ExprNode::Exists {
+                subquery: NodeId(4),
+                negated: false,
+            },
+        ],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    let rt: PlanEnvelope =
+        serde_json::from_str(&serde_json::to_string(&two_level).unwrap()).unwrap();
+    let bound = bind_plan(&rt, &mut ctx).unwrap();
+    assert_eq!(bound.schema().len(), 1);
+
+    // 2. Reject subquery in Sort key -> NotSupported with node + expr diagnostics.
+    let sort_subq = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(2),
+        nodes: vec![
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "a".into(),
+                    data_type: PlanType::Int64,
+                    nullable: false,
+                }],
+                rows: vec![],
+            },
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "b".into(),
+                    data_type: PlanType::Int64,
+                    nullable: false,
+                }],
+                rows: vec![],
+            },
+            PlanNode::Sort {
+                input: NodeId(0),
+                exprs: vec![PlanSortExpr {
+                    expr: ExprId(0),
+                    asc: true,
+                    nulls_first: false,
+                }],
+            },
+        ],
+        exprs: vec![ExprNode::ScalarSubquery {
+            subquery: NodeId(1),
+        }],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    let err = bind_plan(&sort_subq, &mut ctx).unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotSupported);
+    assert_eq!(err.node, Some(NodeId(2)));
+    assert_eq!(err.expr, Some(ExprId(0)));
+
+    // 3. Reject subquery in RightSemi join condition -> NotSupported with node + expr.
+    let rsemi_subq = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(3),
+        nodes: vec![
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "a".into(),
+                    data_type: PlanType::Int64,
+                    nullable: false,
+                }],
+                rows: vec![],
+            },
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "b".into(),
+                    data_type: PlanType::Int64,
+                    nullable: false,
+                }],
+                rows: vec![],
+            },
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "c".into(),
+                    data_type: PlanType::Int64,
+                    nullable: false,
+                }],
+                rows: vec![],
+            },
+            PlanNode::Join {
+                left: NodeId(0),
+                right: NodeId(1),
+                kind: PlanJoinKind::RightSemi,
+                condition: Some(ExprId(0)),
+            },
+        ],
+        exprs: vec![ExprNode::Exists {
+            subquery: NodeId(2),
+            negated: false,
+        }],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    let err = bind_plan(&rsemi_subq, &mut ctx).unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotSupported);
+    assert_eq!(err.node, Some(NodeId(3)));
+    assert_eq!(err.expr, Some(ExprId(0)));
+
+    // 4. Reject cross-table cycle: Filter(node 1) -> Exists(node 1).
+    let cross_cycle = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(1),
+        nodes: vec![
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "a".into(),
+                    data_type: PlanType::Int64,
+                    nullable: false,
+                }],
+                rows: vec![],
+            },
+            PlanNode::Filter {
+                input: NodeId(0),
+                predicate: ExprId(0),
+            },
+        ],
+        exprs: vec![ExprNode::Exists {
+            subquery: NodeId(1),
+            negated: false,
+        }],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    let err = bind_plan(&cross_cycle, &mut ctx).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidRequest);
+    assert_eq!(err.node, Some(NodeId(1)));
+    assert_eq!(err.expr, Some(ExprId(0)));
+
+    // 4b. Reject indirect cross-table cycle: Filter(node 1) -> Exists(expr 0) -> Project(node 2) -> Filter(node 1).
+    let indirect_cross_cycle = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(1),
+        nodes: vec![
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "a".into(),
+                    data_type: PlanType::Int64,
+                    nullable: false,
+                }],
+                rows: vec![],
+            },
+            PlanNode::Filter {
+                input: NodeId(0),
+                predicate: ExprId(0),
+            },
+            PlanNode::Project {
+                input: NodeId(1),
+                items: vec![ProjectItem {
+                    expr: ExprId(1),
+                    alias: "a".into(),
+                }],
+            },
+        ],
+        exprs: vec![
+            ExprNode::Exists {
+                subquery: NodeId(2),
+                negated: false,
+            },
+            ExprNode::Column { index: 0 },
+        ],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    let err = bind_plan(&indirect_cross_cycle, &mut ctx).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidRequest);
+    assert_eq!(err.node, Some(NodeId(1)));
+    assert_eq!(err.expr, Some(ExprId(0)));
+
+    // 5. Reject shared ExprId containing a subquery across two ProjectItems.
+    let shared_subq_expr = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(2),
+        nodes: vec![
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "a".into(),
+                    data_type: PlanType::Int64,
+                    nullable: false,
+                }],
+                rows: vec![],
+            },
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "b".into(),
+                    data_type: PlanType::Int64,
+                    nullable: false,
+                }],
+                rows: vec![],
+            },
+            PlanNode::Project {
+                input: NodeId(0),
+                items: vec![
+                    ProjectItem {
+                        expr: ExprId(0),
+                        alias: "s1".into(),
+                    },
+                    ProjectItem {
+                        expr: ExprId(0),
+                        alias: "s2".into(),
+                    },
+                ],
+            },
+        ],
+        exprs: vec![ExprNode::ScalarSubquery {
+            subquery: NodeId(1),
+        }],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    let err = bind_plan(&shared_subq_expr, &mut ctx).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidRequest);
+    assert_eq!(err.node, Some(NodeId(2)));
+    assert_eq!(err.expr, Some(ExprId(0)));
+
+    // 6. Reject ScalarSubquery returning 2 columns.
+    let two_col_subq = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(2),
+        nodes: vec![
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "a".into(),
+                    data_type: PlanType::Int64,
+                    nullable: false,
+                }],
+                rows: vec![],
+            },
+            PlanNode::Values {
+                schema: vec![
+                    PlanField {
+                        name: "x".into(),
+                        data_type: PlanType::Int64,
+                        nullable: false,
+                    },
+                    PlanField {
+                        name: "y".into(),
+                        data_type: PlanType::Int64,
+                        nullable: false,
+                    },
+                ],
+                rows: vec![],
+            },
+            PlanNode::Project {
+                input: NodeId(0),
+                items: vec![ProjectItem {
+                    expr: ExprId(0),
+                    alias: "s".into(),
+                }],
+            },
+        ],
+        exprs: vec![ExprNode::ScalarSubquery {
+            subquery: NodeId(1),
+        }],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    let err = bind_plan(&two_col_subq, &mut ctx).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidRequest);
+    assert_eq!(err.node, Some(NodeId(2)));
+    assert_eq!(err.expr, Some(ExprId(0)));
+
+    // 7. Reject OuterColumn crossing a CTE definition boundary inside a subquery.
+    let correlated_cte_in_subq = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(5),
+        nodes: vec![
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "a".into(),
+                    data_type: PlanType::Int64,
+                    nullable: false,
+                }],
+                rows: vec![],
+            },
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "b".into(),
+                    data_type: PlanType::Int64,
+                    nullable: false,
+                }],
+                rows: vec![],
+            },
+            PlanNode::Filter {
+                input: NodeId(1),
+                predicate: ExprId(2),
+            },
+            PlanNode::CteRef { id: PlanCteId(0) },
+            PlanNode::WithCtes {
+                ctes: vec![PlanCteDef {
+                    id: PlanCteId(0),
+                    plan: NodeId(2),
+                    materialized: false,
+                }],
+                body: NodeId(3),
+            },
+            PlanNode::Filter {
+                input: NodeId(0),
+                predicate: ExprId(3),
+            },
+        ],
+        exprs: vec![
+            ExprNode::Column { index: 0 },
+            ExprNode::OuterColumn { depth: 1, index: 0 },
+            ExprNode::Binary {
+                left: ExprId(0),
+                op: PlanBinaryOp::Eq,
+                right: ExprId(1),
+            },
+            ExprNode::Exists {
+                subquery: NodeId(4),
+                negated: false,
+            },
+        ],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    let err = bind_plan(&correlated_cte_in_subq, &mut ctx).unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotSupported);
+    assert_eq!(err.node, Some(NodeId(2)));
+    assert_eq!(err.expr, Some(ExprId(1)));
+
+    // 8. Reject exceeding MAX_SUBQUERY_DEPTH (> 16) and MAX_PLAN_DEPTH (> 256).
+    let mut sq_nodes = vec![PlanNode::Values {
+        schema: vec![PlanField {
+            name: "x".into(),
+            data_type: PlanType::Int64,
+            nullable: false,
+        }],
+        rows: vec![],
+    }];
+    let mut sq_exprs = Vec::new();
+    let mut prev_subq = NodeId(0);
+    for _ in 0..=MAX_SUBQUERY_DEPTH {
+        let base_id = NodeId(sq_nodes.len() as u32);
+        sq_nodes.push(PlanNode::Values {
+            schema: vec![PlanField {
+                name: "x".into(),
+                data_type: PlanType::Int64,
+                nullable: false,
+            }],
+            rows: vec![],
+        });
+        let ex_id = ExprId(sq_exprs.len() as u32);
+        sq_exprs.push(ExprNode::Exists {
+            subquery: prev_subq,
+            negated: false,
+        });
+        let filt_id = NodeId(sq_nodes.len() as u32);
+        sq_nodes.push(PlanNode::Filter {
+            input: base_id,
+            predicate: ex_id,
+        });
+        prev_subq = filt_id;
+    }
+    let deep_subq = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: prev_subq,
+        nodes: sq_nodes,
+        exprs: sq_exprs,
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    let err = bind_plan(&deep_subq, &mut ctx).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidRequest);
+    assert!(err.node.is_some());
+
+    let mut depth_nodes = vec![PlanNode::Values {
+        schema: vec![PlanField {
+            name: "x".into(),
+            data_type: PlanType::Int64,
+            nullable: false,
+        }],
+        rows: vec![],
+    }];
+    for i in 0..MAX_PLAN_DEPTH {
+        depth_nodes.push(PlanNode::Limit {
+            input: NodeId(i as u32),
+            skip: 0,
+            fetch: Some(10),
+        });
+    }
+    let too_deep = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId((depth_nodes.len() - 1) as u32),
+        nodes: depth_nodes,
+        exprs: vec![],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    let err = bind_plan(&too_deep, &mut ctx).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidRequest);
+    assert!(err.node.is_some());
+}
+
+#[test]
+fn cte_exponential_schema_width_and_total_bound_fields_budgets() {
+    let mut ctx = MockBindCtx::default();
+
+    // 1. 20-layer doubling self-join CTE: 1 -> 2 -> 4 -> ... -> 2^20 = 1,048,576 columns.
+    //    Must be rejected rapidly before merging > MAX_OUTPUT_FIELDS (4096) with `node` populated.
+    let mut nodes: Vec<PlanNode> = Vec::new();
+    let mut ctes: Vec<PlanCteDef> = Vec::new();
+    nodes.push(PlanNode::Values {
+        schema: vec![PlanField {
+            name: "c0".into(),
+            data_type: PlanType::Int64,
+            nullable: false,
+        }],
+        rows: vec![],
+    });
+    ctes.push(PlanCteDef {
+        id: PlanCteId(0),
+        plan: NodeId(0),
+        materialized: false,
+    });
+    let mut offending_join_node = None;
+    for layer in 1..=20u32 {
+        let left_ref = NodeId(nodes.len() as u32);
+        nodes.push(PlanNode::CteRef {
+            id: PlanCteId(layer - 1),
+        });
+        let right_ref = NodeId(nodes.len() as u32);
+        nodes.push(PlanNode::CteRef {
+            id: PlanCteId(layer - 1),
+        });
+        let join_id = NodeId(nodes.len() as u32);
+        nodes.push(PlanNode::Join {
+            left: left_ref,
+            right: right_ref,
+            kind: PlanJoinKind::Cross,
+            condition: None,
+        });
+        if (1usize << layer) > MAX_OUTPUT_FIELDS && offending_join_node.is_none() {
+            offending_join_node = Some(join_id);
+        }
+        ctes.push(PlanCteDef {
+            id: PlanCteId(layer),
+            plan: join_id,
+            materialized: false,
+        });
+    }
+    let body_id = NodeId(nodes.len() as u32);
+    nodes.push(PlanNode::CteRef { id: PlanCteId(20) });
+    let root_id = NodeId(nodes.len() as u32);
+    nodes.push(PlanNode::WithCtes { ctes, body: body_id });
+
+    let env = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: root_id,
+        nodes,
+        exprs: vec![],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    let err = bind_plan(&env, &mut ctx).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidRequest);
+    assert_eq!(err.node, offending_join_node);
+
+    // 2. Cumulative MAX_TOTAL_BOUND_FIELDS budget: a 2048-column CTE referenced 33 times in a
+    //    Union exceeds 65536 total bound fields even though every single node is <= MAX_OUTPUT_FIELDS.
+    let width = 2048usize;
+    let schema: Vec<PlanField> = (0..width)
+        .map(|i| PlanField {
+            name: format!("c{i}"),
+            data_type: PlanType::Int64,
+            nullable: false,
+        })
+        .collect();
+    let refs_needed = (MAX_TOTAL_BOUND_FIELDS / width) + 2;
+    let mut nodes2 = vec![PlanNode::Values {
+        schema,
+        rows: vec![],
+    }];
+    let mut union_inputs = Vec::with_capacity(refs_needed);
+    for _ in 0..refs_needed {
+        let nid = NodeId(nodes2.len() as u32);
+        nodes2.push(PlanNode::CteRef { id: PlanCteId(0) });
+        union_inputs.push(nid);
+    }
+    let union_id = NodeId(nodes2.len() as u32);
+    nodes2.push(PlanNode::Union {
+        inputs: union_inputs,
+    });
+    let with_id = NodeId(nodes2.len() as u32);
+    nodes2.push(PlanNode::WithCtes {
+        ctes: vec![PlanCteDef {
+            id: PlanCteId(0),
+            plan: NodeId(0),
+            materialized: false,
+        }],
+        body: union_id,
+    });
+    let env2 = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: with_id,
+        nodes: nodes2,
+        exprs: vec![],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    let err2 = bind_plan(&env2, &mut ctx).unwrap_err();
+    assert_eq!(err2.code, ErrorCode::InvalidRequest);
+    assert!(err2.node.is_some());
+    assert!(
+        err2.message.contains("Total bound schema fields"),
+        "unexpected error: {}",
+        err2.message
+    );
+
+    // 3. Projected TableScan budget: 17 separate TableScan nodes reading a 4,096-column table
+    //    projecting 1 column each retain 17 * 4,096 = 69,632 fields in TableScanSpec -> rejected
+    //    cleanly by MAX_TOTAL_BOUND_FIELDS (65,536) at the 17th scan node with `node` populated.
+    let wide_fields: Vec<Field> = (0..MAX_OUTPUT_FIELDS)
+        .map(|i| Field::new(format!("c{i}"), DataType::Int64, false))
+        .collect();
+    let mut wide_ctx = MockBindCtx {
+        registry: UdfRegistry::default(),
+        table_schema: Schema::new(wide_fields),
+    };
+    let num_scans = (MAX_TOTAL_BOUND_FIELDS / MAX_OUTPUT_FIELDS) + 1;
+    assert_eq!(num_scans, 17);
+    let mut scan_nodes: Vec<PlanNode> = (0..num_scans)
+        .map(|_| PlanNode::TableScan {
+            scan_id: 0,
+            projection: Some(vec![0]),
+            expected_schema: None,
+        })
+        .collect();
+    let union_id = NodeId(scan_nodes.len() as u32);
+    scan_nodes.push(PlanNode::Union {
+        inputs: (0..num_scans).map(|i| NodeId(i as u32)).collect(),
+    });
+    let env3 = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: union_id,
+        nodes: scan_nodes,
+        exprs: vec![],
+        scans: vec![ScanBinding::CatalogTable {
+            name: "wide_t".into(),
+            snapshot_id: None,
+        }],
+        options: PlanOptions::default(),
+    };
+    let err3 = bind_plan(&env3, &mut wide_ctx).unwrap_err();
+    assert_eq!(err3.code, ErrorCode::InvalidRequest);
+    assert_eq!(err3.node, Some(NodeId(16)));
+    assert!(
+        err3.message.contains("Total bound schema fields"),
+        "unexpected error: {}",
+        err3.message
+    );
+
+    // 4. TableScan exceeding MAX_OUTPUT_FIELDS raw width is rejected even when projecting 1 column.
+    let too_wide_fields: Vec<Field> = (0..=MAX_OUTPUT_FIELDS)
+        .map(|i| Field::new(format!("c{i}"), DataType::Int64, false))
+        .collect();
+    let mut too_wide_ctx = MockBindCtx {
+        registry: UdfRegistry::default(),
+        table_schema: Schema::new(too_wide_fields),
+    };
+    let env4 = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(0),
+        nodes: vec![PlanNode::TableScan {
+            scan_id: 0,
+            projection: Some(vec![0]),
+            expected_schema: None,
+        }],
+        exprs: vec![],
+        scans: vec![ScanBinding::CatalogTable {
+            name: "too_wide_t".into(),
+            snapshot_id: None,
+        }],
+        options: PlanOptions::default(),
+    };
+    let err4 = bind_plan(&env4, &mut too_wide_ctx).unwrap_err();
+    assert_eq!(err4.code, ErrorCode::InvalidRequest);
+    assert_eq!(err4.node, Some(NodeId(0)));
+    let _ = MAX_EXPR_VISITS;
+}
+
+#[test]
+fn window_external_restrictions_and_error_expr_diagnostics() {
+    struct ConfigurableUdf {
+        name: &'static str,
+        volatility: Volatility,
+        fallibility: Fallibility,
+    }
+    struct DummyBound;
+    struct DummyState;
+    impl BoundUdf for DummyBound {
+        fn create_state(&self, _ctx: &DriverContext) -> Result<Box<dyn UdfState>, UdfError> {
+            Ok(Box::new(DummyState))
+        }
+    }
+    impl UdfState for DummyState {
+        fn invoke(
+            &mut self,
+            batch: &ScalarBatch<'_>,
+            _ctx: &EvalContext<'_>,
+        ) -> Result<Vector, UdfError> {
+            Ok(Vector::new_constant(ScalarValue::Int64(1), batch.rows()))
+        }
+    }
+    impl ScalarUdf for ConfigurableUdf {
+        fn id(&self) -> FunctionId {
+            FunctionId::new("spark", self.name, 1)
+        }
+        fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+            if req.argument_types == [DataType::Int64] {
+                Ok(ResolvedSignature {
+                    argument_types: vec![DataType::Int64],
+                })
+            } else {
+                Err(UdfValueError::InvalidArgument("expected (Int64)".into()).into())
+            }
+        }
+        fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+            Ok(vec![])
+        }
+        fn restore(
+            &self,
+            _arg_types: &[DataType],
+            _payload: &[u8],
+        ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+            Ok((
+                UdfFacts {
+                    return_type: DataType::Int64,
+                    volatility: self.volatility,
+                    fallibility: self.fallibility,
+                    nullable: false,
+                    null_handling: NullHandling::Strict,
+                },
+                Arc::new(DummyBound),
+            ))
+        }
+    }
+
+    let mut reg = UdfRegistry::builder();
+    reg.register_scalar(Arc::new(ConfigurableUdf {
+        name: "FALLIBLE_FN",
+        volatility: Volatility::Immutable,
+        fallibility: Fallibility::Fallible,
+    }))
+    .unwrap();
+    reg.register_scalar(Arc::new(ConfigurableUdf {
+        name: "VOLATILE_FN",
+        volatility: Volatility::Volatile,
+        fallibility: Fallibility::Infallible,
+    }))
+    .unwrap();
+    reg.register_scalar(Arc::new(ConfigurableUdf {
+        name: "PURE_FN",
+        volatility: Volatility::Immutable,
+        fallibility: Fallibility::Infallible,
+    }))
+    .unwrap();
+
+    let mut ctx = MockBindCtx {
+        registry: reg.build(),
+        table_schema: Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("s", DataType::Utf8, false),
+            Field::new("flag", DataType::Boolean, false),
+        ]),
+    };
+
+    let make_lead_with_ext_default = |udf_name: &str| PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(1),
+        nodes: vec![
+            PlanNode::TableScan {
+                scan_id: 0,
+                projection: None,
+                expected_schema: None,
+            },
+            PlanNode::Window {
+                input: NodeId(0),
+                partition_by: vec![],
+                order_by: vec![PlanSortExpr {
+                    expr: ExprId(0),
+                    asc: true,
+                    nulls_first: false,
+                }],
+                window_exprs: vec![PlanWindowExpr {
+                    func: "lead".into(),
+                    args: vec![ExprId(0), ExprId(1), ExprId(2)],
+                    frame: None,
+                    filter: None,
+                    ignore_nulls: false,
+                    alias: "next_k".into(),
+                }],
+            },
+        ],
+        exprs: vec![
+            ExprNode::Column { index: 0 },
+            ExprNode::Literal {
+                value: PlanLiteral::Int64(1),
+            },
+            ExprNode::ExternalScalar {
+                func: PlanExternalFunc {
+                    namespace: "spark".into(),
+                    name: udf_name.into(),
+                    version: 1,
+                    payload: vec![],
+                },
+                args: vec![ExprId(0)],
+            },
+        ],
+        scans: vec![ScanBinding::CatalogTable {
+            name: "t".into(),
+            snapshot_id: None,
+        }],
+        options: PlanOptions::default(),
+    };
+
+    // 1. Fallible external LEAD default rejected cleanly with NotSupported + node + expr.
+    let err = bind_plan(&make_lead_with_ext_default("FALLIBLE_FN"), &mut ctx).unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotSupported);
+    assert_eq!(err.node, Some(NodeId(1)));
+    assert_eq!(err.expr, Some(ExprId(2)));
+
+    // 2. Volatile external LEAD default rejected cleanly with NotSupported + node + expr.
+    let err = bind_plan(&make_lead_with_ext_default("VOLATILE_FN"), &mut ctx).unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotSupported);
+    assert_eq!(err.node, Some(NodeId(1)));
+    assert_eq!(err.expr, Some(ExprId(2)));
+
+    // 3. Infallible non-volatile external LEAD default remains allowed.
+    bind_plan(&make_lead_with_ext_default("PURE_FN"), &mut ctx).unwrap();
+
+    // 4. Volatile external arg under FILTER rejected cleanly in bind_plan with NotSupported + node + expr.
+    let volatile_filtered_arg = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(1),
+        nodes: vec![
+            PlanNode::TableScan {
+                scan_id: 0,
+                projection: None,
+                expected_schema: None,
+            },
+            PlanNode::Window {
+                input: NodeId(0),
+                partition_by: vec![],
+                order_by: vec![],
+                window_exprs: vec![PlanWindowExpr {
+                    func: "sum".into(),
+                    args: vec![ExprId(1)],
+                    frame: None,
+                    filter: Some(ExprId(2)),
+                    ignore_nulls: false,
+                    alias: "s".into(),
+                }],
+            },
+        ],
+        exprs: vec![
+            ExprNode::Column { index: 0 },
+            ExprNode::ExternalScalar {
+                func: PlanExternalFunc {
+                    namespace: "spark".into(),
+                    name: "VOLATILE_FN".into(),
+                    version: 1,
+                    payload: vec![],
+                },
+                args: vec![ExprId(0)],
+            },
+            ExprNode::Column { index: 2 },
+        ],
+        scans: vec![ScanBinding::CatalogTable {
+            name: "t".into(),
+            snapshot_id: None,
+        }],
+        options: PlanOptions::default(),
+    };
+    let err = bind_plan(&volatile_filtered_arg, &mut ctx).unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotSupported);
+    assert_eq!(err.node, Some(NodeId(1)));
+    assert_eq!(err.expr, Some(ExprId(1)));
+
+    // 5. Window FILTER non-Boolean type error preserves both node and filter ExprId.
+    let non_bool_win_filter = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(1),
+        nodes: vec![
+            PlanNode::TableScan {
+                scan_id: 0,
+                projection: None,
+                expected_schema: None,
+            },
+            PlanNode::Window {
+                input: NodeId(0),
+                partition_by: vec![],
+                order_by: vec![],
+                window_exprs: vec![PlanWindowExpr {
+                    func: "sum".into(),
+                    args: vec![ExprId(0)],
+                    frame: None,
+                    filter: Some(ExprId(1)),
+                    ignore_nulls: false,
+                    alias: "s".into(),
+                }],
+            },
+        ],
+        exprs: vec![
+            ExprNode::Column { index: 0 },
+            ExprNode::Column { index: 0 }, // Int64 (non-Boolean)
+        ],
+        scans: vec![ScanBinding::CatalogTable {
+            name: "t".into(),
+            snapshot_id: None,
+        }],
+        options: PlanOptions::default(),
+    };
+    let err = bind_plan(&non_bool_win_filter, &mut ctx).unwrap_err();
+    assert_eq!(err.code, ErrorCode::TypeMismatch);
+    assert_eq!(err.node, Some(NodeId(1)));
+    assert_eq!(err.expr, Some(ExprId(1)));
+
+    // 6. Window FILTER on non-aggregate window function preserves node + filter ExprId.
+    let rank_win_filter = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(1),
+        nodes: vec![
+            PlanNode::TableScan {
+                scan_id: 0,
+                projection: None,
+                expected_schema: None,
+            },
+            PlanNode::Window {
+                input: NodeId(0),
+                partition_by: vec![],
+                order_by: vec![],
+                window_exprs: vec![PlanWindowExpr {
+                    func: "row_number".into(),
+                    args: vec![],
+                    frame: None,
+                    filter: Some(ExprId(0)),
+                    ignore_nulls: false,
+                    alias: "rn".into(),
+                }],
+            },
+        ],
+        exprs: vec![ExprNode::Column { index: 2 }],
+        scans: vec![ScanBinding::CatalogTable {
+            name: "t".into(),
+            snapshot_id: None,
+        }],
+        options: PlanOptions::default(),
+    };
+    let err = bind_plan(&rank_win_filter, &mut ctx).unwrap_err();
+    assert_eq!(err.node, Some(NodeId(1)));
+    assert_eq!(err.expr, Some(ExprId(0)));
+
+    // 7. Window argument type error (`SUM(utf8)`) preserves node + arg ExprId.
+    let bad_arg_win = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(1),
+        nodes: vec![
+            PlanNode::TableScan {
+                scan_id: 0,
+                projection: None,
+                expected_schema: None,
+            },
+            PlanNode::Window {
+                input: NodeId(0),
+                partition_by: vec![],
+                order_by: vec![],
+                window_exprs: vec![PlanWindowExpr {
+                    func: "sum".into(),
+                    args: vec![ExprId(0)],
+                    frame: None,
+                    filter: None,
+                    ignore_nulls: false,
+                    alias: "bad".into(),
+                }],
+            },
+        ],
+        exprs: vec![ExprNode::Column { index: 1 }], // Utf8
+        scans: vec![ScanBinding::CatalogTable {
+            name: "t".into(),
+            snapshot_id: None,
+        }],
+        options: PlanOptions::default(),
+    };
+    let err = bind_plan(&bad_arg_win, &mut ctx).unwrap_err();
+    assert_eq!(err.node, Some(NodeId(1)));
+    assert_eq!(err.expr, Some(ExprId(0)));
+
+    // 8. Window RANGE order-by type error (`RANGE 5 PRECEDING` on Utf8) preserves node + order ExprId.
+    let bad_range_order = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(1),
+        nodes: vec![
+            PlanNode::TableScan {
+                scan_id: 0,
+                projection: None,
+                expected_schema: None,
+            },
+            PlanNode::Window {
+                input: NodeId(0),
+                partition_by: vec![],
+                order_by: vec![PlanSortExpr {
+                    expr: ExprId(1),
+                    asc: true,
+                    nulls_first: false,
+                }],
+                window_exprs: vec![PlanWindowExpr {
+                    func: "sum".into(),
+                    args: vec![ExprId(0)],
+                    frame: Some(PlanWindowFrame::Range {
+                        start: PlanRangeFrameBound::Preceding(PlanRangeOffset::Exact {
+                            value: "5".into(),
+                            scale: 0,
+                        }),
+                        end: PlanRangeFrameBound::CurrentRow,
+                    }),
+                    filter: None,
+                    ignore_nulls: false,
+                    alias: "bad_range".into(),
+                }],
+            },
+        ],
+        exprs: vec![
+            ExprNode::Column { index: 0 },
+            ExprNode::Column { index: 1 }, // Utf8
+        ],
+        scans: vec![ScanBinding::CatalogTable {
+            name: "t".into(),
+            snapshot_id: None,
+        }],
+        options: PlanOptions::default(),
+    };
+    let err = bind_plan(&bad_range_order, &mut ctx).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidRequest);
+    assert_eq!(err.node, Some(NodeId(1)));
+    assert_eq!(err.expr, Some(ExprId(1)));
 }

@@ -2144,13 +2144,13 @@ fn proven_unique_aggregate_leaf_suppresses_unknown_key_multiplicity_risk() {
     let orders = scan("orders", &["o_orderkey", "o_custkey"]);
     let lineitem = scan("lineitem", &["l_orderkey", "l_quantity"]);
     let agg_expr = Expr::Aggregate {
-        func: AggFunc::Sum,
+        func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum),
         args: vec![col("l_quantity")],
         distinct: false,
         ignore_nulls: false,
         limit: None,
         filter: None,
-        order_by: vec![],
+        order_by: Box::default(),
         data_type: DataType::Int64,
     };
     let agg_schema = Schema::new(vec![

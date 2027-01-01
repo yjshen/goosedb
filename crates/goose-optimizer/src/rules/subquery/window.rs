@@ -125,7 +125,7 @@ impl Rewrite {
             matches!(
                 aggr_exprs[i],
                 Expr::Aggregate {
-                    func: AggFunc::Count,
+                    func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Count),
                     ..
                 }
             )
@@ -212,7 +212,7 @@ impl Rewrite {
 
 fn aggregate_window(agg: &Expr) -> Option<WindowExpr> {
     let Expr::Aggregate {
-        func,
+        func: goose_ir::AggregateFunctionRef::Builtin(func),
         args,
         distinct: false,
         ignore_nulls: false,

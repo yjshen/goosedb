@@ -435,6 +435,11 @@ fn collect_demand(
                 collect_demand(item, schema, slot_to_base, base_schema, demands, unresolved);
             }
         }
+        Expr::ExternalScalar { args, .. } => {
+            for arg in args {
+                collect_demand(arg, schema, slot_to_base, base_schema, demands, unresolved);
+            }
+        }
         Expr::Literal(_)
         | Expr::OuterColumn { .. }
         | Expr::ScalarSubquery(_)
@@ -595,6 +600,11 @@ fn rewrite_expr_in_place(
             rewrite_expr_in_place(inner, schema, slot_to_base, base_schema, lowered);
             for item in list {
                 rewrite_expr_in_place(item, schema, slot_to_base, base_schema, lowered);
+            }
+        }
+        Expr::ExternalScalar { args, .. } => {
+            for arg in args {
+                rewrite_expr_in_place(arg, schema, slot_to_base, base_schema, lowered);
             }
         }
         Expr::Column { .. }

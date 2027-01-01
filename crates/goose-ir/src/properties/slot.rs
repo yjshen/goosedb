@@ -320,20 +320,25 @@ pub fn singleton_aggregate_expr(agg: &Expr, schema: &Schema) -> Option<Expr> {
         }
         _ => column_slot(e, schema).is_some(),
     };
-    let value = match (*func, args.as_slice()) {
-        (AggFunc::Count, []) => crate::lit(1_i64),
-        (AggFunc::Count, [col]) if column_slot(col, schema).is_some() => Expr::Case {
-            operand: None,
-            when_then: vec![(Expr::IsNull(Box::new(col.clone())), crate::lit(0_i64))],
-            else_expr: Some(Box::new(crate::lit(1_i64))),
-            data_type: DataType::Int64,
-        },
-        (AggFunc::Min | AggFunc::Max | AggFunc::AnyValue, [col])
-            if column_slot(col, schema).is_some() && is_substitutable_eq_type(data_type) =>
+    let value = match (func, args.as_slice()) {
+        (crate::AggregateFunctionRef::Builtin(AggFunc::Count), []) => crate::lit(1_i64),
+        (crate::AggregateFunctionRef::Builtin(AggFunc::Count), [col])
+            if column_slot(col, schema).is_some() =>
         {
+            Expr::Case {
+                operand: None,
+                when_then: vec![(Expr::IsNull(Box::new(col.clone())), crate::lit(0_i64))],
+                else_expr: Some(Box::new(crate::lit(1_i64))),
+                data_type: DataType::Int64,
+            }
+        }
+        (
+            crate::AggregateFunctionRef::Builtin(AggFunc::Min | AggFunc::Max | AggFunc::AnyValue),
+            [col],
+        ) if column_slot(col, schema).is_some() && is_substitutable_eq_type(data_type) => {
             col.clone()
         }
-        (AggFunc::Sum, [col])
+        (crate::AggregateFunctionRef::Builtin(AggFunc::Sum), [col])
             if scalar_input(col)
                 && (data_type.is_integer() || matches!(data_type, DataType::Decimal(..))) =>
         {

@@ -97,6 +97,11 @@ fn goose_schema(schema: &ArrowSchema) -> exn::Result<Schema, IoError> {
                 DataType::Variant
             }
             A::Utf8 | A::LargeUtf8 | A::Utf8View => DataType::Utf8,
+            A::List(_)
+            | A::LargeList(_)
+            | A::FixedSizeList(_, _)
+            | A::Struct(_)
+            | A::Map(_, _) => DataType::Variant,
             dt => exn::bail!(invalid(format!("unsupported column type {dt}"))),
         };
         fields.push(Field::new(f.name(), dt, f.is_nullable()));
@@ -301,11 +306,7 @@ impl<R: Read> ArrowIpcStreamReader<R> {
                 for (array, field) in batch.columns().iter().zip(&self.schema.fields) {
                     // Binary and text builders allocate descriptors as well as value bytes.
                     // Variant values also materialize a typed JSON representation.
-                    let data = array.to_data();
-                    let buffer_bytes = data
-                        .buffers()
-                        .iter()
-                        .fold(0usize, |total, buffer| total.saturating_add(buffer.len()));
+                    let buffer_bytes = array.get_buffer_memory_size();
                     let (stride, multiplier) = match field.data_type {
                         DataType::Variant => (32usize, 16usize),
                         DataType::Binary | DataType::Utf8 => (16, 2),

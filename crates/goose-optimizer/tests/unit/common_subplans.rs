@@ -122,11 +122,11 @@ fn shares_repeated_aggregates_over_ssa_cte_refs() {
         let k = col_ref(ref_schema.field(0));
         let v = col_ref(ref_schema.field(1));
         let agg = Expr::Aggregate {
-            func: AggFunc::Sum,
+            func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum),
             args: vec![v],
             distinct: false,
             filter: None,
-            order_by: vec![],
+            order_by: Box::default(),
             data_type: DataType::Int64,
             ignore_nulls: false,
             limit: None,
@@ -222,11 +222,11 @@ fn skips_non_deterministic_scalar_functions_over_cte_refs() {
             data_type: DataType::Int64,
         };
         let agg_expr = Expr::Aggregate {
-            func: AggFunc::Sum,
+            func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum),
             args: vec![volatile_arg],
             distinct: false,
             filter: None,
-            order_by: vec![],
+            order_by: Box::default(),
             data_type: DataType::Int64,
             ignore_nulls: false,
             limit: None,

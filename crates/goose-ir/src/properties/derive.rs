@@ -357,10 +357,17 @@ impl LogicalProperties {
                         continue;
                     };
                     match (func, args.as_slice()) {
-                        (AggFunc::Count, _) if *dt == DataType::Int64 => {
+                        (crate::AggregateFunctionRef::Builtin(AggFunc::Count), _)
+                            if *dt == DataType::Int64 =>
+                        {
                             p.record_domain(slot, bounds::count_domain(0, child.max_rows));
                         }
-                        (AggFunc::Min | AggFunc::Max | AggFunc::AnyValue, [arg]) => {
+                        (
+                            crate::AggregateFunctionRef::Builtin(
+                                AggFunc::Min | AggFunc::Max | AggFunc::AnyValue,
+                            ),
+                            [arg],
+                        ) => {
                             let (nn, d) = bounds::derive_expr_domain(arg, &input, &child, &|e| {
                                 column_slot(e, &input)
                             });
@@ -605,12 +612,14 @@ fn node_is_infallible(plan: &LogicalPlan, input_schemas: &[&Schema]) -> bool {
             let agg_infallible = |e: &Expr| match e {
                 Expr::Aggregate {
                     func:
-                        AggFunc::Count
-                        | AggFunc::Min
-                        | AggFunc::Max
-                        | AggFunc::AnyValue
-                        | AggFunc::BoolAnd
-                        | AggFunc::BoolOr,
+                        crate::AggregateFunctionRef::Builtin(
+                            AggFunc::Count
+                            | AggFunc::Min
+                            | AggFunc::Max
+                            | AggFunc::AnyValue
+                            | AggFunc::BoolAnd
+                            | AggFunc::BoolOr,
+                        ),
                     args,
                     filter,
                     order_by,

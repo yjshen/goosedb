@@ -371,13 +371,12 @@ fn exact_column_bound(
                 return None;
             };
             match (func, args.as_slice()) {
-                (AggFunc::Min | AggFunc::Max, [arg]) => {
+                (crate::AggregateFunctionRef::Builtin(AggFunc::Min | AggFunc::Max), [arg]) => {
                     expr_bounds_by_id(arg, input, input_id, scope, env, stats, memo)
                 }
-                (AggFunc::Count, _) => Some(NumericBound::Integer(
-                    0,
-                    row_bound(input, input_id, scope, env, stats, memo)?,
-                )),
+                (crate::AggregateFunctionRef::Builtin(AggFunc::Count), _) => Some(
+                    NumericBound::Integer(0, row_bound(input, input_id, scope, env, stats, memo)?),
+                ),
                 _ => None,
             }
         }

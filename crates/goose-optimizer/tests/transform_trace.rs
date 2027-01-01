@@ -2010,11 +2010,11 @@ fn scalar_agg_subquery_for_trace(
         None => scan,
     };
     let aggr = Expr::Aggregate {
-        func,
+        func: func.into(),
         args: arg.into_iter().collect(),
         distinct: false,
         filter: None,
-        order_by: vec![],
+        order_by: Box::default(),
         data_type: out_ty.clone(),
         ignore_nulls: false,
         limit: None,

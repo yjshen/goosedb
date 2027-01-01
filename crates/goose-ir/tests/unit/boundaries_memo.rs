@@ -59,9 +59,9 @@ fn distinct_expressions() -> Vec<Expr> {
         depth,
     };
     let aggregate = |distinct, ignore_nulls, limit, filtered: bool, asc| Expr::Aggregate {
-        func: AggFunc::ArrayAgg,
+        func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::ArrayAgg),
         args: vec![a()],
-        order_by: vec![SortExpr::new(a(), asc, false)],
+        order_by: vec![SortExpr::new(a(), asc, false)].into(),
         distinct,
         ignore_nulls,
         limit,
@@ -95,7 +95,7 @@ fn distinct_expressions() -> Vec<Expr> {
         aggregate(false, false, None, false, true),
         aggregate(true, false, None, false, true),
         aggregate(false, true, None, false, true),
-        aggregate(false, false, Some(1), false, true),
+        aggregate(false, false, std::num::NonZeroU64::new(1), false, true),
         aggregate(false, false, None, true, true),
         aggregate(false, false, None, false, false),
         scalar_fn(ScalarFunc::Abs, vec![a()]),

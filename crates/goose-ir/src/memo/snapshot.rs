@@ -170,7 +170,8 @@ fn expr_extra(expr: &Expr) -> ExprExtra<'_> {
         | Expr::IsNull(_)
         | Expr::IsNotNull(_)
         | Expr::Between { .. }
-        | Expr::InList { .. } => ExprExtra::None,
+        | Expr::InList { .. }
+        | Expr::ExternalScalar { .. } => ExprExtra::None,
     }
 }
 

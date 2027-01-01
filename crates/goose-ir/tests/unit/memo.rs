@@ -530,9 +530,9 @@ fn physical_expr_and_memo_distinguish_subquery_window_rows_and_wide_children() {
     assert!(!physical_expr_eq(&unary_i64, &unary_i32));
 
     let agg_expr = |data_type| Expr::Aggregate {
-        func: AggFunc::Sum,
+        func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum),
         args: vec![col_base.clone()],
-        order_by: vec![],
+        order_by: vec![].into(),
         distinct: false,
         ignore_nulls: false,
         limit: None,

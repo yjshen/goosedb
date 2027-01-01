@@ -405,7 +405,7 @@ fn classify_aggr_exprs(aggr_exprs: &[Expr], extracted: &ExtractedScan<'_>) -> Op
             return None;
         }
         match func {
-            AggFunc::Min | AggFunc::Max => {
+            goose_ir::AggregateFunctionRef::Builtin(func @ (AggFunc::Min | AggFunc::Max)) => {
                 if args.len() != 1 {
                     return None;
                 }
@@ -440,7 +440,7 @@ fn classify_aggr_exprs(aggr_exprs: &[Expr], extracted: &ExtractedScan<'_>) -> Op
                     return None;
                 }
             }
-            AggFunc::Count => {
+            goose_ir::AggregateFunctionRef::Builtin(AggFunc::Count) => {
                 if *data_type != DataType::Int64 {
                     return None;
                 }

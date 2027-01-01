@@ -192,7 +192,7 @@ pub(crate) fn place(
     let mut needs_cast = false;
     for (i, agg) in aggr_exprs.iter().enumerate() {
         let Expr::Aggregate {
-            func,
+            func: goose_ir::AggregateFunctionRef::Builtin(func),
             args,
             filter: None,
             distinct: false,

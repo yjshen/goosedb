@@ -16,12 +16,14 @@ use std::fmt;
 
 use goose_ir::ErrorCode;
 use goose_ir::IrError;
+use goose_ir::UserErrorDetail;
 use goose_vector::VectorError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionError {
     pub code: ErrorCode,
     pub message: String,
+    pub user_error: Option<Box<UserErrorDetail>>,
     pub diagnostic: Option<goose_ir::TypeDiagnostic>,
     /// Types of the primary and related expressions in a conflict.
     pub conflicting_types: Option<Box<[goose_ir::DataType; 2]>>,
@@ -34,11 +36,21 @@ impl FunctionError {
         Self {
             code,
             message: message.into(),
+            user_error: None,
             diagnostic: None,
             conflicting_types: None,
             span: None,
             related_span: None,
         }
+    }
+
+    pub fn with_user_error(mut self, detail: UserErrorDetail) -> Self {
+        self.user_error = Some(Box::new(detail));
+        self
+    }
+
+    pub fn user_error(message: impl Into<String>, detail: UserErrorDetail) -> Self {
+        Self::new(ErrorCode::UserError, message).with_user_error(detail)
     }
 
     pub fn invalid_sql(msg: impl Into<String>) -> Self {

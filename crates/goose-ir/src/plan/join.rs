@@ -421,6 +421,8 @@ pub fn split_join_condition_with(
                 right,
                 ..
             } = conjunct
+            && !left.contains_external()
+            && !right.contains_external()
         {
             match (
                 expr_join_side(left, &left_index, &right_index),

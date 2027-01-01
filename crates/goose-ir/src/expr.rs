@@ -14,6 +14,7 @@
 
 mod builders;
 pub mod decimal;
+mod external;
 mod ops;
 pub mod properties;
 mod walk;
@@ -23,6 +24,10 @@ use std::hash::Hasher;
 
 pub(crate) use builders::sum_output_type;
 pub use builders::*;
+pub use external::{
+    AggregateFunctionRef, ExternalAggregateRef, ExternalScalarRef, FunctionId, NullHandling,
+    StateField,
+};
 pub use ops::*;
 pub use properties::ExprEffects;
 pub use properties::ExprProperties;
@@ -113,14 +118,14 @@ pub enum Expr {
     },
     Try(#[rkyv(omit_bounds)] Box<Expr>),
     Aggregate {
-        func: AggFunc,
+        func: AggregateFunctionRef,
         #[rkyv(omit_bounds)]
         args: Vec<Expr>,
         #[rkyv(omit_bounds)]
-        order_by: Vec<crate::SortExpr>,
+        order_by: Box<[crate::SortExpr]>,
         distinct: bool,
         ignore_nulls: bool,
-        limit: Option<u64>,
+        limit: Option<std::num::NonZeroU64>,
         #[rkyv(omit_bounds)]
         filter: Option<Box<Expr>>,
         data_type: DataType,
@@ -158,6 +163,12 @@ pub enum Expr {
         list: Vec<Expr>,
         negated: bool,
     },
+
+    ExternalScalar {
+        udf: Box<ExternalScalarRef>,
+        #[rkyv(omit_bounds)]
+        args: Vec<Expr>,
+    },
 }
 
 // Generate an exhaustive field-wise clone while preserving stack growth on recursive edges.
@@ -179,11 +190,12 @@ macro_rules! impl_node_clone {
 
 // Bound expressions cache the result type of operators. Untyped expressions share their shape.
 macro_rules! impl_ir_clone {
-    ($ty:ident $(, $result_type:ident)? $(; $located:ident, $json_cast:ident)?) => {
+    ($ty:ident, $identity:ident $(, $result_type:ident)? $(; $located:ident, $json_cast:ident, $bound:ident)?) => {
         $crate::expr::impl_node_clone! {
             $ty;
             ScalarSubquery, Literal, Try, IsNull, IsNotNull;
-            $($located { expr, span }, $json_cast { expr, try_cast },)?
+            $($located { expr, span }, $json_cast { expr, try_cast }, $bound { descriptor, args },)?
+            ExternalScalar { $identity, args },
             OuterColumn { id, qualifier, name, data_type, nullable, depth },
             Exists { subquery, negated },
             InSubquery { expr, subquery, negated, comparison },
@@ -203,7 +215,7 @@ macro_rules! impl_ir_clone {
 pub(crate) use impl_ir_clone;
 pub(crate) use impl_node_clone;
 
-impl_ir_clone!(Expr, data_type);
+impl_ir_clone!(Expr, udf, data_type);
 
 /// A literal compared and hashed by physical representation via [`ScalarValue::bitwise_eq`]
 /// and [`ScalarValue::bitwise_hash`], as [`Expr::Literal`] is, rather than by SQL value.
@@ -254,6 +266,7 @@ macro_rules! for_each_expr_identity_variant {
             TryCast { expr, data_type },
             Aggregate { order_by, func, filter, args, distinct, ignore_nulls, limit } ignoring data_type,
             ScalarFunction { func, args } ignoring data_type,
+            ExternalScalar { udf, args },
             Case { operand, when_then, else_expr } ignoring data_type,
             Between { expr, negated, low, high },
             InList { expr, list, negated }
@@ -413,6 +426,7 @@ impl Expr {
             | Expr::InList { .. } => DataType::Boolean,
             Expr::Literal(v) => v.data_type(),
             Expr::Try(expr) => expr.get_type(),
+            Expr::ExternalScalar { udf, .. } => udf.return_type.clone(),
         }
     }
 
@@ -498,6 +512,7 @@ impl Expr {
     #[stacksafe]
     pub fn data_type(&self, schema: &Schema) -> Result<DataType, IrError> {
         match self {
+            Expr::ExternalScalar { udf, .. } => Ok(udf.return_type.clone()),
             Expr::OuterColumn { data_type, .. } => Ok(data_type.clone()),
             Expr::ScalarSubquery(plan) => match plan.schema().fields.as_slice() {
                 [field] => Ok(field.data_type.clone()),
@@ -594,6 +609,10 @@ impl Expr {
                 if let Some(filter) = filter {
                     filter.data_type(schema)?;
                 }
+                let AggregateFunctionRef::Builtin(func) = func else {
+                    check_arg_types(args, schema)?;
+                    return Ok(data_type.clone());
+                };
                 match func {
                     AggFunc::Count => {
                         check_arg_types(args, schema)?;
@@ -701,6 +720,11 @@ impl Expr {
     pub fn nullable(&self, schema: &Schema) -> bool {
         match self {
             Expr::Exists { .. } | Expr::IsNull(_) | Expr::IsNotNull(_) => false,
+            Expr::ExternalScalar { udf, args } => {
+                udf.nullable
+                    || (udf.null_handling == NullHandling::Strict
+                        && args.iter().any(|a| a.nullable(schema)))
+            }
             Expr::OuterColumn { nullable, .. } => *nullable,
             Expr::ScalarSubquery(_)
             | Expr::InSubquery { .. }
@@ -728,9 +752,12 @@ impl Expr {
                 expr.nullable(schema)
                     || (expr.get_type() == DataType::Variant && *data_type != DataType::Variant)
             }
-            Expr::Aggregate { func, .. } => {
-                !matches!(func, AggFunc::Count | AggFunc::ApproxCountDistinct)
-            }
+            Expr::Aggregate { func, .. } => match func {
+                AggregateFunctionRef::Builtin(f) => {
+                    !matches!(f, AggFunc::Count | AggFunc::ApproxCountDistinct)
+                }
+                AggregateFunctionRef::External(call) => call.nullable,
+            },
             Expr::ScalarFunction { func, args, .. } => match func {
                 ScalarFunc::NullIf
                 | ScalarFunc::NullIfZero

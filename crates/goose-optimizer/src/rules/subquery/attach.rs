@@ -139,7 +139,8 @@ pub(crate) fn is_plain_grouped_sum_in_subquery(mut plan: &LogicalPlan) -> bool {
     }
     let aggs_ok = aggr_exprs.iter().all(|agg| match agg {
         Expr::Aggregate {
-            func: AggFunc::Sum, ..
+            func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum),
+            ..
         } => !agg.any_child(|c| !c.is_infallible()),
         _ => agg.is_infallible(),
     });

@@ -343,10 +343,10 @@ fn typing_errors_name_the_missing_operand() {
             IrError::invalid_sql("Scalar subquery requires one column")
         );
     }
-    let aggregate = |func| Expr::Aggregate {
-        func,
+    let aggregate = |func: goose_ir::AggFunc| Expr::Aggregate {
+        func: func.into(),
         args: vec![],
-        order_by: vec![],
+        order_by: Box::default(),
         distinct: false,
         ignore_nulls: false,
         limit: None,
@@ -453,9 +453,9 @@ fn output_names_and_fields_cover_modifiers() {
         } = &mut aggregate
         {
             match modifier {
-                0 => order_by.push(SortExpr::new(col("a"), true, false)),
+                0 => *order_by = Box::new([SortExpr::new(col("a"), true, false)]),
                 1 => *ignore_nulls = true,
-                _ => *limit = Some(0),
+                _ => *limit = std::num::NonZeroU64::new(1),
             }
         }
         assert_eq!(aggregate.output_name(), aggregate.to_string());

@@ -71,6 +71,10 @@ fn boxed(child: &Expr) -> Box<UntypedExpr> {
 impl ExprTypeOracle for RegistryTypeOracle {
     fn derive_type(&self, node: &Expr) -> Result<Option<DataType>, IrError> {
         let shallow = match node {
+            Expr::ExternalScalar { udf, args } => UntypedExpr::BoundExternal {
+                descriptor: udf.clone(),
+                args: args.iter().map(argument).collect(),
+            },
             Expr::BinaryExpr {
                 left, op, right, ..
             } => UntypedExpr::BinaryExpr {
@@ -105,11 +109,14 @@ impl ExprTypeOracle for RegistryTypeOracle {
                 ..
             } => {
                 // Ordered sets compare the actual key with their first argument.
-                if !func.valid_ordered_set(args, order_by) {
+                if func
+                    .builtin()
+                    .is_some_and(|f| !f.valid_ordered_set(args, order_by))
+                {
                     return Err(IrError::type_mismatch("Invalid ordered-set key"));
                 }
                 UntypedExpr::Aggregate {
-                    func: *func,
+                    func: func.clone(),
                     args: args.iter().map(argument).collect(),
                     order_by: order_by
                         .iter()
@@ -121,7 +128,7 @@ impl ExprTypeOracle for RegistryTypeOracle {
                         .collect(),
                     distinct: *distinct,
                     ignore_nulls: *ignore_nulls,
-                    limit: *limit,
+                    limit: limit.map(std::num::NonZeroU64::get),
                     filter: filter.as_deref().map(boxed),
                 }
             }

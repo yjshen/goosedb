@@ -63,6 +63,78 @@ pub const MAX_ERROR_FRAME_MESSAGE_BYTES: usize = 512;
 pub const MAX_ERROR_CONTEXT_FIELD_BYTES: usize = 256;
 pub const MAX_ERROR_REPORT_BYTES: usize = 8 * 1024;
 
+/// Hard caps for structured user-defined error details (`ErrorCode::UserError` and
+/// structured value errors). Payloads violating these limits are rejected rather than
+/// silently truncated so machine-readable error classes and parameters remain exact.
+pub const MAX_USER_ERROR_CLASS_BYTES: usize = 128;
+pub const MAX_USER_ERROR_SQLSTATE_BYTES: usize = 16;
+pub const MAX_USER_ERROR_EXCEPTION_KIND_BYTES: usize = 64;
+pub const MAX_USER_ERROR_PARAMETERS: usize = 32;
+pub const MAX_USER_ERROR_PARAMETERS_BYTES: usize = 4096;
+
+/// Structured user/engine error metadata (e.g. Spark error class, SQLSTATE, exception kind,
+/// and named parameters) carried losslessly across UDF, execution, RPC, and HTTP boundaries.
+#[derive(Debug, Clone, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct UserErrorDetail {
+    pub error_class: String,
+    pub sqlstate: Option<String>,
+    pub exception_kind: Option<String>,
+    pub parameters: Vec<(String, String)>,
+}
+
+impl UserErrorDetail {
+    pub fn new(error_class: impl Into<String>) -> Self {
+        Self {
+            error_class: error_class.into(),
+            sqlstate: None,
+            exception_kind: None,
+            parameters: Vec::new(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.error_class.len() > MAX_USER_ERROR_CLASS_BYTES {
+            return Err("user_error.error_class exceeds 128 bytes");
+        }
+        if let Some(sqlstate) = &self.sqlstate
+            && sqlstate.len() > MAX_USER_ERROR_SQLSTATE_BYTES
+        {
+            return Err("user_error.sqlstate exceeds 16 bytes");
+        }
+        if let Some(kind) = &self.exception_kind
+            && kind.len() > MAX_USER_ERROR_EXCEPTION_KIND_BYTES
+        {
+            return Err("user_error.exception_kind exceeds 64 bytes");
+        }
+        if self.parameters.len() > MAX_USER_ERROR_PARAMETERS {
+            return Err("user_error.parameters exceeds 32 entries");
+        }
+        let mut total_param_bytes = 0usize;
+        for (k, v) in &self.parameters {
+            total_param_bytes = total_param_bytes
+                .saturating_add(k.len())
+                .saturating_add(v.len());
+            if total_param_bytes > MAX_USER_ERROR_PARAMETERS_BYTES {
+                return Err("user_error.parameters exceeds 4096 bytes");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn estimated_bytes(&self) -> usize {
+        let param_bytes: usize = self
+            .parameters
+            .iter()
+            .map(|(k, v)| k.len() + v.len() + 8)
+            .sum();
+        self.error_class.len()
+            + self.sqlstate.as_ref().map_or(0, String::len)
+            + self.exception_kind.as_ref().map_or(0, String::len)
+            + param_bytes
+            + 32
+    }
+}
+
 /// One frame in a structured error cause chain, carrying repo-relative source location.
 #[derive(Debug, Clone, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct ErrorFrame {
@@ -122,6 +194,7 @@ pub struct ErrorReport {
     pub message: String,
     pub context: ErrorContext,
     pub causes: Vec<ErrorFrame>,
+    pub user_error: Option<UserErrorDetail>,
     pub truncated: bool,
 }
 
@@ -134,12 +207,18 @@ impl ErrorReport {
             message: truncate_utf8(&message.into(), MAX_ERROR_FRAME_MESSAGE_BYTES * 4),
             context: ErrorContext::default(),
             causes: Vec::new(),
+            user_error: None,
             truncated: false,
         }
     }
 
     pub fn with_context(mut self, context: ErrorContext) -> Self {
         self.context.merge_missing(&context);
+        self
+    }
+
+    pub fn with_user_error(mut self, detail: UserErrorDetail) -> Self {
+        self.user_error = Some(detail);
         self
     }
 
@@ -199,6 +278,14 @@ impl ErrorReport {
                 }
             }
         }
+        if let Some(detail) = &self.user_error
+            && detail.validate().is_err()
+        {
+            // Never silently truncate structured user_error fields; drop an invalid detail
+            // so wire bounds remain strictly enforced.
+            self.user_error = None;
+            self.truncated = true;
+        }
         while self.estimated_bytes() > MAX_ERROR_REPORT_BYTES && !self.causes.is_empty() {
             self.causes.pop();
             self.truncated = true;
@@ -219,7 +306,11 @@ impl ErrorReport {
             .iter()
             .map(|c| c.message.len() + c.location.as_ref().map_or(0, String::len) + 16)
             .sum();
-        self.message.len() + ctx_bytes + causes_bytes + 32
+        let user_error_bytes = self
+            .user_error
+            .as_ref()
+            .map_or(0, UserErrorDetail::estimated_bytes);
+        self.message.len() + ctx_bytes + causes_bytes + user_error_bytes + 32
     }
 
     /// Compact single-line origin tag for CLI/log headers, e.g. `stage=2, attempt=1, worker=w0`.
@@ -340,7 +431,30 @@ impl ErrorReport {
             }
             out.push('}');
         }
-        out.push_str("],\"truncated\":");
+        out.push_str("]");
+        if let Some(detail) = &bounded.user_error {
+            out.push_str(",\"user_error\":{\"error_class\":");
+            push_json_str(&mut out, &detail.error_class);
+            if let Some(sqlstate) = &detail.sqlstate {
+                out.push_str(",\"sqlstate\":");
+                push_json_str(&mut out, sqlstate);
+            }
+            if let Some(kind) = &detail.exception_kind {
+                out.push_str(",\"exception_kind\":");
+                push_json_str(&mut out, kind);
+            }
+            out.push_str(",\"parameters\":{");
+            for (idx, (k, v)) in detail.parameters.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                push_json_str(&mut out, k);
+                out.push(':');
+                push_json_str(&mut out, v);
+            }
+            out.push_str("}}");
+        }
+        out.push_str(",\"truncated\":");
         out.push_str(if bounded.truncated { "true" } else { "false" });
         out.push('}');
         out
@@ -495,6 +609,8 @@ define_error_codes! {
     InvalidRequest      = 18 => ("invalid_request",       User,      400),
     Conflict            = 19 => ("conflict",              User,      409),
     CommitUnknown       = 20 => ("commit_unknown",        Storage,   500),
+    NotSupported        = 21 => ("not_supported",         User,      400),
+    UserError           = 22 => ("user_error",            User,      400),
 }
 
 impl fmt::Display for ErrorCode {

@@ -180,7 +180,7 @@ fn is_bounded_decimal_sum_scale(expr: &Expr, input: &LogicalPlan) -> bool {
                 && matches!(
                     agg,
                     Expr::Aggregate {
-                        func: AggFunc::Sum,
+                        func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum),
                         args,
                         ..
                     } if matches!(
@@ -293,7 +293,7 @@ fn subquery_node_is_infallible(plan: &LogicalPlan, cte_ok: impl Fn(u64, &Schema)
                         || matches!(
                             e,
                             Expr::Aggregate {
-                                func: AggFunc::Avg,
+                                func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Avg),
                                 args,
                                 filter,
                                 order_by,

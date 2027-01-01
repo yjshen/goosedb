@@ -53,7 +53,7 @@ fn try_merge_projects(
     inner_schema: &Schema,
     base_schema: &Schema,
 ) -> Option<Vec<Expr>> {
-    if inner_exprs.len() != inner_schema.len() {
+    if inner_exprs.len() != inner_schema.len() || inner_exprs.iter().any(Expr::contains_external) {
         return None;
     }
     // Count references from outer expressions into inner_schema; bail if any subquery or
@@ -345,9 +345,9 @@ fn sort_may_be_covered_or_redundant(
             !matches!(
                 agg,
                 Expr::Aggregate {
-                    func: goose_ir::AggFunc::Count
-                        | goose_ir::AggFunc::Min
-                        | goose_ir::AggFunc::Max,
+                    func: goose_ir::AggregateFunctionRef::Builtin(
+                        goose_ir::AggFunc::Count | goose_ir::AggFunc::Min | goose_ir::AggFunc::Max
+                    ),
                     ..
                 }
             )

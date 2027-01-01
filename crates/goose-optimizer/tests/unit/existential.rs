@@ -185,11 +185,11 @@ fn rewrites_grouped_unprojected_inner_join_to_left_semi() {
         group_exprs: vec![col("i_item_id")],
         grouping_sets: vec![],
         aggr_exprs: vec![Expr::Aggregate {
-            func: goose_ir::AggFunc::Count,
+            func: goose_ir::AggregateFunctionRef::Builtin(goose_ir::AggFunc::Count),
             args: vec![col("i_item_id")],
             distinct: false,
             filter: None,
-            order_by: vec![],
+            order_by: Box::default(),
             data_type: DataType::Int64,
             ignore_nulls: false,
             limit: None,

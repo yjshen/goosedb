@@ -81,7 +81,7 @@ fn unary(op: UnaryOp, expr: UntypedExpr) -> UntypedExpr {
 
 fn aggregate(func: AggFunc, args: Vec<UntypedExpr>) -> UntypedExpr {
     UntypedExpr::Aggregate {
-        func,
+        func: func.into(),
         args,
         order_by: Vec::new(),
         distinct: false,
@@ -581,14 +581,14 @@ fn aggregates_windows_and_functions_validate_arguments() {
     ] {
         let checked = check(aggregate(AggFunc::StddevSamp, vec![col(column)])).unwrap();
         assert!(
-            matches!(checked, Expr::Aggregate { func: f, .. } if f == func),
+            matches!(checked, Expr::Aggregate { func: ref f, .. } if *f == func),
             "{column}"
         );
     }
 
     let with = |distinct, filter: Option<UntypedExpr>, order_by: Vec<UntypedSortExpr>| {
         UntypedExpr::Aggregate {
-            func: AggFunc::VarPop,
+            func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::VarPop),
             args: vec![col("f64")],
             order_by,
             distinct,
@@ -1008,7 +1008,7 @@ fn type_check_covers_try_windows_aggregates_subqueries_and_spans() {
     assert!(validate_try_operand(&UntypedExpr::Literal(ScalarValue::Int64(1))).is_ok());
     for forbidden in [
         UntypedExpr::Aggregate {
-            func: AggFunc::Count,
+            func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Count),
             args: vec![],
             order_by: vec![],
             distinct: false,
@@ -1176,7 +1176,7 @@ fn type_check_covers_try_windows_aggregates_subqueries_and_spans() {
     // ORDER BY validation
     let valid_pct = type_check(
         UntypedExpr::Aggregate {
-            func: AggFunc::PercentileCont,
+            func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::PercentileCont),
             args: vec![col("f64"), UntypedExpr::Literal(ScalarValue::Float64(0.5))],
             order_by: vec![],
             distinct: false,
@@ -1191,7 +1191,7 @@ fn type_check_covers_try_windows_aggregates_subqueries_and_spans() {
 
     let valid_disc = type_check(
         UntypedExpr::Aggregate {
-            func: AggFunc::PercentileDisc,
+            func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::PercentileDisc),
             args: vec![col("f64"), UntypedExpr::Literal(ScalarValue::Float64(0.5))],
             order_by: vec![UntypedSortExpr {
                 expr: col("f64"),
@@ -1217,7 +1217,7 @@ fn type_check_covers_try_windows_aggregates_subqueries_and_spans() {
         assert_eq!(
             type_check(
                 UntypedExpr::Aggregate {
-                    func: AggFunc::PercentileCont,
+                    func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::PercentileCont),
                     args: vec![col("f64"), bad_q],
                     order_by: vec![],
                     distinct: false,
@@ -1235,7 +1235,7 @@ fn type_check_covers_try_windows_aggregates_subqueries_and_spans() {
     assert_eq!(
         type_check(
             UntypedExpr::Aggregate {
-                func: AggFunc::PercentileDisc,
+                func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::PercentileDisc),
                 args: vec![col("f64"), UntypedExpr::Literal(ScalarValue::Float64(0.5))],
                 order_by: vec![],
                 distinct: false,
@@ -1254,7 +1254,7 @@ fn type_check_covers_try_windows_aggregates_subqueries_and_spans() {
     assert!(
         type_check(
             UntypedExpr::Aggregate {
-                func: AggFunc::ApproxCountDistinct,
+                func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::ApproxCountDistinct),
                 args: vec![col("i64"), UntypedExpr::Literal(ScalarValue::Float64(0.05)),],
                 order_by: vec![],
                 distinct: false,
@@ -1274,7 +1274,7 @@ fn type_check_covers_try_windows_aggregates_subqueries_and_spans() {
         assert_eq!(
             type_check(
                 UntypedExpr::Aggregate {
-                    func: AggFunc::ApproxCountDistinct,
+                    func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::ApproxCountDistinct),
                     args: vec![col("i64"), bad_err],
                     order_by: vec![],
                     distinct: false,

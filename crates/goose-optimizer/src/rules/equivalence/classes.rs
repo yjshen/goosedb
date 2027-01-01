@@ -604,41 +604,40 @@ pub(crate) fn constraints(plan: &LogicalPlan, key: usize) -> Vec<Expr> {
             ) {
                 return out;
             }
-            let expr =
-                exprs.get(key).or_else(|| {
-                    let LogicalPlan::Aggregate {
-                        group_exprs,
-                        grouping_sets,
-                        aggr_exprs,
-                        default_groups,
-                        ..
-                    } = plan
-                    else {
-                        return None;
-                    };
-                    if !default_groups.is_empty()
-                        || !grouping_sets.is_empty()
-                        || group_exprs.is_empty()
-                    {
-                        return None;
-                    }
-                    let Expr::Aggregate {
-                        func:
+            let expr = exprs.get(key).or_else(|| {
+                let LogicalPlan::Aggregate {
+                    group_exprs,
+                    grouping_sets,
+                    aggr_exprs,
+                    default_groups,
+                    ..
+                } = plan
+                else {
+                    return None;
+                };
+                if !default_groups.is_empty() || !grouping_sets.is_empty() || group_exprs.is_empty()
+                {
+                    return None;
+                }
+                let Expr::Aggregate {
+                    func:
+                        goose_ir::AggregateFunctionRef::Builtin(
                             goose_ir::AggFunc::Min
                             | goose_ir::AggFunc::Max
                             | goose_ir::AggFunc::AnyValue,
-                        args,
-                        filter: None,
-                        ..
-                    } = aggr_exprs.get(key.checked_sub(group_exprs.len())?)?
-                    else {
-                        return None;
-                    };
-                    match args.as_slice() {
-                        [arg] => Some(arg),
-                        _ => None,
-                    }
-                });
+                        ),
+                    args,
+                    filter: None,
+                    ..
+                } = aggr_exprs.get(key.checked_sub(group_exprs.len())?)?
+                else {
+                    return None;
+                };
+                match args.as_slice() {
+                    [arg] => Some(arg),
+                    _ => None,
+                }
+            });
             if let Some(expr) = expr
                 && let Some(target) = resolved_col_ref(schema, key)
             {

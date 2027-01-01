@@ -620,7 +620,9 @@ impl DependentJoin {
                             matches!(
                                 a,
                                 Expr::Aggregate {
-                                    func: AggFunc::Count | AggFunc::ApproxCountDistinct,
+                                    func: goose_ir::AggregateFunctionRef::Builtin(
+                                        AggFunc::Count | AggFunc::ApproxCountDistinct
+                                    ),
                                     ..
                                 }
                             )

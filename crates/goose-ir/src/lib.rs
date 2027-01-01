@@ -105,6 +105,7 @@ pub use error::ErrorContext;
 pub use error::ErrorFrame;
 pub use error::ErrorReport;
 pub use error::IrError;
+pub use error::UserErrorDetail;
 pub use expr::AggFunc;
 pub use expr::BinaryOp;
 pub use expr::Expr;
@@ -139,6 +140,10 @@ pub use expr::split_conjunction_ref;
 pub use expr::sum;
 pub use expr::try_cast;
 pub use expr::unary;
+pub use expr::{
+    AggregateFunctionRef, ExternalAggregateRef, ExternalScalarRef, FunctionId, NullHandling,
+    StateField,
+};
 pub use plan::AsofJoinSpec;
 pub use plan::AsofJoinType;
 pub use plan::AsofMatchOp;

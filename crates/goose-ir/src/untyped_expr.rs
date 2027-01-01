@@ -16,7 +16,7 @@
 
 use stacksafe::stacksafe;
 
-use crate::expr::AggFunc;
+use crate::expr::AggregateFunctionRef;
 use crate::expr::BinaryOp;
 use crate::expr::Expr;
 use crate::expr::ScalarFunc;
@@ -107,7 +107,7 @@ pub enum UntypedExpr {
     },
     Try(Box<UntypedExpr>),
     Aggregate {
-        func: AggFunc,
+        func: AggregateFunctionRef,
         args: Vec<UntypedExpr>,
         order_by: Vec<UntypedSortExpr>,
         distinct: bool,
@@ -117,6 +117,14 @@ pub enum UntypedExpr {
     },
     ScalarFunction {
         func: ScalarFunc,
+        args: Vec<UntypedExpr>,
+    },
+    ExternalScalar {
+        id: crate::FunctionId,
+        args: Vec<UntypedExpr>,
+    },
+    BoundExternal {
+        descriptor: Box<crate::ExternalScalarRef>,
         args: Vec<UntypedExpr>,
     },
     Case {
@@ -173,8 +181,8 @@ impl Drop for UntypedExpr {
     }
 }
 
-crate::expr::impl_ir_clone!(UntypedExpr; Located, JsonCast);
-crate::expr::impl_expr_walk!(UntypedExpr; Located, JsonCast);
+crate::expr::impl_ir_clone!(UntypedExpr, id; Located, JsonCast, BoundExternal);
+crate::expr::impl_expr_walk!(UntypedExpr; Located, JsonCast, BoundExternal);
 
 impl From<SortExpr> for UntypedSortExpr {
     fn from(s: SortExpr) -> Self {
@@ -278,7 +286,7 @@ impl From<Expr> for UntypedExpr {
                 filter,
                 ..
             } => UntypedExpr::Aggregate {
-                func: *func,
+                func: func.clone(),
                 args: std::mem::take(args)
                     .into_iter()
                     .map(UntypedExpr::from)
@@ -294,8 +302,12 @@ impl From<Expr> for UntypedExpr {
                     .collect(),
                 distinct: *distinct,
                 ignore_nulls: *ignore_nulls,
-                limit: *limit,
+                limit: limit.map(std::num::NonZeroU64::get),
                 filter: filter.take().map(|e| Box::new(UntypedExpr::from(*e))),
+            },
+            Expr::ExternalScalar { udf, args } => UntypedExpr::BoundExternal {
+                descriptor: udf.clone(),
+                args: std::mem::take(args).into_iter().map(Self::from).collect(),
             },
             Expr::ScalarFunction { func, args, .. } => UntypedExpr::ScalarFunction {
                 func: *func,

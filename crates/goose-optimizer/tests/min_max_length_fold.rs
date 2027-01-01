@@ -146,9 +146,9 @@ fn len_expr(func: ScalarFunc, field: &Field) -> Expr {
 
 fn agg_expr(func: AggFunc, arg: Expr, data_type: DataType) -> Expr {
     Expr::Aggregate {
-        func,
+        func: goose_ir::AggregateFunctionRef::Builtin(func),
         args: vec![arg],
-        order_by: Vec::new(),
+        order_by: Vec::new().into(),
         distinct: false,
         ignore_nulls: false,
         limit: None,
@@ -159,9 +159,9 @@ fn agg_expr(func: AggFunc, arg: Expr, data_type: DataType) -> Expr {
 
 fn count_star() -> Expr {
     Expr::Aggregate {
-        func: AggFunc::Count,
+        func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Count),
         args: Vec::new(),
-        order_by: Vec::new(),
+        order_by: Vec::new().into(),
         distinct: false,
         ignore_nulls: false,
         limit: None,
@@ -177,7 +177,7 @@ fn ungrouped_agg(input: LogicalPlan, aggs: Vec<(&str, Expr)>) -> LogicalPlan {
             let nullable = !matches!(
                 e,
                 Expr::Aggregate {
-                    func: AggFunc::Count,
+                    func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Count),
                     ..
                 }
             );

@@ -87,11 +87,11 @@ fn fallible_producers_require_direct_key_and_slot_agreement() {
         group_exprs: vec![col("k")],
         grouping_sets: vec![],
         aggr_exprs: vec![Expr::Aggregate {
-            func: goose_ir::AggFunc::Sum,
+            func: goose_ir::AggregateFunctionRef::Builtin(goose_ir::AggFunc::Sum),
             args: vec![col("s")],
             distinct: false,
             filter: None,
-            order_by: vec![],
+            order_by: Box::default(),
             data_type: DataType::Int64,
             ignore_nulls: false,
             limit: None,

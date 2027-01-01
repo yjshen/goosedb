@@ -178,11 +178,13 @@ impl Verifier<'_> {
                 let nullable = |e: &Expr| match e {
                     Expr::Aggregate {
                         func:
-                            AggFunc::Sum
-                            | AggFunc::Min
-                            | AggFunc::Max
-                            | AggFunc::Avg
-                            | AggFunc::AnyValue,
+                            crate::AggregateFunctionRef::Builtin(
+                                AggFunc::Sum
+                                | AggFunc::Min
+                                | AggFunc::Max
+                                | AggFunc::Avg
+                                | AggFunc::AnyValue,
+                            ),
                         args,
                         filter: None,
                         ..

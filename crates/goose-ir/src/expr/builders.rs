@@ -178,9 +178,9 @@ pub fn try_cast(expr: Expr, data_type: DataType) -> Expr {
 
 fn agg_expr(func: AggFunc, args: Vec<Expr>, distinct: bool, data_type: DataType) -> Expr {
     Expr::Aggregate {
-        func,
+        func: func.into(),
         args,
-        order_by: Vec::new(),
+        order_by: Box::default(),
         distinct,
         ignore_nulls: false,
         limit: None,

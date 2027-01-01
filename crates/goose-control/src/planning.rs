@@ -465,10 +465,15 @@ impl ControlPlane {
         table: &str,
     ) -> exn::Result<Option<goose_ir::Schema>, ControlError> {
         let _context = self.global.enter();
-        let _gate = self.catalog_update.read();
-        self.sync_adhoc_epoch()?;
-        let state = self.snapshot_for_binding(None);
-        self.check_table_location(&state, table, crate::TableAccess::Select)?;
+        let control = if self.overlay {
+            self.clone()
+        } else {
+            self.session_overlay()
+        };
+        let _gate = control.catalog_update.read();
+        control.sync_adhoc_epoch()?;
+        let state = control.snapshot_for_binding(None);
+        control.check_table_location(&state, table, crate::TableAccess::Select)?;
         state
             .session
             .describe_table_schema(table)
@@ -482,13 +487,19 @@ impl ControlPlane {
         scan: &goose_plan::ScanBinding,
     ) -> exn::Result<Option<goose_ir::Schema>, ControlError> {
         let _context = self.global.enter();
-        let _gate = self.catalog_update.read();
-        self.sync_adhoc_epoch()?;
-        let mut state = self.snapshot_for_binding(None);
-        self.authorize_scan_binding(&state, scan)?;
+        let control = if self.overlay {
+            self.clone()
+        } else {
+            self.session_overlay()
+        };
+        let _gate = control.catalog_update.read();
+        control.sync_adhoc_epoch()?;
+        let mut state = control.snapshot_for_binding(None);
+        control.authorize_scan_binding(&state, scan)?;
         let mut pins = Vec::new();
-        let mut resolve_upload =
-            |scan_id: u32, upload_id: &str| self.resolve_upload_scan(scan_id, upload_id, &mut pins);
+        let mut resolve_upload = |scan_id: u32, upload_id: &str| {
+            control.resolve_upload_scan(scan_id, upload_id, &mut pins)
+        };
         state
             .session
             .describe_scan_schema_with_upload_resolver(scan, Some(&mut resolve_upload))

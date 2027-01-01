@@ -58,6 +58,10 @@ pub struct ExprId(pub u32);
 pub struct PlanOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ansi_mode: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statement_timestamp_micros: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_timezone: Option<String>,
 }
 
 /// Top-level versioned logical plan payload exchanged over embedded and HTTP boundaries.
@@ -383,6 +387,7 @@ pub enum PlanLiteral {
     Binary(#[serde(with = "bytes_serde")] Vec<u8>),
     Date32(i32),
     TimestampMicros(i64),
+    Variant(String),
 }
 
 /// Binary operator wire enum mapped exhaustively to [`goose_ir::BinaryOp`].
@@ -545,6 +550,12 @@ pub enum PlanNode {
         input: NodeId,
         exprs: Vec<PlanSortExpr>,
     },
+    RowNumber {
+        input: NodeId,
+        #[serde(default)]
+        order_by: Vec<PlanSortExpr>,
+        alias: String,
+    },
 
     Union {
         inputs: Vec<NodeId>,
@@ -635,6 +646,8 @@ fn default_range_step() -> i64 {
 pub enum ScanBinding {
     CatalogTable {
         name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot_id: Option<i64>,
     },
     Range {
         start: i64,
@@ -653,6 +666,9 @@ pub enum ScanBinding {
     InlineArrow {
         #[serde(with = "bytes_serde")]
         arrow_ipc: Vec<u8>,
+    },
+    UploadRef {
+        upload_id: String,
     },
 }
 

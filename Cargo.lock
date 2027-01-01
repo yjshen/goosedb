@@ -1511,6 +1511,9 @@ dependencies = [
 name = "goose-control"
 version = "0.1.0"
 dependencies = [
+ "arrow-array",
+ "arrow-ipc",
+ "arrow-schema",
  "asyncband 0.8.0",
  "blake3",
  "bytes",
@@ -1542,6 +1545,9 @@ dependencies = [
 name = "goose-dataframe"
 version = "0.1.0"
 dependencies = [
+ "arrow-array",
+ "arrow-ipc",
+ "arrow-schema",
  "exn",
  "fastant",
  "goose-dataframe",

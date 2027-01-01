@@ -48,6 +48,8 @@ mod workspace_tools;
 mod entry;
 pub use entry::main;
 pub use entry::main_with_udfs;
+pub use entry::run_cli_from_with_udf_registry;
+pub use entry::run_cli_with_udf_registry;
 
 /// Integration test utilities.
 #[cfg(feature = "test-utils")]

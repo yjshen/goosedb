@@ -48,6 +48,7 @@ mod unit {
     mod serve_worker_ops_flags;
     mod sql;
     mod tui;
+    mod udf_registry_wiring;
     mod worker;
     mod workspace;
     mod workspace_edits;

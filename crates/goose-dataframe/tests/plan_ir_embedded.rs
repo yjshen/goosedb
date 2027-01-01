@@ -2352,3 +2352,275 @@ fn embedded_plan_joins_nullability_and_external_residual() {
     };
     assert_eq!(vol_err.code, ErrorCode::NotSupported);
 }
+
+#[test]
+fn embedded_plan_inline_arrow_list_row_number_distinct_clock_upload_ref_and_iceberg_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let db =
+        Database::open(":memory:", DatabaseOptions::new().with_allow_local_paths(true)).unwrap();
+    let session = db.session(Default::default()).unwrap();
+    let exec_rows = |plan: &PlanEnvelope| {
+        let mut stream = session.execute_plan(plan).unwrap();
+        collect_all_rows(&mut stream)
+    };
+
+    // 1. InlineArrow with Arrow List<Int64> decodes to DataType::Variant cleanly.
+    let list_field = Arc::new(arrow_schema::Field::new(
+        "item",
+        arrow_schema::DataType::Int64,
+        true,
+    ));
+    let arrow_schema = Arc::new(arrow_schema::Schema::new(vec![
+        arrow_schema::Field::new("id", arrow_schema::DataType::Int64, false),
+        arrow_schema::Field::new(
+            "tags",
+            arrow_schema::DataType::List(list_field),
+            true,
+        ),
+    ]));
+    let mut list_builder =
+        arrow_array::builder::ListBuilder::new(arrow_array::builder::Int64Builder::new());
+    list_builder.values().append_value(10);
+    list_builder.values().append_value(20);
+    list_builder.append(true);
+    list_builder.append_null();
+    let rb = arrow_array::RecordBatch::try_new(
+        Arc::clone(&arrow_schema),
+        vec![
+            Arc::new(arrow_array::Int64Array::from(vec![1_i64, 2_i64])),
+            Arc::new(list_builder.finish()),
+        ],
+    )
+    .unwrap();
+    let mut ipc_buf = Vec::new();
+    {
+        let mut writer = arrow_ipc::writer::StreamWriter::try_new(&mut ipc_buf, &arrow_schema)
+            .unwrap();
+        writer.write(&rb).unwrap();
+        writer.finish().unwrap();
+    }
+    let list_plan = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(0),
+        nodes: vec![PlanNode::TableScan {
+            scan_id: 0,
+            projection: None,
+            expected_schema: Some(vec![
+                ExpectedField {
+                    name: "id".into(),
+                    data_type: PlanType::Int64,
+                    nullable: false,
+                },
+                ExpectedField {
+                    name: "tags".into(),
+                    data_type: PlanType::Variant,
+                    nullable: true,
+                },
+            ]),
+        }],
+        exprs: vec![],
+        scans: vec![ScanBinding::InlineArrow { arrow_ipc: ipc_buf }],
+        options: PlanOptions::default(),
+    };
+    let rows = exec_rows(&list_plan);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0][0], ScalarValue::Int64(1));
+    assert_eq!(
+        rows[0][1],
+        ScalarValue::Variant(goose_ir::variant::parse_json("[10,20]").unwrap())
+    );
+    assert_eq!(rows[1][0], ScalarValue::Int64(2));
+    assert!(rows[1][1].is_null());
+
+    // 2. ScanBinding::UploadRef returns clean NotSupported in embedded mode.
+    let upload_plan = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(0),
+        nodes: vec![PlanNode::TableScan {
+            scan_id: 0,
+            projection: None,
+            expected_schema: None,
+        }],
+        exprs: vec![],
+        scans: vec![ScanBinding::UploadRef {
+            upload_id: "upl_1".into(),
+        }],
+        options: PlanOptions::default(),
+    };
+    let upload_err = match session.execute_plan(&upload_plan) {
+        Err(e) => e,
+        Ok(_) => panic!("expected UploadRef to fail in embedded mode"),
+    };
+    assert_eq!(upload_err.code, ErrorCode::NotSupported);
+
+    // 3. PlanNode::RowNumber executes deterministically with ordering.
+    let rn_plan = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(2),
+        nodes: vec![
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "v".into(),
+                    data_type: PlanType::Int64,
+                    nullable: false,
+                }],
+                rows: vec![
+                    vec![PlanLiteral::Int64(30)],
+                    vec![PlanLiteral::Int64(10)],
+                    vec![PlanLiteral::Int64(20)],
+                ],
+            },
+            PlanNode::RowNumber {
+                input: NodeId(0),
+                order_by: vec![PlanSortExpr {
+                    expr: ExprId(0),
+                    asc: true,
+                    nulls_first: false,
+                }],
+                alias: "rn".into(),
+            },
+            PlanNode::Sort {
+                input: NodeId(1),
+                exprs: vec![PlanSortExpr {
+                    expr: ExprId(1),
+                    asc: true,
+                    nulls_first: false,
+                }],
+            },
+        ],
+        exprs: vec![ExprNode::Column { index: 0 }, ExprNode::Column { index: 1 }],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    assert_eq!(
+        exec_rows(&rn_plan),
+        vec![
+            vec![ScalarValue::Int64(10), ScalarValue::Int64(1)],
+            vec![ScalarValue::Int64(20), ScalarValue::Int64(2)],
+            vec![ScalarValue::Int64(30), ScalarValue::Int64(3)],
+        ]
+    );
+
+    // 4. Builtin COUNT(DISTINCT), SUM(DISTINCT), AVG(DISTINCT) execute cleanly.
+    let distinct_plan = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(1),
+        nodes: vec![
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "x".into(),
+                    data_type: PlanType::Int64,
+                    nullable: true,
+                }],
+                rows: vec![
+                    vec![PlanLiteral::Int64(10)],
+                    vec![PlanLiteral::Int64(10)],
+                    vec![PlanLiteral::Int64(20)],
+                    vec![PlanLiteral::Null(PlanType::Int64)],
+                ],
+            },
+            PlanNode::Aggregate {
+                input: NodeId(0),
+                group_exprs: vec![],
+                aggr_exprs: vec![
+                    PlanAggExpr::Builtin {
+                        func: "count".into(),
+                        args: vec![ExprId(0)],
+                        distinct: true,
+                        filter: None,
+                        ignore_nulls: false,
+                        alias: "cd".into(),
+                    },
+                    PlanAggExpr::Builtin {
+                        func: "sum".into(),
+                        args: vec![ExprId(1)],
+                        distinct: true,
+                        filter: None,
+                        ignore_nulls: false,
+                        alias: "sd".into(),
+                    },
+                    PlanAggExpr::Builtin {
+                        func: "avg".into(),
+                        args: vec![ExprId(2)],
+                        distinct: true,
+                        filter: None,
+                        ignore_nulls: false,
+                        alias: "ad".into(),
+                    },
+                ],
+                grouping_sets: vec![],
+                default_groups: vec![],
+            },
+        ],
+        exprs: vec![
+            ExprNode::Column { index: 0 },
+            ExprNode::Column { index: 0 },
+            ExprNode::Column { index: 0 },
+        ],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    assert_eq!(
+        exec_rows(&distinct_plan),
+        vec![vec![
+            ScalarValue::Int64(2),
+            ScalarValue::Int64(30),
+            ScalarValue::Float64(15.0),
+        ]]
+    );
+
+    // 5. Named Iceberg CatalogTable with snapshot_id time-travel.
+    let wh_dir = dir.path().join("wh");
+    std::fs::create_dir_all(&wh_dir).unwrap();
+    let wh_db = Database::open(
+        wh_dir.to_string_lossy().as_ref(),
+        DatabaseOptions::new().with_allow_local_paths(true),
+    )
+    .unwrap();
+    let wh_session = wh_db.session(Default::default()).unwrap();
+    for sql in [
+        "CREATE TABLE ice_named (id BIGINT)",
+        "INSERT INTO ice_named VALUES (1)",
+        "INSERT INTO ice_named VALUES (2)",
+    ] {
+        let mut s = wh_session.query(sql, &[]).unwrap();
+        while s.next_batch().unwrap().is_some() {}
+    }
+    let mut snap_stream = wh_session
+        .query(
+            "SELECT snapshot_id FROM iceberg_snapshots('ice_named') ORDER BY committed_at ASC",
+            &[],
+        )
+        .unwrap();
+    let mut snap_ids = Vec::new();
+    while let Some(b) = snap_stream.next_batch().unwrap() {
+        let b = b.into_compact();
+        for r in 0..b.num_rows {
+            if let ScalarValue::Int64(id) = b.columns[0].get_scalar(r) {
+                snap_ids.push(id);
+            }
+        }
+    }
+    assert_eq!(snap_ids.len(), 2);
+
+    let tt_plan = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(0),
+        nodes: vec![PlanNode::TableScan {
+            scan_id: 0,
+            projection: None,
+            expected_schema: None,
+        }],
+        exprs: vec![],
+        scans: vec![ScanBinding::CatalogTable {
+            name: "ice_named".into(),
+            snapshot_id: Some(snap_ids[0]),
+        }],
+        options: PlanOptions::default(),
+    };
+    let mut tt_stream = wh_session.execute_plan(&tt_plan).unwrap();
+    assert_eq!(
+        collect_all_rows(&mut tt_stream),
+        vec![vec![ScalarValue::Int64(1)]]
+    );
+}

@@ -57,6 +57,9 @@ tokio = { workspace = true }
 libc = { workspace = true }
 
 [dev-dependencies]
+arrow-array = { workspace = true }
+arrow-ipc = { workspace = true }
+arrow-schema = { workspace = true }
 goose-control = { workspace = true, features = ["test-utils"] }
 goose-dataframe = { workspace = true }
 goose-exec = { workspace = true, features = ["test-utils"] }

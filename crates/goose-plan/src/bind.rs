@@ -35,6 +35,8 @@ use goose_ir::Schema;
 use goose_ir::SortExpr;
 use goose_ir::TableScanSpec;
 use goose_ir::UntypedExpr;
+use goose_ir::WindowExpr;
+use goose_ir::WindowFunc;
 use goose_ir::next_column_id;
 use goose_optimizer::verify::Phase;
 use goose_optimizer::verify::verify_plan;
@@ -101,6 +103,18 @@ pub trait PlanBindContext {
 
     /// Startup-loaded external scalar registry used to re-bind `ExternalScalar` calls.
     fn udf_registry(&self) -> &UdfRegistry;
+
+    /// Wall-clock statement timestamp in microseconds since Unix epoch, consulted lazily when
+    /// binding `CURRENT_TIMESTAMP`, `NOW`, or `CURRENT_DATE` and
+    /// `PlanOptions::statement_timestamp_micros` is unset.
+    fn statement_timestamp_micros(&self) -> Result<i64, PlanBindError> {
+        let dur = goose_ir::GlobalContext::current()
+            .now_system_time()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| PlanBindError::invalid_request("System clock is before Unix epoch"))?;
+        i64::try_from(dur.as_micros())
+            .map_err(|_| PlanBindError::invalid_request("Statement timestamp out of range"))
+    }
 }
 
 /// Validates and binds `envelope` into a host-verified [`LogicalPlan`].
@@ -141,13 +155,25 @@ pub fn bind_plan(
         )));
     }
 
+    if let Some(tz) = envelope.options.session_timezone.as_deref() {
+        goose_function::temporal::validate_time_zone(tz)
+            .map_err(|e| PlanBindError::new(e.code, e.message.clone()))?;
+    }
+
     let root_idx = node_index(envelope.root, envelope.nodes.len())?;
     let topo = plan_postorder(&envelope.nodes, root_idx)?;
 
     // Resolve each referenced scan binding at most once.
     let mut resolved_scans: Vec<Option<(String, Schema)>> = vec![None; envelope.scans.len()];
     let mut bound_nodes: Vec<Option<LogicalPlan>> = vec![None; envelope.nodes.len()];
-    let mut expr_scratch = ExprScratch::new(envelope.exprs.len());
+    let mut expr_scratch = ExprScratch::new(
+        envelope.exprs.len(),
+        StatementClock {
+            explicit_micros: envelope.options.statement_timestamp_micros,
+            cached_micros: None,
+            session_timezone: envelope.options.session_timezone.as_deref(),
+        },
+    );
 
     for node_idx in topo {
         let plan = match &envelope.nodes[node_idx] {
@@ -187,7 +213,7 @@ pub fn bind_plan(
                     &envelope.exprs,
                     *predicate,
                     &input_schema,
-                    ctx.udf_registry(),
+                    ctx,
                     &mut expr_scratch,
                 )?;
                 match pred.get_type() {
@@ -221,7 +247,7 @@ pub fn bind_plan(
                         &envelope.exprs,
                         item.expr,
                         &input_schema,
-                        ctx.udf_registry(),
+                        ctx,
                         &mut expr_scratch,
                     )?;
                     let data_type = typed.get_type();
@@ -252,7 +278,7 @@ pub fn bind_plan(
                     grouping_sets,
                     default_groups,
                     &envelope.exprs,
-                    ctx.udf_registry(),
+                    ctx,
                     &mut expr_scratch,
                 )?
             }
@@ -270,7 +296,7 @@ pub fn bind_plan(
                     *kind,
                     *condition,
                     &envelope.exprs,
-                    ctx.udf_registry(),
+                    ctx,
                     &mut expr_scratch,
                 )?
             }
@@ -291,7 +317,7 @@ pub fn bind_plan(
                         &envelope.exprs,
                         key.expr,
                         &input_schema,
-                        ctx.udf_registry(),
+                        ctx,
                         &mut expr_scratch,
                     )?;
                     sort_exprs.push(SortExpr::new(typed, key.asc, key.nulls_first));
@@ -299,6 +325,55 @@ pub fn bind_plan(
                 LogicalPlan::Sort {
                     input: Box::new(input_plan),
                     exprs: sort_exprs,
+                }
+            }
+            PlanNode::RowNumber {
+                input,
+                order_by,
+                alias,
+            } => {
+                if alias.is_empty() {
+                    return Err(PlanBindError::invalid_request(
+                        "RowNumber alias must not be empty",
+                    ));
+                }
+                let input_plan = take_bound_node(&mut bound_nodes, *input)?;
+                let input_schema = input_plan.schema();
+                if input_schema.index_of(alias).is_some() {
+                    return Err(PlanBindError::invalid_request(format!(
+                        "RowNumber alias '{alias}' conflicts with existing input column"
+                    )));
+                }
+                let mut sort_exprs = Vec::with_capacity(order_by.len());
+                for key in order_by {
+                    let typed = bind_expr(
+                        &envelope.exprs,
+                        key.expr,
+                        &input_schema,
+                        ctx,
+                        &mut expr_scratch,
+                    )?;
+                    sort_exprs.push(SortExpr::new(typed, key.asc, key.nulls_first));
+                }
+                let rn_field =
+                    Field::new(alias, DataType::Int64, false).with_id(next_column_id());
+                let mut win_schema = input_schema;
+                win_schema.fields.push(rn_field);
+                let window = WindowExpr {
+                    func: WindowFunc::RowNumber,
+                    args: Vec::new(),
+                    partition_by: Vec::new(),
+                    order_by: sort_exprs,
+                    frame: None,
+                    filter: None,
+                    ignore_nulls: false,
+                    data_type: DataType::Int64,
+                };
+                LogicalPlan::Window {
+                    input: Box::new(input_plan),
+                    window_exprs: vec![window],
+                    partition_limit: None,
+                    schema: win_schema,
                 }
             }
             PlanNode::Union { inputs } => {
@@ -421,7 +496,8 @@ fn plan_postorder(nodes: &[PlanNode], root: usize) -> Result<Vec<usize>, PlanBin
             | PlanNode::Project { input, .. }
             | PlanNode::Aggregate { input, .. }
             | PlanNode::Limit { input, .. }
-            | PlanNode::Sort { input, .. } => {
+            | PlanNode::Sort { input, .. }
+            | PlanNode::RowNumber { input, .. } => {
                 push_child(*input)?;
             }
             PlanNode::Join { left, right, .. } => {
@@ -667,8 +743,8 @@ fn bind_join(
     kind: PlanJoinKind,
     condition: Option<ExprId>,
     exprs: &[ExprNode],
-    udf_registry: &UdfRegistry,
-    scratch: &mut ExprScratch,
+    ctx: &dyn PlanBindContext,
+    scratch: &mut ExprScratch<'_>,
 ) -> Result<LogicalPlan, PlanBindError> {
     if kind == PlanJoinKind::Cross && condition.is_some() {
         return Err(PlanBindError::invalid_request(
@@ -682,7 +758,7 @@ fn bind_join(
 
     let bound_condition = condition
         .map(|cond_id| {
-            let pred = bind_expr(exprs, cond_id, &combined_schema, udf_registry, scratch)?;
+            let pred = bind_expr(exprs, cond_id, &combined_schema, ctx, scratch)?;
             match pred.get_type() {
                 DataType::Boolean => Ok(pred),
                 DataType::Null => Ok(goose_function::coerce_to(pred, &DataType::Boolean)),
@@ -717,8 +793,8 @@ fn bind_aggregate(
     grouping_sets: &[PlanGroupingSet],
     default_groups: &[Vec<PlanLiteral>],
     exprs: &[ExprNode],
-    udf_registry: &UdfRegistry,
-    scratch: &mut ExprScratch,
+    ctx: &dyn PlanBindContext,
+    scratch: &mut ExprScratch<'_>,
 ) -> Result<LogicalPlan, PlanBindError> {
     if group_exprs.is_empty() && aggr_exprs.is_empty() {
         return Err(PlanBindError::invalid_request(
@@ -732,10 +808,11 @@ fn bind_aggregate(
         )));
     }
     let input_schema = input_plan.schema();
+    let udf_registry = ctx.udf_registry();
 
     let mut bound_groups = Vec::with_capacity(group_exprs.len());
     for g in group_exprs {
-        let typed = bind_expr(exprs, g.expr, &input_schema, udf_registry, scratch)?;
+        let typed = bind_expr(exprs, g.expr, &input_schema, ctx, scratch)?;
         bound_groups.push(typed);
     }
 
@@ -765,12 +842,12 @@ fn bind_aggregate(
                 })?;
                 let mut bound_args = Vec::with_capacity(args.len());
                 for &arg_id in args {
-                    let arg = bind_expr(exprs, arg_id, &input_schema, udf_registry, scratch)?;
+                    let arg = bind_expr(exprs, arg_id, &input_schema, ctx, scratch)?;
                     bound_args.push(UntypedExpr::from(arg));
                 }
                 let bound_filter = filter
                     .map(|f_id| {
-                        bind_expr(exprs, f_id, &input_schema, udf_registry, scratch)
+                        bind_expr(exprs, f_id, &input_schema, ctx, scratch)
                             .map(|e| Box::new(UntypedExpr::from(e)))
                     })
                     .transpose()?;
@@ -805,20 +882,14 @@ fn bind_aggregate(
                 let id = FunctionId::new(namespace, name, *version);
                 let mut typed_args = Vec::with_capacity(args.len());
                 for &arg_id in args {
-                    typed_args.push(bind_expr(
-                        exprs,
-                        arg_id,
-                        &input_schema,
-                        udf_registry,
-                        scratch,
-                    )?);
+                    typed_args.push(bind_expr(exprs, arg_id, &input_schema, ctx, scratch)?);
                 }
                 let call = udf_registry
                     .bind_agg_payload(&id, &mut typed_args, payload.clone())
                     .map_err(|e| PlanBindError::new(e.code, e.message))?;
                 let bound_filter = filter
                     .map(|f_id| {
-                        bind_expr(exprs, f_id, &input_schema, udf_registry, scratch)
+                        bind_expr(exprs, f_id, &input_schema, ctx, scratch)
                             .map(|e| Box::new(UntypedExpr::from(e)))
                     })
                     .transpose()?;
@@ -966,25 +1037,53 @@ fn literal_to_ir(lit: &PlanLiteral) -> Result<ScalarValue, PlanBindError> {
         PlanLiteral::Binary(v) => Ok(ScalarValue::Binary(v.clone())),
         PlanLiteral::Date32(v) => Ok(ScalarValue::Date32(*v)),
         PlanLiteral::TimestampMicros(v) => Ok(ScalarValue::TimestampMicros(*v)),
+        PlanLiteral::Variant(json) => {
+            let val = goose_ir::variant::parse_json(json).map_err(|e| {
+                PlanBindError::invalid_request(format!("Invalid Variant JSON literal: {e}"))
+            })?;
+            Ok(ScalarValue::Variant(val))
+        }
+    }
+}
+
+struct StatementClock<'a> {
+    explicit_micros: Option<i64>,
+    cached_micros: Option<i64>,
+    session_timezone: Option<&'a str>,
+}
+
+impl StatementClock<'_> {
+    fn resolve_micros(&mut self, ctx: &dyn PlanBindContext) -> Result<i64, PlanBindError> {
+        if let Some(ts) = self.explicit_micros {
+            return Ok(ts);
+        }
+        if let Some(ts) = self.cached_micros {
+            return Ok(ts);
+        }
+        let ts = ctx.statement_timestamp_micros()?;
+        self.cached_micros = Some(ts);
+        Ok(ts)
     }
 }
 
 /// Reusable O(visited) scratch state for binding expressions without per-expression
 /// full-table allocation.
-struct ExprScratch {
+struct ExprScratch<'a> {
     state: Vec<u8>,
     built: Vec<Option<UntypedExpr>>,
     order: Vec<usize>,
     stack: Vec<(usize, bool)>,
+    clock: StatementClock<'a>,
 }
 
-impl ExprScratch {
-    fn new(len: usize) -> Self {
+impl<'a> ExprScratch<'a> {
+    fn new(len: usize, clock: StatementClock<'a>) -> Self {
         Self {
             state: vec![0u8; len],
             built: vec![None; len],
             order: Vec::new(),
             stack: Vec::new(),
+            clock,
         }
     }
 
@@ -1007,12 +1106,12 @@ fn bind_expr(
     exprs: &[ExprNode],
     root: ExprId,
     schema: &Schema,
-    udf_registry: &UdfRegistry,
-    scratch: &mut ExprScratch,
+    ctx: &dyn PlanBindContext,
+    scratch: &mut ExprScratch<'_>,
 ) -> Result<Expr, PlanBindError> {
     scratch.reset();
     let root_idx = expr_index(root, exprs.len())?;
-    let res = bind_expr_inner(exprs, root_idx, schema, udf_registry, scratch);
+    let res = bind_expr_inner(exprs, root_idx, schema, ctx, scratch);
     scratch.reset();
     res
 }
@@ -1021,9 +1120,10 @@ fn bind_expr_inner(
     exprs: &[ExprNode],
     root_idx: usize,
     schema: &Schema,
-    udf_registry: &UdfRegistry,
-    scratch: &mut ExprScratch,
+    ctx: &dyn PlanBindContext,
+    scratch: &mut ExprScratch<'_>,
 ) -> Result<Expr, PlanBindError> {
+    let udf_registry = ctx.udf_registry();
     expr_postorder(exprs, root_idx, scratch)?;
 
     for i in 0..scratch.order.len() {
@@ -1137,29 +1237,54 @@ fn bind_expr_inner(
                 }
             }
             ExprNode::ScalarFunction { name, args } => {
-                let func = ScalarFunc::from_name(name)
-                    .or_else(|| ScalarFunc::from_name(&name.to_ascii_uppercase()))
-                    .ok_or_else(|| {
-                        PlanBindError::invalid_request(format!("Unknown scalar function '{name}'"))
-                    })?;
-                if matches!(
-                    func,
-                    ScalarFunc::Unnest
-                        | ScalarFunc::SamplePriority
-                        | ScalarFunc::Range
-                        | ScalarFunc::GenerateSeries
-                ) {
-                    return Err(PlanBindError::invalid_request(format!(
-                        "Scalar function '{name}' is not allowed in scalar expression position"
-                    )));
-                }
-                let mut bound_args = Vec::with_capacity(args.len());
-                for &arg_id in args {
-                    bound_args.push(take_expr(&mut scratch.built, arg_id)?);
-                }
-                UntypedExpr::ScalarFunction {
-                    func,
-                    args: bound_args,
+                if name.eq_ignore_ascii_case("CURRENT_TIMESTAMP")
+                    || name.eq_ignore_ascii_case("NOW")
+                    || name.eq_ignore_ascii_case("CURRENT_DATE")
+                {
+                    if !args.is_empty() {
+                        return Err(PlanBindError::invalid_request(format!(
+                            "Scalar function '{name}' expects 0 arguments, got {}",
+                            args.len()
+                        )));
+                    }
+                    let ts = scratch.clock.resolve_micros(ctx)?;
+                    if name.eq_ignore_ascii_case("CURRENT_DATE") {
+                        let day = goose_function::temporal::date32_in_time_zone(
+                            ts,
+                            scratch.clock.session_timezone,
+                        )
+                        .map_err(|e| PlanBindError::new(e.code, e.message.clone()))?;
+                        UntypedExpr::Literal(ScalarValue::Date32(day))
+                    } else {
+                        UntypedExpr::Literal(ScalarValue::TimestampMicros(ts))
+                    }
+                } else {
+                    let func = ScalarFunc::from_name(name)
+                        .or_else(|| ScalarFunc::from_name(&name.to_ascii_uppercase()))
+                        .ok_or_else(|| {
+                            PlanBindError::invalid_request(format!(
+                                "Unknown scalar function '{name}'"
+                            ))
+                        })?;
+                    if matches!(
+                        func,
+                        ScalarFunc::Unnest
+                            | ScalarFunc::SamplePriority
+                            | ScalarFunc::Range
+                            | ScalarFunc::GenerateSeries
+                    ) {
+                        return Err(PlanBindError::invalid_request(format!(
+                            "Scalar function '{name}' is not allowed in scalar expression position"
+                        )));
+                    }
+                    let mut bound_args = Vec::with_capacity(args.len());
+                    for &arg_id in args {
+                        bound_args.push(take_expr(&mut scratch.built, arg_id)?);
+                    }
+                    UntypedExpr::ScalarFunction {
+                        func,
+                        args: bound_args,
+                    }
                 }
             }
             ExprNode::ExternalScalar {
@@ -1210,7 +1335,7 @@ fn take_expr(built: &mut [Option<UntypedExpr>], id: ExprId) -> Result<UntypedExp
 fn expr_postorder(
     exprs: &[ExprNode],
     root: usize,
-    scratch: &mut ExprScratch,
+    scratch: &mut ExprScratch<'_>,
 ) -> Result<(), PlanBindError> {
     scratch.stack.push((root, false));
 

@@ -954,6 +954,25 @@ fn parse_time_zone(tz: &str) -> exn::Result<jiff::tz::TimeZone, FunctionError> {
     )))
 }
 
+/// Validates a time zone identifier (`UTC`, IANA name, or fixed offset).
+pub fn validate_time_zone(tz: &str) -> exn::Result<(), FunctionError> {
+    parse_time_zone(tz).map(|_| ())
+}
+
+/// Converts a UTC timestamp in microseconds since Unix epoch to a `Date32` day number in
+/// `tz` (defaulting to UTC when `tz` is `None`).
+pub fn date32_in_time_zone(utc_micros: i64, tz: Option<&str>) -> exn::Result<i32, FunctionError> {
+    let Some(tz) = tz else {
+        let day = utc_micros.div_euclid(MICROS_PER_DAY);
+        return i32::try_from(day).map_err(|_| date_overflow().into());
+    };
+    let zone = parse_time_zone(tz)?;
+    let ts = micros_to_jiff_timestamp(i128::from(utc_micros))?;
+    let date = zone.to_datetime(ts).date();
+    let days = days_from_civil_wide(i32::from(date.year()), date.month() as u32, date.day() as u32);
+    i32::try_from(days).map_err(|_| date_overflow().into())
+}
+
 fn tz_parser(
     zones: VectorView<'_, Utf8Type>,
 ) -> impl Fn(&str) -> exn::Result<jiff::tz::TimeZone, FunctionError> + use<> {

@@ -97,7 +97,7 @@ impl PlanBindContext for MockBindCtx {
         binding: &ScanBinding,
     ) -> Result<(String, Schema), PlanBindError> {
         match binding {
-            ScanBinding::CatalogTable { name } => Ok((name.clone(), self.table_schema.clone())),
+            ScanBinding::CatalogTable { name, .. } => Ok((name.clone(), self.table_schema.clone())),
             ScanBinding::Range { .. } => Ok((
                 "range".into(),
                 Schema::new(vec![Field::new("range", DataType::Int64, false)]),
@@ -246,6 +246,7 @@ fn json_round_trip_special_floats_decimals_and_binary() {
         scans: vec![],
         options: PlanOptions {
             ansi_mode: Some(true),
+            ..Default::default()
         },
     };
 
@@ -348,6 +349,7 @@ fn deep_250_node_linear_chain_binds_without_stack_overflow() {
         exprs,
         scans: vec![ScanBinding::CatalogTable {
             name: "items".into(),
+            snapshot_id: None,
         }],
         options: PlanOptions::default(),
     };
@@ -511,7 +513,10 @@ fn rejects_malformed_cyclic_oob_and_type_lying_plans_without_panic() {
             }]),
         }],
         exprs: vec![],
-        scans: vec![ScanBinding::CatalogTable { name: "t".into() }],
+        scans: vec![ScanBinding::CatalogTable {
+            name: "t".into(),
+            snapshot_id: None,
+        }],
         options: PlanOptions::default(),
     };
     assert_eq!(
@@ -607,7 +612,10 @@ fn external_scalar_is_rebound_authoritatively_via_host_udf_registry() {
                 args: vec![ExprId(0)],
             },
         ],
-        scans: vec![ScanBinding::CatalogTable { name: "t".into() }],
+        scans: vec![ScanBinding::CatalogTable {
+            name: "t".into(),
+            snapshot_id: None,
+        }],
         options: PlanOptions::default(),
     };
 
@@ -806,7 +814,10 @@ fn aggregate_json_round_trip_rebind_and_rejections() {
             ExprNode::Column { index: 1 },
             ExprNode::Column { index: 2 },
         ],
-        scans: vec![ScanBinding::CatalogTable { name: "t".into() }],
+        scans: vec![ScanBinding::CatalogTable {
+            name: "t".into(),
+            snapshot_id: None,
+        }],
         options: PlanOptions::default(),
     };
 
@@ -886,7 +897,10 @@ fn aggregate_json_round_trip_rebind_and_rejections() {
             },
         ],
         exprs: vec![ExprNode::Column { index: 1 }],
-        scans: vec![ScanBinding::CatalogTable { name: "t".into() }],
+        scans: vec![ScanBinding::CatalogTable {
+            name: "t".into(),
+            snapshot_id: None,
+        }],
         options: PlanOptions::default(),
     };
     let bound_global = bind_plan(&global, &mut ctx).unwrap();
@@ -933,7 +947,10 @@ fn aggregate_json_round_trip_rebind_and_rejections() {
             },
         ],
         exprs: vec![ExprNode::Column { index: 0 }],
-        scans: vec![ScanBinding::CatalogTable { name: "t".into() }],
+        scans: vec![ScanBinding::CatalogTable {
+            name: "t".into(),
+            snapshot_id: None,
+        }],
         options: PlanOptions::default(),
     };
     let bound_sets = bind_plan(&with_sets, &mut ctx).unwrap();
@@ -1171,7 +1188,10 @@ fn join_json_round_trip_nullability_and_rejections() {
                 right: ExprId(1),
             },
         ],
-        scans: vec![ScanBinding::CatalogTable { name: "t".into() }],
+        scans: vec![ScanBinding::CatalogTable {
+            name: "t".into(),
+            snapshot_id: None,
+        }],
         options: PlanOptions::default(),
     };
     let bound_self = bind_plan(&self_join, &mut ctx).unwrap();
@@ -1292,5 +1312,212 @@ fn join_json_round_trip_nullability_and_rejections() {
     assert_eq!(
         bind_plan(&shared_join, &mut ctx).unwrap_err().code,
         ErrorCode::InvalidRequest
+    );
+}
+
+#[test]
+fn binds_row_number_variant_literal_statement_clock_and_distinct_aggs() {
+    let mut ctx = MockBindCtx::default();
+
+    // 1. PlanNode::RowNumber lowers to LogicalPlan::Window with Int64 non-null output column.
+    let rn_env = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(1),
+        nodes: vec![
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "k".into(),
+                    data_type: PlanType::Int64,
+                    nullable: false,
+                }],
+                rows: vec![vec![PlanLiteral::Int64(2)], vec![PlanLiteral::Int64(1)]],
+            },
+            PlanNode::RowNumber {
+                input: NodeId(0),
+                order_by: vec![PlanSortExpr {
+                    expr: ExprId(0),
+                    asc: true,
+                    nulls_first: false,
+                }],
+                alias: "__rn".into(),
+            },
+        ],
+        exprs: vec![ExprNode::Column { index: 0 }],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    let rn_roundtrip: PlanEnvelope =
+        serde_json::from_str(&serde_json::to_string(&rn_env).unwrap()).unwrap();
+    let rn_plan = bind_plan(&rn_roundtrip, &mut ctx).unwrap();
+    assert_eq!(rn_plan.schema().len(), 2);
+    assert_eq!(rn_plan.schema().field(1).name, "__rn");
+    assert_eq!(rn_plan.schema().field(1).data_type, DataType::Int64);
+    assert!(!rn_plan.schema().field(1).nullable);
+
+    // Reject conflicting RowNumber alias.
+    let mut bad_rn = rn_env.clone();
+    if let PlanNode::RowNumber { alias, .. } = &mut bad_rn.nodes[1] {
+        *alias = "k".into();
+    }
+    assert_eq!(
+        bind_plan(&bad_rn, &mut ctx).unwrap_err().code,
+        ErrorCode::InvalidRequest
+    );
+
+    // 2. PlanLiteral::Variant binds valid JSON and rejects malformed JSON.
+    let variant_env = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(0),
+        nodes: vec![PlanNode::Values {
+            schema: vec![PlanField {
+                name: "v".into(),
+                data_type: PlanType::Variant,
+                nullable: false,
+            }],
+            rows: vec![vec![PlanLiteral::Variant(r#"{"a":[1,2]}"#.into())]],
+        }],
+        exprs: vec![],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    let bound_var = bind_plan(&variant_env, &mut ctx).unwrap();
+    assert_eq!(bound_var.schema().field(0).data_type, DataType::Variant);
+
+    let bad_var = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(0),
+        nodes: vec![PlanNode::Values {
+            schema: vec![PlanField {
+                name: "v".into(),
+                data_type: PlanType::Variant,
+                nullable: false,
+            }],
+            rows: vec![vec![PlanLiteral::Variant("{bad json".into())]],
+        }],
+        exprs: vec![],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    assert_eq!(
+        bind_plan(&bad_var, &mut ctx).unwrap_err().code,
+        ErrorCode::InvalidRequest
+    );
+
+    // 3. PlanOptions statement_timestamp_micros + session_timezone folds CURRENT_TIMESTAMP /
+    //    NOW / CURRENT_DATE deterministically.
+    //    2026-01-02T01:30:00Z = UTC date 2026-01-02, America/Los_Angeles (UTC-8) date 2026-01-01.
+    let ts_micros = 1_767_317_400_000_000_i64;
+    let clock_env = |tz: Option<&str>| PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(1),
+        nodes: vec![
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "dummy".into(),
+                    data_type: PlanType::Int64,
+                    nullable: false,
+                }],
+                rows: vec![vec![PlanLiteral::Int64(1)]],
+            },
+            PlanNode::Project {
+                input: NodeId(0),
+                items: vec![
+                    ProjectItem {
+                        expr: ExprId(0),
+                        alias: "ts".into(),
+                    },
+                    ProjectItem {
+                        expr: ExprId(1),
+                        alias: "d".into(),
+                    },
+                ],
+            },
+        ],
+        exprs: vec![
+            ExprNode::ScalarFunction {
+                name: "current_timestamp".into(),
+                args: vec![],
+            },
+            ExprNode::ScalarFunction {
+                name: "current_date".into(),
+                args: vec![],
+            },
+        ],
+        scans: vec![],
+        options: PlanOptions {
+            ansi_mode: None,
+            statement_timestamp_micros: Some(ts_micros),
+            session_timezone: tz.map(str::to_owned),
+        },
+    };
+    let utc_plan = bind_plan(&clock_env(Some("UTC")), &mut ctx).unwrap();
+    let la_plan = bind_plan(&clock_env(Some("America/Los_Angeles")), &mut ctx).unwrap();
+    let LogicalPlan::Project {
+        exprs: utc_exprs, ..
+    } = &utc_plan
+    else {
+        panic!("expected Project");
+    };
+    let LogicalPlan::Project {
+        exprs: la_exprs, ..
+    } = &la_plan
+    else {
+        panic!("expected Project");
+    };
+    assert_eq!(utc_exprs[0], goose_ir::Expr::Literal(ScalarValue::TimestampMicros(ts_micros)));
+    assert_eq!(la_exprs[0], goose_ir::Expr::Literal(ScalarValue::TimestampMicros(ts_micros)));
+    let goose_ir::Expr::Literal(ScalarValue::Date32(utc_day)) = utc_exprs[1] else {
+        panic!("expected Date32 literal");
+    };
+    let goose_ir::Expr::Literal(ScalarValue::Date32(la_day)) = la_exprs[1] else {
+        panic!("expected Date32 literal");
+    };
+    assert_eq!(utc_day - la_day, 1);
+
+    // Invalid timezone fails fast.
+    assert!(bind_plan(&clock_env(Some("Mars/Olympus")), &mut ctx).is_err());
+
+    // 4. Multi-arg COUNT(DISTINCT a, b) is cleanly rejected by AggFunc::Count.
+    let multi_count_distinct = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(1),
+        nodes: vec![
+            PlanNode::Values {
+                schema: vec![
+                    PlanField {
+                        name: "a".into(),
+                        data_type: PlanType::Int64,
+                        nullable: false,
+                    },
+                    PlanField {
+                        name: "b".into(),
+                        data_type: PlanType::Int64,
+                        nullable: false,
+                    },
+                ],
+                rows: vec![],
+            },
+            PlanNode::Aggregate {
+                input: NodeId(0),
+                group_exprs: vec![],
+                aggr_exprs: vec![PlanAggExpr::Builtin {
+                    func: "count".into(),
+                    args: vec![ExprId(0), ExprId(1)],
+                    distinct: true,
+                    filter: None,
+                    ignore_nulls: false,
+                    alias: "cnt".into(),
+                }],
+                grouping_sets: vec![],
+                default_groups: vec![],
+            },
+        ],
+        exprs: vec![ExprNode::Column { index: 0 }, ExprNode::Column { index: 1 }],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    assert_eq!(
+        bind_plan(&multi_count_distinct, &mut ctx).unwrap_err().code,
+        ErrorCode::InvalidSql
     );
 }

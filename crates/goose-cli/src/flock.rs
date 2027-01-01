@@ -47,9 +47,10 @@ impl LocalWorkers {
         let mut workers = self.workers.lock();
         while workers.len() < count {
             let id = format!("local-{}", goose_io::new_run_id());
-            let config = ExecutionConfig::default()
+            let mut config = ExecutionConfig::default()
                 .with_num_drivers(self.limits.threads)
                 .with_memory_limit_bytes(self.limits.memory_bytes);
+            config.udf_registry = self.control.catalog.read_session().config().udf_registry.clone();
             let worker = WorkerNode::start_with_storage_and_token(
                 "127.0.0.1:0",
                 config,

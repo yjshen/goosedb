@@ -153,9 +153,33 @@ pub fn main() {
 }
 
 pub fn main_with_udfs(udf_registry: std::sync::Arc<goose_exec::UdfRegistry>) {
+    let code = run_cli_with_udf_registry(udf_registry);
+    if code != std::process::ExitCode::SUCCESS {
+        std::process::exit(1);
+    }
+}
+
+/// Runs the GooseDB CLI using `std::env::args_os()` with a startup-loaded [`goose_exec::UdfRegistry`]
+/// threaded into `serve`, `worker`, `flock`, `ui`, `sql`, and `copy`.
+pub fn run_cli_with_udf_registry(
+    udf_registry: std::sync::Arc<goose_exec::UdfRegistry>,
+) -> std::process::ExitCode {
+    run_cli_from_with_udf_registry(std::env::args_os(), udf_registry)
+}
+
+/// Runs the GooseDB CLI using an explicit argument iterator and startup-loaded
+/// [`goose_exec::UdfRegistry`].
+pub fn run_cli_from_with_udf_registry<I, T>(
+    args: I,
+    udf_registry: std::sync::Arc<goose_exec::UdfRegistry>,
+) -> std::process::ExitCode
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
     goose_dataframe::register_allocator_purge_hook();
     let ctx = std::sync::Arc::clone(goose_ir::GlobalContext::global());
-    let cli = match cli::parse_cli_from(std::env::args_os()) {
+    let cli = match cli::parse_cli_from(args) {
         Ok(c) => c,
         Err(e) => e.exit(),
     };
@@ -177,22 +201,23 @@ pub fn main_with_udfs(udf_registry: std::sync::Arc<goose_exec::UdfRegistry>) {
         Ok(console) => console,
         Err(err) => {
             emit_cli_error(&ctx, &err, json_errors);
-            std::process::exit(default_error_exit);
+            return std::process::ExitCode::from(default_error_exit as u8);
         }
     };
 
     if let Command::Workspace(args) = &cli.command {
-        std::process::exit(workspace_tools::run(&ctx, args, json_errors, console));
+        let code = workspace_tools::run(&ctx, args, json_errors, console);
+        return std::process::ExitCode::from(code.clamp(0, 255) as u8);
     }
     if let Command::Completions(args) = cli.command {
-        match completions::run(args) {
-            Ok(()) => return,
-            Err(e) if e.is_broken_pipe() => return,
+        return match completions::run(args) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(e) if e.is_broken_pipe() => std::process::ExitCode::SUCCESS,
             Err(e) => {
                 emit_cli_error(&ctx, &e, json_errors);
-                std::process::exit(1);
+                std::process::ExitCode::from(1)
             }
-        }
+        };
     }
     #[cfg(unix)]
     if is_daemon || matches!(cli.command, Command::Ui(_)) {
@@ -217,10 +242,14 @@ pub fn main_with_udfs(udf_registry: std::sync::Arc<goose_exec::UdfRegistry>) {
             }),
             Command::Mcp(args) => crate::mcp::run(&ctx, args).await.map(|()| 0),
             Command::Job(args) => job::run(&ctx, args).await.map(|()| 0),
-            Command::Flock(cmd) => flock::handle_command(&ctx, cmd, console).await.map(|()| 0),
+            Command::Flock(cmd) => flock::handle_command(&ctx, cmd, console, udf_registry)
+                .await
+                .map(|()| 0),
             Command::Sql(args) => sql::run(&ctx, *args, udf_registry).await.map(|()| 0),
             Command::Copy(args) => copy::run(&ctx, *args, udf_registry).await.map(|()| 0),
-            Command::Ui(args) => ui::run(&ctx, *args, console).await.map(|()| 0),
+            Command::Ui(args) => ui::run(&ctx, *args, console, udf_registry)
+                .await
+                .map(|()| 0),
             Command::Serve(args) => serve::run(&ctx, *args, console, udf_registry)
                 .await
                 .map(|()| 0),
@@ -241,7 +270,5 @@ pub fn main_with_udfs(udf_registry: std::sync::Arc<goose_exec::UdfRegistry>) {
         }
     });
 
-    if exit_code != 0 {
-        std::process::exit(exit_code);
-    }
+    std::process::ExitCode::from(exit_code.clamp(0, 255) as u8)
 }

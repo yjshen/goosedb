@@ -213,6 +213,7 @@ pub(crate) async fn handle_command(
     ctx: &Arc<goose_ir::GlobalContext>,
     cmd: FlockCommand,
     console: ConsoleLog,
+    udf_registry: Arc<goose_exec::UdfRegistry>,
 ) -> exn::Result<(), CliError> {
     match cmd {
         FlockCommand::Profiles {
@@ -291,6 +292,7 @@ pub(crate) async fn handle_command(
                     watch,
                     pg_port,
                     console,
+                    udf_registry,
                 },
             )
             .await
@@ -670,6 +672,7 @@ struct ServeFlockArgs {
     watch: bool,
     pg_port: Option<u16>,
     console: ConsoleLog,
+    udf_registry: Arc<goose_exec::UdfRegistry>,
 }
 
 async fn serve_internal(
@@ -711,6 +714,7 @@ async fn serve_internal_inner(
         watch: watch_enabled,
         pg_port,
         console,
+        udf_registry,
     } = args;
     let state_dir = state_dir.as_path();
     let limits = NodeLimits {
@@ -760,6 +764,7 @@ async fn serve_internal_inner(
     create_private_dir(&spill_dir)?;
 
     let control = ControlPlane::new(goose_control::ControlPlaneConfig {
+        udf_registry,
         num_threads: limits.threads,
         memory_limit_bytes: limits.memory_bytes,
         spill_dir: Some(spill_dir.clone()),

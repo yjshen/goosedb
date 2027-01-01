@@ -57,6 +57,9 @@ rustix = { workspace = true }
 tikv-jemalloc-sys = { workspace = true }
 
 [dev-dependencies]
+arrow-array = { workspace = true }
+arrow-ipc = { workspace = true }
+arrow-schema = { workspace = true }
 fastant = { workspace = true }
 goose-dataframe = { workspace = true, features = ["test-utils"] }
 goose-exec = { workspace = true, features = ["test-utils"] }

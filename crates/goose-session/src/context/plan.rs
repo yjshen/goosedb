@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use goose_exec::UdfRegistry;
 use goose_io::MemoryTableSource;
+use goose_io::TableSource;
 use goose_ir::ErrorCode;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
@@ -35,12 +36,16 @@ use crate::stream::RecordBatchStream;
 
 const DEFAULT_INLINE_STAGE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
-struct SessionPlanBindContext<'a> {
+type UploadResolver<'a> =
+    &'a mut dyn FnMut(u32, &str) -> Result<Arc<dyn TableSource>, PlanBindError>;
+
+struct SessionPlanBindContext<'a, 'b> {
     session: &'a mut SessionContext,
     stage_budget: usize,
+    upload_resolver: Option<UploadResolver<'b>>,
 }
 
-impl SessionPlanBindContext<'_> {
+impl SessionPlanBindContext<'_, '_> {
     fn check_location_access(&self, location: &str) -> Result<(), PlanBindError> {
         self.session
             .location_policy()
@@ -61,25 +66,45 @@ impl SessionPlanBindContext<'_> {
     }
 }
 
-impl PlanBindContext for SessionPlanBindContext<'_> {
+impl PlanBindContext for SessionPlanBindContext<'_, '_> {
     fn resolve_scan(
         &mut self,
         scan_id: u32,
         binding: &ScanBinding,
     ) -> Result<(String, Schema), PlanBindError> {
         match binding {
-            ScanBinding::CatalogTable { name } => {
-                let schema = self
-                    .session
-                    .describe_table_schema(name)
-                    .map_err(|e| PlanBindError::new(e.code, e.message.clone()))?
-                    .ok_or_else(|| {
-                        PlanBindError::new(
-                            ErrorCode::TableNotFound,
-                            format!("Table '{name}' not found"),
-                        )
-                    })?;
-                Ok((name.clone(), schema))
+            ScanBinding::CatalogTable { name, snapshot_id } => {
+                if let Some(snapshot_id) = snapshot_id {
+                    let spec = goose_sql::TableFunctionSpec::IcebergSnapshot {
+                        table: name.clone(),
+                        time_travel: goose_sql::TimeTravel::SnapshotId(*snapshot_id),
+                    };
+                    let key = crate::context::scan_uri::encode_table_function_uri(&spec)
+                        .map_err(|e| PlanBindError::new(e.code, e.message.clone()))?;
+                    let source = self
+                        .session
+                        .resolve_adhoc_uri_source_checked(&key)
+                        .map_err(|e| PlanBindError::new(e.code, e.message.clone()))?
+                        .ok_or_else(|| {
+                            PlanBindError::new(
+                                ErrorCode::TableNotFound,
+                                format!("Table '{name}' not found"),
+                            )
+                        })?;
+                    Ok((key, source.schema().clone()))
+                } else {
+                    let schema = self
+                        .session
+                        .describe_table_schema(name)
+                        .map_err(|e| PlanBindError::new(e.code, e.message.clone()))?
+                        .ok_or_else(|| {
+                            PlanBindError::new(
+                                ErrorCode::TableNotFound,
+                                format!("Table '{name}' not found"),
+                            )
+                        })?;
+                    Ok((name.clone(), schema))
+                }
             }
             ScanBinding::Range { start, end, step } => {
                 if *step == 0 {
@@ -164,11 +189,40 @@ impl PlanBindContext for SessionPlanBindContext<'_> {
                 self.session.register_table(&alias, Arc::new(source));
                 Ok((alias, schema))
             }
+            ScanBinding::UploadRef { upload_id } => {
+                if upload_id.trim().is_empty() {
+                    return Err(PlanBindError::invalid_request(
+                        "UploadRef upload_id must not be empty",
+                    ));
+                }
+                let Some(resolver) = self.upload_resolver.as_deref_mut() else {
+                    return Err(PlanBindError::new(
+                        ErrorCode::NotSupported,
+                        "ScanBinding::UploadRef is only supported by the control-plane server",
+                    ));
+                };
+                let source = resolver(scan_id, upload_id)?;
+                let alias = format!("__plan_upload_{scan_id}");
+                let schema = source.schema().clone();
+                self.session.register_table(&alias, source);
+                Ok((alias, schema))
+            }
         }
     }
 
     fn udf_registry(&self) -> &UdfRegistry {
         self.session.config.udf_registry.as_ref()
+    }
+
+    fn statement_timestamp_micros(&self) -> Result<i64, PlanBindError> {
+        let dur = self
+            .session
+            .global_context()
+            .now_system_time()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| PlanBindError::invalid_request("System clock is before Unix epoch"))?;
+        i64::try_from(dur.as_micros())
+            .map_err(|_| PlanBindError::invalid_request("Statement timestamp out of range"))
     }
 }
 
@@ -179,6 +233,43 @@ impl SessionContext {
         let _context = self.enter_context();
         <Self as SchemaProvider>::table_schema_checked(self, name)
             .map_err(DataFrameError::from_sql)
+    }
+
+    /// Resolves a [`ScanBinding`]'s authoritative schema using the same location policy and
+    /// catalog visibility checks as plan binding.
+    pub fn describe_scan_schema(
+        &mut self,
+        binding: &ScanBinding,
+    ) -> exn::Result<Option<Schema>, DataFrameError> {
+        self.describe_scan_schema_with_upload_resolver(binding, None)
+    }
+
+    /// Same as [`Self::describe_scan_schema`], allowing the control plane to resolve
+    /// [`ScanBinding::UploadRef`].
+    pub fn describe_scan_schema_with_upload_resolver(
+        &mut self,
+        binding: &ScanBinding,
+        upload_resolver: Option<UploadResolver<'_>>,
+    ) -> exn::Result<Option<Schema>, DataFrameError> {
+        let _context = self.enter_context();
+        if let ScanBinding::CatalogTable {
+            name,
+            snapshot_id: None,
+        } = binding
+        {
+            return self.describe_table_schema(name);
+        }
+        let stage_budget = self.default_inline_stage_budget();
+        let mut bind_ctx = SessionPlanBindContext {
+            session: self,
+            stage_budget,
+            upload_resolver,
+        };
+        match bind_ctx.resolve_scan(0, binding) {
+            Ok((_, schema)) => Ok(Some(schema)),
+            Err(err) if err.code == ErrorCode::TableNotFound => Ok(None),
+            Err(err) => Err(exn::Exn::new(DataFrameError::new(err.code, err.message))),
+        }
     }
 
     /// Resolves all scan bindings in `envelope` on this session context, binds the plan
@@ -197,10 +288,22 @@ impl SessionContext {
         envelope: &PlanEnvelope,
         stage_budget: usize,
     ) -> exn::Result<LogicalPlan, DataFrameError> {
+        self.prepare_plan_envelope_with_upload_resolver(envelope, stage_budget, None)
+    }
+
+    /// Same as [`Self::prepare_plan_envelope_with_stage_budget`], allowing the control plane
+    /// to resolve [`ScanBinding::UploadRef`] against staged uploads.
+    pub fn prepare_plan_envelope_with_upload_resolver(
+        &mut self,
+        envelope: &PlanEnvelope,
+        stage_budget: usize,
+        upload_resolver: Option<UploadResolver<'_>>,
+    ) -> exn::Result<LogicalPlan, DataFrameError> {
         let _context = self.enter_context();
         let mut bind_ctx = SessionPlanBindContext {
             session: self,
             stage_budget,
+            upload_resolver,
         };
         goose_plan::bind_plan(envelope, &mut bind_ctx)
             .map_err(|err| exn::Exn::new(DataFrameError::new(err.code, err.message)))

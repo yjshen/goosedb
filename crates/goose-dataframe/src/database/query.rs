@@ -400,6 +400,27 @@ impl Session {
         session.describe_table_schema(name)
     }
 
+    /// Resolves a [`goose_plan::ScanBinding`]'s schema using the session's catalog visibility
+    /// and location policy without mutating the session catalog.
+    pub fn describe_scan_schema(
+        &self,
+        binding: &goose_plan::ScanBinding,
+    ) -> exn::Result<Option<Schema>, DataFrameError> {
+        let mut forked = {
+            let mut session = self.ctx.lock();
+            let _scope = session.enter_context();
+            let shared = self.db.baseline.lock();
+            let revision = session.catalog_revision;
+            session.refresh_shared_catalog(&shared);
+            if session.catalog_revision != revision {
+                self.table_budget.publish(&session);
+            }
+            drop(shared);
+            session.fork()
+        };
+        forked.describe_scan_schema(binding)
+    }
+
     fn run_statements(
         &self,
         sql: &str,

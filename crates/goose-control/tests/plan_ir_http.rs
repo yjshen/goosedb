@@ -577,6 +577,7 @@ async fn http_plan_arrow_ipc_user_error_and_catalog_describe() {
         ],
         scans: vec![ScanBinding::CatalogTable {
             name: "metrics".into(),
+            snapshot_id: None,
         }],
         options: PlanOptions::default(),
     };
@@ -1562,4 +1563,292 @@ async fn distributed_two_worker_joins_inline_arrow_and_external_residual() {
     let mismatch = bad_control.execute_plan(&ok_res_plan, None).unwrap_err();
     assert_eq!(mismatch.code, ErrorCode::Conflict);
     drop(empty_worker);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn http_upload_ref_inline_list_and_describe_iceberg_and_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let allowed_dir = dir.path().join("allowed");
+    let denied_dir = dir.path().join("denied");
+    std::fs::create_dir_all(&allowed_dir).unwrap();
+    std::fs::create_dir_all(&denied_dir).unwrap();
+
+    // Seed an Iceberg table (2 snapshots) inside allowed_dir and a parquet file inside denied_dir.
+    let ice_dir = allowed_dir.join("events_ice");
+    let denied_pq = denied_dir.join("secret.parquet");
+    {
+        let writer_ctrl = ControlPlane::new(ControlPlaneConfig {
+            num_threads: 2,
+            allow_local_paths: true,
+            ..Default::default()
+        });
+        writer_ctrl
+            .execute_sql(
+                &format!(
+                    "COPY (SELECT 1::BIGINT AS id, CAST(12.34 AS DECIMAL(10, 2)) AS amt, \
+                     DATE '2026-01-02' AS d, TIMESTAMP '2026-01-02 03:04:05' AS ts) \
+                     TO '{}' WITH (FORMAT ICEBERG)",
+                    ice_dir.display()
+                ),
+                None,
+            )
+            .unwrap();
+        writer_ctrl
+            .execute_sql(
+                &format!(
+                    "COPY (SELECT 2::BIGINT AS id, CAST(56.78 AS DECIMAL(10, 2)) AS amt, \
+                     DATE '2026-01-03' AS d, TIMESTAMP '2026-01-03 03:04:05' AS ts) \
+                     TO '{}' WITH (FORMAT ICEBERG, OVERWRITE TRUE)",
+                    ice_dir.display()
+                ),
+                None,
+            )
+            .unwrap();
+        writer_ctrl
+            .execute_sql(
+                &format!(
+                    "COPY (SELECT 99::BIGINT AS secret_id) TO '{}' WITH (FORMAT PARQUET)",
+                    denied_pq.display()
+                ),
+                None,
+            )
+            .unwrap();
+    }
+
+    let control = ControlPlane::new(ControlPlaneConfig {
+        num_threads: 2,
+        allow_local_paths: false,
+        allowed_local_roots: vec![allowed_dir.canonicalize().unwrap()],
+        ..Default::default()
+    });
+    control
+        .catalog
+        .register_iceberg("events", &ice_dir, None)
+        .unwrap();
+    let snaps = control
+        .execute_sql(
+            "SELECT snapshot_id FROM iceberg_snapshots('events') ORDER BY committed_at ASC",
+            None,
+        )
+        .unwrap();
+    let first_snap = match snaps.batches[0].columns[0].get_scalar(0) {
+        ScalarValue::Int64(id) => id,
+        other => panic!("expected Int64 snapshot_id, got {other:?}"),
+    };
+
+    let server = ServerGuard::start(control).await;
+    let base = &server.url;
+
+    // 1. POST /api/v1/catalog/describe with iceberg_uri + snapshot_id returns rich types.
+    let desc_ice_body = serde_json::to_vec(&json!({
+        "iceberg_uri": ice_dir.to_string_lossy(),
+        "snapshot_id": first_snap,
+    }))
+    .unwrap();
+    let desc_ice_resp = http_request(
+        "POST",
+        &format!("{base}/api/v1/catalog/describe"),
+        Some(&desc_ice_body),
+        &[("Content-Type", "application/json")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(desc_ice_resp.status, 200);
+    let desc_ice: Value = serde_json::from_slice(&desc_ice_resp.body).unwrap();
+    assert_eq!(desc_ice["fields"][0]["name"], "id");
+    assert_eq!(desc_ice["fields"][0]["data_type"]["type"], "int64");
+    assert_eq!(desc_ice["fields"][1]["name"], "amt");
+    assert_eq!(desc_ice["fields"][1]["data_type"]["type"], "decimal");
+    assert_eq!(desc_ice["fields"][1]["data_type"]["precision"], 10);
+    assert_eq!(desc_ice["fields"][1]["data_type"]["scale"], 2);
+    assert_eq!(desc_ice["fields"][2]["data_type"]["type"], "date32");
+    assert_eq!(
+        desc_ice["fields"][3]["data_type"]["type"],
+        "timestamp_micros"
+    );
+
+    // 2. POST /api/v1/catalog/describe enforces LocationPolicy on denied paths (403).
+    let denied_body = serde_json::to_vec(&json!({
+        "scan": ScanBinding::ParquetFiles {
+            locations: vec![denied_pq.to_string_lossy().into_owned()],
+        }
+    }))
+    .unwrap();
+    let denied_resp = http_request(
+        "POST",
+        &format!("{base}/api/v1/catalog/describe"),
+        Some(&denied_body),
+        &[("Content-Type", "application/json")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(denied_resp.status, 403);
+
+    // 3. POST /api/v1/catalog/describe on missing table returns 404 table_not_found.
+    let missing_body = serde_json::to_vec(&json!({
+        "table": "nonexistent_table",
+        "snapshot_id": first_snap,
+    }))
+    .unwrap();
+    let missing_resp = http_request(
+        "POST",
+        &format!("{base}/api/v1/catalog/describe"),
+        Some(&missing_body),
+        &[("Content-Type", "application/json")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(missing_resp.status, 404);
+    let missing_json: Value = serde_json::from_slice(&missing_resp.body).unwrap();
+    assert_eq!(missing_json["error"]["code"], "table_not_found");
+
+    // 4. POST /api/v1/uploads?format=arrow (with Arrow List<Int64> column -> Variant)
+    //    -> POST /api/v1/plan referencing ScanBinding::UploadRef!
+    let list_field = Arc::new(arrow_schema::Field::new(
+        "item",
+        arrow_schema::DataType::Int64,
+        true,
+    ));
+    let arrow_schema = Arc::new(arrow_schema::Schema::new(vec![
+        arrow_schema::Field::new("id", arrow_schema::DataType::Int64, false),
+        arrow_schema::Field::new("nums", arrow_schema::DataType::List(list_field), true),
+    ]));
+    let mut lb = arrow_array::builder::ListBuilder::new(arrow_array::builder::Int64Builder::new());
+    lb.values().append_value(7);
+    lb.values().append_value(8);
+    lb.append(true);
+    lb.values().append_value(9);
+    lb.append(true);
+    let rb = arrow_array::RecordBatch::try_new(
+        Arc::clone(&arrow_schema),
+        vec![
+            Arc::new(arrow_array::Int64Array::from(vec![100_i64, 200_i64])),
+            Arc::new(lb.finish()),
+        ],
+    )
+    .unwrap();
+    let mut arrow_bytes = Vec::new();
+    {
+        let mut w = arrow_ipc::writer::StreamWriter::try_new(&mut arrow_bytes, &arrow_schema)
+            .unwrap();
+        w.write(&rb).unwrap();
+        w.finish().unwrap();
+    }
+
+    let upload_resp = http_request(
+        "POST",
+        &format!("{base}/api/v1/uploads?format=arrow"),
+        Some(&arrow_bytes),
+        &[("Content-Type", "application/vnd.apache.arrow.stream")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(upload_resp.status, 201);
+    let upload_json: Value = serde_json::from_slice(&upload_resp.body).unwrap();
+    let upload_id = upload_json["upload_id"].as_str().unwrap().to_owned();
+
+    let upload_plan = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(1),
+        nodes: vec![
+            PlanNode::TableScan {
+                scan_id: 0,
+                projection: None,
+                expected_schema: Some(vec![
+                    ExpectedField {
+                        name: "id".into(),
+                        data_type: PlanType::Int64,
+                        nullable: false,
+                    },
+                    ExpectedField {
+                        name: "nums".into(),
+                        data_type: PlanType::Variant,
+                        nullable: true,
+                    },
+                ]),
+            },
+            PlanNode::Sort {
+                input: NodeId(0),
+                exprs: vec![PlanSortExpr {
+                    expr: ExprId(0),
+                    asc: true,
+                    nulls_first: false,
+                }],
+            },
+        ],
+        exprs: vec![ExprNode::Column { index: 0 }],
+        scans: vec![ScanBinding::UploadRef {
+            upload_id: upload_id.clone(),
+        }],
+        options: PlanOptions::default(),
+    };
+    let plan_body = serde_json::to_vec(&json!({ "plan": upload_plan, "timeout_ms": 5000 })).unwrap();
+    let plan_resp = http_request(
+        "POST",
+        &format!("{base}/api/v1/plan"),
+        Some(&plan_body),
+        &[
+            ("Content-Type", "application/json"),
+            ("Accept", "application/vnd.apache.arrow.stream"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(plan_resp.status, 200);
+    let (out_schema, out_batches) =
+        decode_batches_from_arrow_ipc(std::io::Cursor::new(&plan_resp.body)).unwrap();
+    assert_eq!(out_schema.field(0).name, "id");
+    assert_eq!(out_schema.field(1).data_type, DataType::Variant);
+    let mut rows = Vec::new();
+    for b in out_batches {
+        let b = b.into_compact();
+        for r in 0..b.num_rows {
+            rows.push((b.columns[0].get_scalar(r), b.columns[1].get_scalar(r)));
+        }
+    }
+    assert_eq!(
+        rows,
+        vec![
+            (
+                ScalarValue::Int64(100),
+                ScalarValue::Variant(goose_ir::variant::parse_json("[7,8]").unwrap())
+            ),
+            (
+                ScalarValue::Int64(200),
+                ScalarValue::Variant(goose_ir::variant::parse_json("[9]").unwrap())
+            ),
+        ]
+    );
+
+    // Unknown upload_id returns 404.
+    let bad_upload_plan = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(0),
+        nodes: vec![PlanNode::TableScan {
+            scan_id: 0,
+            projection: None,
+            expected_schema: None,
+        }],
+        exprs: vec![],
+        scans: vec![ScanBinding::UploadRef {
+            upload_id: "upl_does_not_exist".into(),
+        }],
+        options: PlanOptions::default(),
+    };
+    let bad_body =
+        serde_json::to_vec(&json!({ "plan": bad_upload_plan, "timeout_ms": 5000 })).unwrap();
+    let bad_resp = http_request(
+        "POST",
+        &format!("{base}/api/v1/plan"),
+        Some(&bad_body),
+        &[
+            ("Content-Type", "application/json"),
+            ("Accept", "application/vnd.apache.arrow.stream"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(bad_resp.status, 404);
+
+    server.stop().await;
 }

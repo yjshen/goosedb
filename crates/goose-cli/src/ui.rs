@@ -295,6 +295,7 @@ pub(crate) async fn run(
     ctx: &Arc<goose_ir::GlobalContext>,
     args: UiArgs,
     console: crate::execution_log::ConsoleLog,
+    udf_registry: Arc<goose_exec::UdfRegistry>,
 ) -> exn::Result<(), CliError> {
     let file = config::layers::Settings::load_in(ctx, &args.files, false)?.file;
     let resolved = resolve_ui_config(ctx, &args, &file)?;
@@ -335,6 +336,7 @@ pub(crate) async fn run(
     }
 
     let config = ControlPlaneConfig {
+        udf_registry,
         mode: "ui".into(),
         allow_local_paths: false,
         allowed_local_roots: vec![mount.root.clone()],

@@ -96,6 +96,21 @@ struct WorkerRunContext {
     console: ConsoleLog,
 }
 
+pub fn build_worker_execution_config(
+    resolved: &ResolvedWorkerConfig,
+    udf_registry: std::sync::Arc<goose_exec::UdfRegistry>,
+) -> ExecutionConfig {
+    let mut exec_cfg = ExecutionConfig::default()
+        .with_num_drivers(resolved.threads)
+        .with_memory_limit_bytes(resolved.memory_limit_bytes);
+    if let Some(limit_bytes) = resolved.shuffle_inbox_limit_bytes {
+        exec_cfg.worker_inbox_limit_bytes = limit_bytes;
+    }
+    exec_cfg.udf_registry = udf_registry;
+    exec_cfg.shuffle_force_spill = resolved.shuffle_force_spill;
+    exec_cfg
+}
+
 pub(crate) async fn run(
     ctx: &std::sync::Arc<goose_ir::GlobalContext>,
     mut args: WorkerArgs,
@@ -129,14 +144,7 @@ pub(crate) async fn run(
         .clone()
         .or_else(|| cli_config::non_empty_env_in(ctx, "GOOSE_COORDINATOR_URL"));
 
-    let mut exec_cfg = ExecutionConfig::default()
-        .with_num_drivers(resolved.threads)
-        .with_memory_limit_bytes(resolved.memory_limit_bytes);
-    if let Some(limit_bytes) = resolved.shuffle_inbox_limit_bytes {
-        exec_cfg.worker_inbox_limit_bytes = limit_bytes;
-    }
-    exec_cfg.udf_registry = udf_registry;
-    exec_cfg.shuffle_force_spill = resolved.shuffle_force_spill;
+    let mut exec_cfg = build_worker_execution_config(&resolved, udf_registry);
 
     let wid = resolve_worker_id(ctx, args.id.as_deref());
     exec_cfg.worker_id = Some(wid.clone());

@@ -12,6 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-fn main() {
-    goose_cli::main();
+fn main() -> std::process::ExitCode {
+    goose_cli::run_cli_with_udf_registry(std::sync::Arc::default())
 }

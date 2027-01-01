@@ -41,7 +41,14 @@ pub(crate) const DESCRIBE_PATH: &str = "/api/v1/catalog/describe";
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DescribeRequest {
-    table: String,
+    #[serde(default)]
+    table: Option<String>,
+    #[serde(default)]
+    iceberg_uri: Option<String>,
+    #[serde(default)]
+    snapshot_id: Option<i64>,
+    #[serde(default)]
+    scan: Option<goose_plan::ScanBinding>,
 }
 
 fn parse_plan_submission(
@@ -164,26 +171,108 @@ pub(crate) async fn describe_table(req: &ParsedHttpRequest, control: &ControlPla
         Ok(v) => v,
         Err(e) => return HttpOut::bad_json(e),
     };
-    let table = parsed.table.trim().to_owned();
-    if table.is_empty() {
+    let target_count = usize::from(parsed.table.is_some())
+        + usize::from(parsed.iceberg_uri.is_some())
+        + usize::from(parsed.scan.is_some());
+    if target_count != 1 {
         return HttpOut::error(&ControlError::invalid_request(
-            "Table name must not be empty",
+            "Describe request must specify exactly one of 'table', 'iceberg_uri', or 'scan'",
         ));
     }
-    let ctrl = control.clone();
-    let table_for_task = table.clone();
-    let schema = match spawn_checked(&control.global, "Catalog describe failed", move || {
-        ctrl.describe_table_schema(&table_for_task)
-    })
-    .await
+    if parsed.scan.is_some() && parsed.snapshot_id.is_some() {
+        return HttpOut::error(&ControlError::invalid_request(
+            "Cannot combine 'scan' with top-level 'snapshot_id'",
+        ));
+    }
+    let (table_label, iceberg_label, schema) = match (parsed.table, parsed.iceberg_uri, parsed.scan)
     {
-        Ok(Some(schema)) => schema,
-        Ok(None) => {
-            return HttpOut::error(&ControlError::table_not_found(format!(
-                "Table '{table}' not found"
-            )));
+        (Some(raw_table), None, None) => {
+            let table = raw_table.trim().to_owned();
+            if table.is_empty() {
+                return HttpOut::error(&ControlError::invalid_request(
+                    "Table name must not be empty",
+                ));
+            }
+            let ctrl = control.clone();
+            let table_for_task = table.clone();
+            let snapshot_id = parsed.snapshot_id;
+            let schema =
+                match spawn_checked(&control.global, "Catalog describe failed", move || {
+                    if let Some(sid) = snapshot_id {
+                        ctrl.describe_scan_schema(&goose_plan::ScanBinding::CatalogTable {
+                            name: table_for_task,
+                            snapshot_id: Some(sid),
+                        })
+                    } else {
+                        ctrl.describe_table_schema(&table_for_task)
+                    }
+                })
+                .await
+                {
+                    Ok(Some(schema)) => schema,
+                    Ok(None) => {
+                        return HttpOut::error(&ControlError::table_not_found(format!(
+                            "Table '{table}' not found"
+                        )));
+                    }
+                    Err(e) => return HttpOut::error(&e),
+                };
+            (Some(table), None, schema)
         }
-        Err(e) => return HttpOut::error(&e),
+        (None, Some(raw_uri), None) => {
+            let uri = raw_uri.trim().to_owned();
+            if uri.is_empty() {
+                return HttpOut::error(&ControlError::invalid_request(
+                    "iceberg_uri must not be empty",
+                ));
+            }
+            let ctrl = control.clone();
+            let uri_for_task = uri.clone();
+            let snapshot_id = parsed.snapshot_id;
+            let schema =
+                match spawn_checked(&control.global, "Catalog describe failed", move || {
+                    ctrl.describe_scan_schema(&goose_plan::ScanBinding::IcebergTable {
+                        location: uri_for_task,
+                        snapshot_id,
+                    })
+                })
+                .await
+                {
+                    Ok(Some(schema)) => schema,
+                    Ok(None) => {
+                        return HttpOut::error(&ControlError::table_not_found(format!(
+                            "Iceberg table '{uri}' not found"
+                        )));
+                    }
+                    Err(e) => return HttpOut::error(&e),
+                };
+            (None, Some(uri), schema)
+        }
+        (None, None, Some(scan)) => {
+            let label = match &scan {
+                goose_plan::ScanBinding::CatalogTable { name, .. } => Some(name.clone()),
+                _ => None,
+            };
+            let ctrl = control.clone();
+            let schema =
+                match spawn_checked(&control.global, "Catalog describe failed", move || {
+                    ctrl.describe_scan_schema(&scan)
+                })
+                .await
+                {
+                    Ok(Some(schema)) => schema,
+                    Ok(None) => {
+                        let msg = match &label {
+                            Some(name) => format!("Table '{name}' not found"),
+                            None => "Table not found".to_owned(),
+                        };
+                        return HttpOut::error(&ControlError::table_not_found(msg));
+                    }
+                    Err(e) => return HttpOut::error(&e),
+                };
+            (label, None, schema)
+        }
+        _ => unreachable!("target_count == 1"),
     };
     let fields: Vec<PlanField> = match schema
         .fields
@@ -201,11 +290,18 @@ pub(crate) async fn describe_table(req: &ParsedHttpRequest, control: &ControlPla
         Ok(fields) => fields,
         Err(e) => return HttpOut::error(&e),
     };
-    HttpOut::json(
-        200,
-        &json!({
+    let body = match (table_label, iceberg_label) {
+        (Some(table), _) => json!({
             "table": table,
             "fields": fields,
         }),
-    )
+        (None, Some(iceberg_uri)) => json!({
+            "iceberg_uri": iceberg_uri,
+            "fields": fields,
+        }),
+        (None, None) => json!({
+            "fields": fields,
+        }),
+    };
+    HttpOut::json(200, &body)
 }

@@ -203,11 +203,11 @@ fn partial_window_and_prefix_colocated_rollup_validate_soundly() {
         schema: expand_schema.clone(),
     };
     let agg_expr = goose_ir::Expr::Aggregate {
-        func: AggFunc::Sum,
+        func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum),
         args: vec![v.clone()],
         distinct: false,
         filter: None,
-        order_by: vec![],
+        order_by: Box::default(),
         data_type: DataType::Int64,
         ignore_nulls: false,
         limit: None,
@@ -310,11 +310,11 @@ fn partial_window_and_prefix_colocated_rollup_validate_soundly() {
         input: Box::new(pruned_expand),
         group_exprs: vec![k0.clone(), k1, k2, gid],
         aggr_exprs: vec![goose_ir::Expr::Aggregate {
-            func: AggFunc::Sum,
+            func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum),
             args: vec![v.clone()],
             distinct: false,
             filter: None,
-            order_by: vec![],
+            order_by: Box::default(),
             data_type: DataType::Int64,
             ignore_nulls: false,
             limit: None,

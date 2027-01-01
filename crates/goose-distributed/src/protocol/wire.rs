@@ -255,6 +255,8 @@ pub enum WireMessage {
     },
 
     OpenJob {
+        required_udfs: Vec<goose_ir::FunctionId>,
+        required_aggregates: Vec<goose_ir::ExternalAggregateRef>,
         profile_shuffle: bool,
         job_id: u64,
         #[rkyv(with = rkyv::with::AsBox)]
@@ -497,12 +499,16 @@ impl std::fmt::Debug for WireMessage {
                 .field("edges", edges)
                 .finish(),
             Self::OpenJob {
+                required_udfs,
+                required_aggregates,
                 profile_shuffle,
                 job_id,
                 scan_credit,
                 read_limits,
             } => f
                 .debug_struct("OpenJob")
+                .field("required_udfs", required_udfs)
+                .field("required_aggregates", required_aggregates)
                 .field("profile_shuffle", profile_shuffle)
                 .field("job_id", job_id)
                 .field("scan_credit", scan_credit)
@@ -729,11 +735,11 @@ impl std::fmt::Debug for WireMessage {
 }
 
 /// Current worker RPC envelope version.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// Peers must agree on the derived `rkyv` control layout and the stage frame layout. Every
 /// control and stage frame ends with this tag.
-const WORKER_LAYOUT: [u8; 4] = *b"XARL";
+const WORKER_LAYOUT: [u8; 4] = *b"XAR7";
 
 pub(crate) fn incompatible_version(peer: u32) -> DistributedError {
     DistributedError::data_corruption(format!(

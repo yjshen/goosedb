@@ -794,9 +794,9 @@ mod scan_projection_tests {
         use goose_ir::AggFunc::*;
         for func in [SkewnessSamp, SkewnessPop, KurtosisSamp, KurtosisPop] {
             let expr = goose_ir::Expr::Aggregate {
-                func,
+                func: func.into(),
                 args: vec![goose_ir::lit(1i64)],
-                order_by: vec![],
+                order_by: Box::default(),
                 distinct: false,
                 ignore_nulls: false,
                 limit: None,
@@ -1052,10 +1052,10 @@ fn ordered_set_without_sort_key_is_rejected_before_execution() {
             args.push(Expr::Literal(ScalarValue::Float64(0.9)));
         }
         let expr = Expr::Aggregate {
-            func,
+            func: func.into(),
             args,
             distinct: false,
-            order_by: vec![],
+            order_by: Box::default(),
             filter: None,
             data_type: DataType::Int64,
             ignore_nulls: false,
@@ -1217,6 +1217,8 @@ fn worker_open_encodes_read_caps_only_when_configured() {
             )),
         ] {
             let message = WireMessage::OpenJob {
+                required_udfs: vec![],
+                required_aggregates: vec![],
                 profile_shuffle: false,
                 job_id: 19,
                 read_limits: limits.clone(),
@@ -1705,11 +1707,11 @@ fn pruned_partial_rollup_roundtrips_and_rejects_invalid_specs() {
         ignore_nulls: false,
     };
     let agg_expr = Expr::Aggregate {
-        func: AggFunc::Sum,
+        func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum),
         args: vec![goose_ir::col("v")],
         distinct: false,
         filter: None,
-        order_by: vec![],
+        order_by: Box::default(),
         data_type: DataType::Int64,
         ignore_nulls: false,
         limit: None,

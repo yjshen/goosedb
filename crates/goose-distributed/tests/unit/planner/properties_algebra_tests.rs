@@ -440,9 +440,9 @@ fn build_multi_table_case(
     let root_schema = root.schema();
     if case.root_agg > 0 {
         let count_expr = Expr::Aggregate {
-            func: AggFunc::Count,
+            func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Count),
             args: vec![],
-            order_by: vec![],
+            order_by: Box::default(),
             distinct: false,
             filter: None,
             data_type: DataType::Int64,
@@ -458,9 +458,9 @@ fn build_multi_table_case(
         let mut aggr_fields = vec![Field::new("cnt", DataType::Int64, false)];
         if let Some(col_name) = sum_target {
             aggr_exprs.push(Expr::Aggregate {
-                func: AggFunc::Sum,
+                func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum),
                 args: vec![col(&col_name)],
-                order_by: vec![],
+                order_by: Box::default(),
                 distinct: false,
                 filter: None,
                 data_type: DataType::Int64,

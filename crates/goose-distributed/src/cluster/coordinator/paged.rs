@@ -384,6 +384,7 @@ impl Coordinator {
             None
         };
         let lease_server = self.lease_server(worker_addrs)?;
+        let required_udfs = crate::protocol::plan_codec::validate_physical_plan(plan, 0)?;
         let start = run_workers(
             &stages.failure,
             job_id,
@@ -392,10 +393,11 @@ impl Coordinator {
             auth_snapshot.as_ref(),
             |_, addr| match send_rpc_with_auth(
                 addr,
-                &crate::cluster::scan_credit::CreditJob::open_message(
+                &crate::cluster::scan_credit::CreditJob::open_with_requirements(
                     job_id,
                     credit_server.as_ref(),
                     addr,
+                    &required_udfs,
                 )?,
                 auth_snapshot.as_ref(),
             )
@@ -412,7 +414,8 @@ impl Coordinator {
             worker_addrs,
             None,
             auth_snapshot.as_ref(),
-        );
+        )
+        .with_requirements(required_udfs);
         // Install `PagedTcpJobGuard` immediately so any error or unwind during stage execution
         // or directory construction always broadcasts `ClearJob` to every opened worker.
         let mut guard = PagedTcpJobGuard {

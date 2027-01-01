@@ -566,10 +566,10 @@ fn hash_agg_promoted_utf8_dedup_and_count_distinct_memory_limit() {
         )),
     );
     let count_distinct_expr = Expr::Aggregate {
-        func: AggFunc::Count,
+        func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Count),
         args: vec![goose_ir::col_ref(cd_schema.field(1))],
 
-        order_by: Vec::new(),
+        order_by: Box::default(),
         distinct: true,
         filter: None,
         data_type: DataType::Int64,
@@ -2407,10 +2407,10 @@ fn streaming_partial_hashagg_rejects_indivisible_state_and_releases_memory() {
     let catalog = HashMap::new();
     let ctx = ExecutionContext::local(&cfg, &catalog).with_memory_pool(Arc::clone(&pool));
     let string_agg = goose_ir::Expr::Aggregate {
-        func: goose_ir::AggFunc::StringAgg,
+        func: goose_ir::AggregateFunctionRef::Builtin(goose_ir::AggFunc::StringAgg),
         args: vec![col("value"), goose_ir::lit("x".repeat(12 * 1024))],
 
-        order_by: Vec::new(),
+        order_by: Box::default(),
         distinct: false,
         filter: None,
         data_type: DataType::Utf8,
@@ -2536,10 +2536,10 @@ fn streaming_partial_string_agg_retries_large_batches_and_merges_in_input_order(
     let catalog = memory_catalog("strings", &input, batches);
 
     let string_agg = goose_ir::Expr::Aggregate {
-        func: goose_ir::AggFunc::StringAgg,
+        func: goose_ir::AggregateFunctionRef::Builtin(goose_ir::AggFunc::StringAgg),
         args: vec![col("value"), col("separator")],
 
-        order_by: Vec::new(),
+        order_by: Box::default(),
         distinct: false,
         filter: None,
         data_type: DataType::Utf8,
@@ -2622,10 +2622,10 @@ fn streaming_partial_approx_distinct_avoids_over_budget_dense_sketches() {
         input: Box::new(input),
         group_exprs: Vec::new(),
         aggr_exprs: vec![goose_ir::Expr::Aggregate {
-            func: goose_ir::AggFunc::ApproxCountDistinct,
+            func: goose_ir::AggregateFunctionRef::Builtin(goose_ir::AggFunc::ApproxCountDistinct),
             args: vec![col("value"), goose_ir::lit(0.0040625_f64)],
 
-            order_by: Vec::new(),
+            order_by: Box::default(),
             distinct: false,
             filter: None,
             data_type: DataType::Int64,
@@ -2885,11 +2885,11 @@ fn centered_int_stddev_partial_spills_under_tight_pool_and_matches_exact() {
         Field::new("v", DataType::Int64, true),
     ]);
     let stddev_expr = Expr::Aggregate {
-        func: AggFunc::StddevSampCentered,
+        func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::StddevSampCentered),
         args: vec![col("v")],
         distinct: false,
         filter: None,
-        order_by: vec![],
+        order_by: Box::default(),
         data_type: DataType::Float64,
         ignore_nulls: false,
         limit: None,

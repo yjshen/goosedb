@@ -56,15 +56,36 @@ pub struct CreditJob {
 }
 
 impl CreditJob {
+    #[cfg(feature = "test-utils")]
     pub fn open_message(
         job_id: u64,
         job: Option<&CreditJob>,
         addr: &str,
+        required_udfs: &[goose_ir::FunctionId],
+    ) -> Result<WireMessage, DistributedError> {
+        Self::open_with_requirements(
+            job_id,
+            job,
+            addr,
+            &crate::protocol::plan_codec::JobRequirements {
+                scalars: required_udfs.into(),
+                ..Default::default()
+            },
+        )
+    }
+
+    pub(crate) fn open_with_requirements(
+        job_id: u64,
+        job: Option<&CreditJob>,
+        addr: &str,
+        required_udfs: &crate::protocol::plan_codec::JobRequirements,
     ) -> Result<WireMessage, DistributedError> {
         let budget = goose_vector::ScanByteBudget::current();
         let read_limits = budget.read_limits().cloned().unwrap_or_default();
         if !budget.requires_scan_credit() {
             return Ok(WireMessage::OpenJob {
+                required_udfs: required_udfs.scalars.to_vec(),
+                required_aggregates: required_udfs.aggregates.to_vec(),
                 profile_shuffle: goose_exec::metrics::shuffle::enabled(),
                 job_id,
                 scan_credit: None,
@@ -91,6 +112,8 @@ impl CreditJob {
             job.server.endpoint.clone()
         };
         Ok(WireMessage::OpenJob {
+            required_udfs: required_udfs.scalars.to_vec(),
+            required_aggregates: required_udfs.aggregates.to_vec(),
             profile_shuffle: goose_exec::metrics::shuffle::enabled(),
             job_id,
             scan_credit: Some((addr.into(), endpoint)),

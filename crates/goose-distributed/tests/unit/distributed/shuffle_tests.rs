@@ -388,11 +388,11 @@ fn high_cardinality_partial_shuffle_preserves_reproducible_bucket_digests_across
         Arc::new(MemoryTableSource::new("t", (*schema).clone(), batches));
     let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([("t".to_string(), table)]);
     let aggr_expr = Expr::Aggregate {
-        func: AggFunc::Sum,
+        func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum),
         args: vec![goose_ir::col("v")],
         distinct: false,
         filter: None,
-        order_by: vec![],
+        order_by: Box::default(),
         data_type: DataType::Decimal(38, 2),
         ignore_nulls: false,
         limit: None,

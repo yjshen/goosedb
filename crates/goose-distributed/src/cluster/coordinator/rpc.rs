@@ -532,3 +532,38 @@ fn run_tasks<I: Send, T: Send>(
         None => Ok(results.into_iter().flatten().collect()),
     }
 }
+
+pub(super) fn open_job_on_workers(
+    coordinator: &super::Coordinator,
+    failure: &Mutex<Option<DistributedError>>,
+    job_id: u64,
+    worker_addrs: &[String],
+    credit_server: Option<&crate::cluster::scan_credit::CreditJob>,
+    required_udfs: &crate::protocol::plan_codec::JobRequirements,
+    auth: Option<&crate::transport::RpcAuthToken>,
+) -> Result<Vec<()>, DistributedError> {
+    run_workers(
+        failure,
+        job_id,
+        worker_addrs,
+        worker_addrs.len(),
+        auth,
+        |_, addr| {
+            let open = crate::cluster::scan_credit::CreditJob::open_with_requirements(
+                job_id,
+                credit_server,
+                addr,
+                required_udfs,
+            )?;
+            match crate::transport::send_rpc_with_auth(addr, &open, auth)
+                .map_err(|e| (*e).clone())?
+            {
+                WireMessage::Ack => {
+                    coordinator.uncleared.clear(addr, auth);
+                    Ok(())
+                }
+                _ => Err(DistributedError::transport("Unexpected OpenJob response")),
+            }
+        },
+    )
+}

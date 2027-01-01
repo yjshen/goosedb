@@ -364,13 +364,13 @@ fn c3_skewed_hash_agg_final_single_and_distinct_tcp() {
         Field::new("a", DataType::Float64, true).with_id(goose_ir::next_column_id()),
     ]);
     let avg_expr = Expr::Aggregate {
-        func: AggFunc::Avg,
+        func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Avg),
         args: vec![val_col],
         distinct: false,
         ignore_nulls: false,
         limit: None,
         filter: None,
-        order_by: vec![],
+        order_by: Box::default(),
         data_type: DataType::Float64,
     };
     let single_plan = PhysicalPlan::HashAgg {

@@ -227,6 +227,7 @@ struct InFlight {
 }
 
 pub struct StageRoster<'a> {
+    required_udfs: crate::protocol::plan_codec::JobRequirements,
     pub(crate) restart_required: AtomicBool,
     membership: Option<StageMembership<'a>>,
     auth: Option<&'a RpcAuthToken>,
@@ -250,6 +251,7 @@ impl<'a> StageRoster<'a> {
         auth: Option<&'a RpcAuthToken>,
     ) -> Self {
         Self {
+            required_udfs: Default::default(),
             restart_required: AtomicBool::new(false),
             membership,
             auth,
@@ -394,6 +396,27 @@ impl<'a> StageRoster<'a> {
         !members.lost.contains(addr) && members.instances.get(addr).is_none_or(|id| *id == instance)
     }
 
+    pub fn with_required_udfs(mut self, required: Arc<[goose_ir::FunctionId]>) -> Self {
+        self.required_udfs.scalars = required;
+        self
+    }
+
+    pub fn with_required_aggregates(
+        mut self,
+        calls: Arc<[goose_ir::ExternalAggregateRef]>,
+    ) -> Self {
+        self.required_udfs.aggregates = calls;
+        self
+    }
+
+    pub(crate) fn with_requirements(
+        self,
+        required: crate::protocol::plan_codec::JobRequirements,
+    ) -> Self {
+        self.with_required_udfs(required.scalars)
+            .with_required_aggregates(required.aggregates)
+    }
+
     pub fn discovers_members(&self) -> bool {
         self.membership.is_some()
     }
@@ -468,10 +491,20 @@ impl<'a> StageRoster<'a> {
             if !replacement && m.lost.contains(&addr) {
                 continue;
             }
-            if replacement || !m.opened.contains(&addr) {
+            // When the job requires external UDFs, admit any worker whose
+            // current instance generation has not yet been verified on this
+            // roster (covers a same-address restart before first discovery).
+            let unverified_instance =
+                !self.required_udfs.is_empty() && !m.instances.contains_key(&addr);
+            if replacement || unverified_instance || !m.opened.contains(&addr) {
                 let previous = m.instances.get(&addr).copied();
                 let open =
-                    crate::cluster::scan_credit::CreditJob::open_message(job, credit_job, &addr)?;
+                    crate::cluster::scan_credit::CreditJob::open_with_requirements(
+                        job,
+                        credit_job,
+                        &addr,
+                        &self.required_udfs,
+                    )?;
                 let reply = parking_lot::MutexGuard::unlocked(&mut m, || {
                     send_rpc_with_auth(&addr, &open, self.auth)
                 });
@@ -1022,7 +1055,13 @@ impl<'a> StageRoster<'a> {
                 vec![preferred.to_owned()]
             } else {
                 self.workers_for(env.job_id, env.credit_job, require_direct)
-                    .map_err(|e| failures.take().unwrap_or(e))?
+                    .map_err(|e| {
+                        if e.code == ErrorCode::Transport {
+                            failures.take().unwrap_or(e)
+                        } else {
+                            e
+                        }
+                    })?
             };
             workers.sort_by_key(|w| w != preferred);
             let mut message = template.clone();

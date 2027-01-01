@@ -731,13 +731,13 @@ pub(crate) fn try_match_stacked_witness(
 
     let mut add_ext = |func: goose_ir::AggFunc, val_field: &Field, tag: &str| -> Field {
         let expr = Expr::Aggregate {
-            func,
+            func: func.into(),
             args: vec![col_ref(val_field)],
             distinct: false,
             ignore_nulls: false,
             limit: None,
             filter: None,
-            order_by: vec![],
+            order_by: Box::default(),
             data_type: val_field.data_type.clone(),
         };
         if let Some(pos) = aggr_exprs.iter().position(|e| e == &expr) {

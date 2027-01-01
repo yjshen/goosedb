@@ -111,6 +111,8 @@ fn disconnect_clears_only_owned_jobs() {
     let new = tunnel();
     let open = |dispatcher: &goose_distributed::WorkerTunnelDispatcher, job_id| {
         let msg = WireMessage::OpenJob {
+            required_udfs: vec![],
+            required_aggregates: vec![],
             job_id,
             scan_credit: Some((
                 worker.addr(),

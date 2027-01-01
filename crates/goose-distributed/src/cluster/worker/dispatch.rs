@@ -109,6 +109,28 @@ fn dispatch_worker_request(
     socket: Option<ResultChannel>,
     reply_guard: &mut Option<ReplyGuard>,
 ) -> WireMessage {
+    if let WireMessage::OpenJob {
+        required_udfs,
+        required_aggregates,
+        ..
+    } = &msg
+    {
+        let worker = state
+            .config
+            .worker_id
+            .as_deref()
+            .unwrap_or(&state.local_addr);
+        for call in required_aggregates {
+            if let Err(e) = state.config.udf_registry.restore_aggregate(call, worker) {
+                return WireMessage::error(e.code, e.message);
+            }
+        }
+        for id in required_udfs {
+            if let Err(e) = state.config.udf_registry.require(id, worker) {
+                return WireMessage::error(e.code, e.message);
+            }
+        }
+    }
     // Close admission at the job boundary. Leased queries may be between stages.
     if let WireMessage::OpenJob { job_id, .. } = &msg
         && !*state.accepting_stages.lock()
@@ -342,6 +364,8 @@ fn dispatch_worker_request(
         }
         WireMessage::Ping { .. } => state.status_reply(state.active_tasks()),
         WireMessage::OpenJob {
+            required_udfs: _,
+            required_aggregates: _,
             profile_shuffle,
             job_id,
             scan_credit: Some((worker, endpoint)),
@@ -373,6 +397,8 @@ fn dispatch_worker_request(
                 .map_or_else(io_err, |()| WireMessage::Ack)
         }
         WireMessage::OpenJob {
+            required_udfs: _,
+            required_aggregates: _,
             profile_shuffle,
             job_id,
             scan_credit: None,

@@ -903,30 +903,16 @@ impl Coordinator {
                         None
                     };
                 let lease_server = self.lease_server(worker_addrs)?;
+                let required_udfs = crate::protocol::plan_codec::validate_physical_plan(plan, 0)?;
                 let open_job_t0 = Instant::now();
-                let start = run_workers(
+                let start = rpc::open_job_on_workers(
+                    self,
                     &stages.failure,
                     job_id,
                     worker_addrs,
-                    worker_addrs.len(),
+                    credit_server.as_ref(),
+                    &required_udfs,
                     auth_snapshot.as_ref(),
-                    |_, addr| match send_rpc_with_auth(
-                        addr,
-                        &crate::cluster::scan_credit::CreditJob::open_message(
-                            job_id,
-                            credit_server.as_ref(),
-                            addr,
-                        )?,
-                        auth_snapshot.as_ref(),
-                    )
-                    .map_err(|e| (*e).clone())?
-                    {
-                        WireMessage::Ack => {
-                            self.uncleared.clear(addr, auth_snapshot.as_ref());
-                            Ok(())
-                        }
-                        _ => Err(DistributedError::transport("Unexpected OpenJob response")),
-                    },
                 );
                 let open_job_ns = open_job_t0.elapsed().as_nanos() as u64;
                 let memory_limit_bytes = config.memory_limit_bytes.map(|n| n as u64);
@@ -937,7 +923,8 @@ impl Coordinator {
                     worker_addrs,
                     membership.filter(|_| !fixed),
                     auth_snapshot.as_ref(),
-                );
+                )
+                .with_requirements(required_udfs);
                 let output_started = Arc::new(AtomicBool::new(false));
                 let guarded_output = output.map(|sink| {
                     let started = output_started.clone();
@@ -1348,11 +1335,16 @@ impl Coordinator {
                                 return Err(err);
                             }
                             tried_transport.insert(current_addr.clone());
-                            if let Ok(live) = env.roster.workers(env.job_id, env.credit_job)
-                                && let Some(alt) =
-                                    live.into_iter().find(|a| !tried_transport.contains(a))
-                            {
-                                current_addr = alt;
+                            match env.roster.workers(env.job_id, env.credit_job) {
+                                Ok(live) => {
+                                    if let Some(alt) =
+                                        live.into_iter().find(|a| !tried_transport.contains(a))
+                                    {
+                                        current_addr = alt;
+                                    }
+                                }
+                                Err(roster_err) if roster_err.code == ErrorCode::Transport => {}
+                                Err(roster_err) => return Err(roster_err),
                             }
                             last_err = Some(err);
                         }

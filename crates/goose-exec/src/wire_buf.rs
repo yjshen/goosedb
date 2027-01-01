@@ -23,7 +23,7 @@ use goose_ir::Schema;
 
 use crate::error::ExecError;
 
-const MAX_ARCHIVE_DEPTH: usize = 256;
+const MAX_ARCHIVE_DEPTH: usize = 2048;
 
 /// Little-endian byte buffer writer for compact in-memory and wire state encoding.
 pub struct BufWriter {

@@ -72,12 +72,12 @@ fn grouping_metadata_roundtrip_validates_types_width_and_mode() {
     );
 
     let mut ordered = goose_ir::Expr::Aggregate {
-        func: goose_ir::AggFunc::ArrayAgg,
+        func: goose_ir::AggregateFunctionRef::Builtin(goose_ir::AggFunc::ArrayAgg),
         args: vec![col("k")],
         data_type: DataType::Variant,
         distinct: false,
         filter: None,
-        order_by: vec![SortExpr::new(col("k"), false, true)],
+        order_by: vec![SortExpr::new(col("k"), false, true)].into(),
         ignore_nulls: false,
         limit: None,
     };

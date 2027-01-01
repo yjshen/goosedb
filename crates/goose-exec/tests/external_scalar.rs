@@ -1006,3 +1006,155 @@ fn planner_rejects_fallible_or_volatile_external_lead_default_and_volatile_filte
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::NotSupported);
 }
+
+#[test]
+fn subquery_hash_join_rejects_external_scalar_residual_locally() {
+    use goose_exec::PhysicalPlanner;
+    use goose_ir::{BinaryOp, JoinKind, JoinType, LogicalPlan, MarkInSpec, col_ref, next_column_id};
+    use goose_vector::{MemoryTableSource, RowVector, TableSource};
+
+    let lk = Field::new("k", DataType::Int64, false).with_id(next_column_id());
+    let lv = Field::new("v", DataType::Int64, false).with_id(next_column_id());
+    let rk = Field::new("k", DataType::Int64, false).with_id(next_column_id());
+    let rv = Field::new("v", DataType::Int64, false).with_id(next_column_id());
+    let left_schema = Schema::new(vec![lk.clone(), lv.clone()]);
+    let right_schema = Schema::new(vec![rk.clone(), rv.clone()]);
+
+    let residual = Expr::BinaryExpr {
+        left: Box::new(Expr::ExternalScalar {
+            udf: Box::new(ExternalScalarRef {
+                id: goose_ir::FunctionId::new("test", "TEST_DOUBLE", 1),
+                payload: vec![],
+                argument_types: vec![DataType::Int64],
+                return_type: DataType::Int64,
+                volatility: Volatility::Immutable,
+                fallibility: Fallibility::Infallible,
+                nullable: false,
+                null_handling: goose_ir::NullHandling::Strict,
+            }),
+            args: vec![col_ref(&lv)],
+        }),
+        op: BinaryOp::Gt,
+        right: Box::new(col_ref(&rv)),
+        data_type: DataType::Boolean,
+    };
+    let eq_key = Expr::BinaryExpr {
+        left: Box::new(col_ref(&lk)),
+        op: BinaryOp::Eq,
+        right: Box::new(col_ref(&rk)),
+        data_type: DataType::Boolean,
+    };
+    let join_condition = Expr::BinaryExpr {
+        left: Box::new(eq_key),
+        op: BinaryOp::And,
+        right: Box::new(residual.clone()),
+        data_type: DataType::Boolean,
+    };
+
+    let make_catalog = |right_k: i64| {
+        let l_batch = RowVector::new(
+            Arc::new(left_schema.clone()),
+            vec![
+                Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(1)]).unwrap(),
+                Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(5)]).unwrap(),
+            ],
+        )
+        .unwrap();
+        let r_batch = RowVector::new(
+            Arc::new(right_schema.clone()),
+            vec![
+                Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(right_k)]).unwrap(),
+                Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(8)]).unwrap(),
+            ],
+        )
+        .unwrap();
+        std::collections::HashMap::from([
+            (
+                "l".into(),
+                Arc::new(MemoryTableSource::new("l", left_schema.clone(), vec![l_batch]))
+                    as Arc<dyn TableSource>,
+            ),
+            (
+                "r".into(),
+                Arc::new(MemoryTableSource::new("r", right_schema.clone(), vec![r_batch]))
+                    as Arc<dyn TableSource>,
+            ),
+        ])
+    };
+
+    let config = ExecutionConfig::default().with_num_drivers(1);
+    let matching_catalog = make_catalog(1);
+    let non_matching_catalog = make_catalog(2);
+
+    for join_type in [JoinType::LeftMark, JoinType::LeftMarkIn, JoinType::Single] {
+        let out_field = match join_type {
+            JoinType::Single => Field::new("val", DataType::Int64, true).with_id(next_column_id()),
+            _ => Field::new("mark", DataType::Boolean, true).with_id(next_column_id()),
+        };
+        let out_schema = Schema::new(vec![lk.clone(), lv.clone(), out_field]);
+        let (kind, condition) = match join_type {
+            JoinType::LeftMarkIn => (
+                JoinKind::MarkIn(Box::new(MarkInSpec {
+                    left_expr: col_ref(&lk),
+                    right_expr: col_ref(&rk),
+                })),
+                Some(residual.clone()),
+            ),
+            other => (JoinKind::Regular(other), Some(join_condition.clone())),
+        };
+
+        // 1. Local PhysicalPlanner::plan validation rejects LeftMark / LeftMarkIn / Single.
+        let logical = LogicalPlan::Join {
+            left: Box::new(LogicalPlan::TableScan(goose_ir::TableScanSpec::new(
+                "l",
+                left_schema.clone(),
+            ))),
+            right: Box::new(LogicalPlan::TableScan(goose_ir::TableScanSpec::new(
+                "r",
+                right_schema.clone(),
+            ))),
+            kind,
+            condition,
+            schema: out_schema.clone(),
+        };
+        let planner = PhysicalPlanner::new(&config, &matching_catalog);
+        let plan_err = planner.plan(&logical).unwrap_err();
+        assert_eq!(
+            plan_err.code,
+            ErrorCode::NotSupported,
+            "planner must reject external scalar residual on {join_type:?}"
+        );
+
+        // 2. Direct physical execution also rejects both matching and non-matching inputs.
+        let physical = PhysicalPlan::HashJoin {
+            build_side: Default::default(),
+            left: Box::new(PhysicalPlan::Scan {
+                spec: goose_ir::TableScanSpec::new("l", left_schema.clone()),
+            }),
+            right: Box::new(PhysicalPlan::Scan {
+                spec: goose_ir::TableScanSpec::new("r", right_schema.clone()),
+            }),
+            join_type,
+            on: vec![(col_ref(&lk), col_ref(&rk))],
+            null_equals_null: vec![false],
+            filter: Some(residual.clone()),
+            schema: out_schema,
+            output_projection: None,
+        };
+        for (label, catalog) in [
+            ("matching", &matching_catalog),
+            ("non-matching", &non_matching_catalog),
+        ] {
+            let exec_err = execute_physical_plan(
+                &physical,
+                &ExecutionContext::local(&config, catalog),
+            )
+            .unwrap_err();
+            assert_eq!(
+                exec_err.code,
+                ErrorCode::NotSupported,
+                "executor must reject external scalar residual on {join_type:?} ({label})"
+            );
+        }
+    }
+}

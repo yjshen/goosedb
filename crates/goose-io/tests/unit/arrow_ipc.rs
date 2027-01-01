@@ -126,3 +126,81 @@ fn ipc_reports_cut_streams_and_never_returns_partial_batches() {
         assert!(err.to_string().contains("peer reset"), "{cutoff}: {err:?}");
     }
 }
+
+#[test]
+fn ipc_rejects_compact_nested_list_exceeding_variant_batch_limit() {
+    use arrow_array::{BooleanArray, ListArray, NullArray, RecordBatch};
+    use arrow_buffer::OffsetBuffer;
+
+    let encode_single_col = |field: arrow_schema::Field, col: arrow_array::ArrayRef| -> Vec<u8> {
+        let schema = Arc::new(ArrowSchema::new(vec![field]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![col]).unwrap();
+        let mut bytes = Vec::new();
+        {
+            let mut writer = StreamWriter::try_new(&mut bytes, &schema).unwrap();
+            writer.write(&batch).unwrap();
+            writer.finish().unwrap();
+        }
+        bytes
+    };
+
+    // 1-row List<Boolean> with 100,000 non-null booleans (~12.5 KB Arrow -> ~800 KB Variant entries).
+    let bool_item = Arc::new(arrow_schema::Field::new("item", A::Boolean, false));
+    let bool_values = Arc::new(BooleanArray::from(vec![true; 100_000]));
+    let bool_list = ListArray::new(
+        bool_item.clone(),
+        OffsetBuffer::new(vec![0i32, 100_000].into()),
+        bool_values,
+        None,
+    );
+    let bool_ipc = encode_single_col(
+        arrow_schema::Field::new("flags", A::List(bool_item.clone()), false),
+        Arc::new(bool_list),
+    );
+    let mut reader = ArrowIpcStreamReader::with_batch_limit(bool_ipc.as_slice(), 512 * 1024)
+        .expect("stream schema should open within 512 KiB");
+    let err = reader.next_batch().unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("materialized batch exceeds byte limit"),
+        "expected materialized byte limit error, got {err}"
+    );
+
+    // 1-row List<Null> with 100,000 nulls (0 bytes child buffer -> ~800 KB Variant entries).
+    let null_item = Arc::new(arrow_schema::Field::new("item", A::Null, true));
+    let null_list = ListArray::new(
+        null_item.clone(),
+        OffsetBuffer::new(vec![0i32, 100_000].into()),
+        Arc::new(NullArray::new(100_000)),
+        None,
+    );
+    let null_ipc = encode_single_col(
+        arrow_schema::Field::new("nulls", A::List(null_item), false),
+        Arc::new(null_list),
+    );
+    let mut reader = ArrowIpcStreamReader::with_batch_limit(null_ipc.as_slice(), 512 * 1024)
+        .expect("stream schema should open within 512 KiB");
+    let err = reader.next_batch().unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("materialized batch exceeds byte limit"),
+        "expected materialized byte limit error for List<Null>, got {err}"
+    );
+
+    // Small 1-row List<Boolean> fits cleanly inside 512 KiB.
+    let small_list = ListArray::new(
+        bool_item.clone(),
+        OffsetBuffer::new(vec![0i32, 100].into()),
+        Arc::new(BooleanArray::from(vec![true; 100])),
+        None,
+    );
+    let small_ipc = encode_single_col(
+        arrow_schema::Field::new("flags", A::List(bool_item), false),
+        Arc::new(small_list),
+    );
+    let mut reader =
+        ArrowIpcStreamReader::with_batch_limit(small_ipc.as_slice(), 512 * 1024).unwrap();
+    let batch = reader.next_batch().unwrap().expect("expected 1 batch");
+    assert_eq!(batch.num_rows, 1);
+    assert!(reader.next_batch().unwrap().is_none());
+}

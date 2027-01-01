@@ -1308,6 +1308,7 @@ pub(crate) fn validate_external_scalars(plan: &PhysicalPlan) -> exn::Result<(), 
             P::HashJoin {
                 left,
                 right,
+                join_type,
                 on,
                 filter,
                 ..
@@ -1317,7 +1318,11 @@ pub(crate) fn validate_external_scalars(plan: &PhysicalPlan) -> exn::Result<(), 
                     validate_expr_external_scalars(r, false, false)?;
                 }
                 if let Some(flt) = filter {
-                    validate_expr_external_scalars(flt, true, false)?;
+                    let allow_external = !matches!(
+                        join_type,
+                        JoinType::LeftMark | JoinType::LeftMarkIn | JoinType::Single
+                    );
+                    validate_expr_external_scalars(flt, allow_external, false)?;
                 }
                 stack.push(right);
                 stack.push(left);

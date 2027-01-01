@@ -18,6 +18,8 @@ use std::io::Read;
 use std::io::Write;
 use std::sync::Arc;
 
+use arrow_array::Array;
+use arrow_array::cast::AsArray;
 use arrow_buffer::Buffer;
 use arrow_ipc::reader::StreamDecoder;
 use arrow_ipc::writer::StreamWriter;
@@ -42,6 +44,351 @@ const MAX_COLLECT_ROWS: usize = 1 << 27;
 const MAX_COLLECT_BATCHES: usize = 65_536;
 const COLUMN_OVERHEAD: usize =
     std::mem::size_of::<goose_vector::Vector>() + 3 * std::mem::size_of::<usize>();
+const VARIANT_ENTRY_BYTES: usize = std::mem::size_of::<goose_ir::variant::Entry>();
+const VARIANT_CONTAINER_TRAILER_BYTES: usize = 8;
+
+fn is_nested_arrow_type(dt: &A) -> bool {
+    matches!(
+        dt,
+        A::List(_) | A::LargeList(_) | A::FixedSizeList(_, _) | A::Struct(_) | A::Map(_, _)
+    )
+}
+
+fn charge_checked(total: &mut usize, add: usize, budget: usize) -> exn::Result<(), IoError> {
+    *total = total
+        .checked_add(add)
+        .filter(|&next| next <= budget)
+        .ok_or_else(|| invalid("materialized batch exceeds byte limit"))?;
+    Ok(())
+}
+
+fn mul_checked(a: usize, b: usize) -> exn::Result<usize, IoError> {
+    a.checked_mul(b)
+        .ok_or_else(|| invalid("materialized batch exceeds byte limit").into())
+}
+
+fn offset_span_i32(offsets: &[i32], start: usize, len: usize) -> exn::Result<usize, IoError> {
+    let end_idx = start
+        .checked_add(len)
+        .ok_or_else(|| invalid("Arrow offset index overflow"))?;
+    let lo = usize::try_from(*offsets.get(start).ok_or_else(|| invalid("invalid offset index"))?)
+        .map_err(invalid)?;
+    let hi = usize::try_from(*offsets.get(end_idx).ok_or_else(|| invalid("invalid offset index"))?)
+        .map_err(invalid)?;
+    hi.checked_sub(lo)
+        .ok_or_else(|| invalid("non-monotonic Arrow offsets").into())
+}
+
+fn offset_span_i64(offsets: &[i64], start: usize, len: usize) -> exn::Result<usize, IoError> {
+    let end_idx = start
+        .checked_add(len)
+        .ok_or_else(|| invalid("Arrow offset index overflow"))?;
+    let lo = usize::try_from(*offsets.get(start).ok_or_else(|| invalid("invalid offset index"))?)
+        .map_err(invalid)?;
+    let hi = usize::try_from(*offsets.get(end_idx).ok_or_else(|| invalid("invalid offset index"))?)
+        .map_err(invalid)?;
+    hi.checked_sub(lo)
+        .ok_or_else(|| invalid("non-monotonic Arrow offsets").into())
+}
+
+fn child_range_i32(
+    offsets: &[i32],
+    start: usize,
+    len: usize,
+    values_len: usize,
+) -> exn::Result<(usize, usize), IoError> {
+    let end_idx = start
+        .checked_add(len)
+        .ok_or_else(|| invalid("Arrow offset index overflow"))?;
+    let lo = usize::try_from(*offsets.get(start).ok_or_else(|| invalid("invalid offset index"))?)
+        .map_err(invalid)?;
+    let hi = usize::try_from(*offsets.get(end_idx).ok_or_else(|| invalid("invalid offset index"))?)
+        .map_err(invalid)?;
+    let span = hi
+        .checked_sub(lo)
+        .ok_or_else(|| invalid("non-monotonic Arrow offsets"))?;
+    if hi > values_len {
+        exn::bail!(invalid("Arrow offset exceeds child array length"));
+    }
+    Ok((lo, span))
+}
+
+fn child_range_i64(
+    offsets: &[i64],
+    start: usize,
+    len: usize,
+    values_len: usize,
+) -> exn::Result<(usize, usize), IoError> {
+    let end_idx = start
+        .checked_add(len)
+        .ok_or_else(|| invalid("Arrow offset index overflow"))?;
+    let lo = usize::try_from(*offsets.get(start).ok_or_else(|| invalid("invalid offset index"))?)
+        .map_err(invalid)?;
+    let hi = usize::try_from(*offsets.get(end_idx).ok_or_else(|| invalid("invalid offset index"))?)
+        .map_err(invalid)?;
+    let span = hi
+        .checked_sub(lo)
+        .ok_or_else(|| invalid("non-monotonic Arrow offsets"))?;
+    if hi > values_len {
+        exn::bail!(invalid("Arrow offset exceeds child array length"));
+    }
+    Ok((lo, span))
+}
+
+fn charge_map_keys(
+    keys: &dyn Array,
+    start: usize,
+    len: usize,
+    total: &mut usize,
+    budget: usize,
+) -> exn::Result<(), IoError> {
+    let entry_header = VARIANT_ENTRY_BYTES + 4;
+    match keys.data_type() {
+        A::Utf8 => {
+            charge_checked(total, mul_checked(len, entry_header)?, budget)?;
+            let payload = offset_span_i32(keys.as_string::<i32>().value_offsets(), start, len)?;
+            charge_checked(total, payload, budget)
+        }
+        A::LargeUtf8 => {
+            charge_checked(total, mul_checked(len, entry_header)?, budget)?;
+            let payload = offset_span_i64(keys.as_string::<i64>().value_offsets(), start, len)?;
+            charge_checked(total, payload, budget)
+        }
+        A::Utf8View => {
+            charge_checked(total, mul_checked(len, entry_header)?, budget)?;
+            let a = keys.as_string_view();
+            for i in start..start + len {
+                if a.is_valid(i) {
+                    charge_checked(total, a.value(i).len(), budget)?;
+                }
+            }
+            Ok(())
+        }
+        A::Binary => {
+            charge_checked(total, mul_checked(len, entry_header)?, budget)?;
+            let raw = offset_span_i32(keys.as_binary::<i32>().value_offsets(), start, len)?;
+            charge_checked(total, mul_checked(raw, 2)?, budget)
+        }
+        A::LargeBinary => {
+            charge_checked(total, mul_checked(len, entry_header)?, budget)?;
+            let raw = offset_span_i64(keys.as_binary::<i64>().value_offsets(), start, len)?;
+            charge_checked(total, mul_checked(raw, 2)?, budget)
+        }
+        A::BinaryView => {
+            charge_checked(total, mul_checked(len, entry_header)?, budget)?;
+            let a = keys.as_binary_view();
+            for i in start..start + len {
+                if a.is_valid(i) {
+                    charge_checked(total, mul_checked(a.value(i).len(), 2)?, budget)?;
+                }
+            }
+            Ok(())
+        }
+        A::FixedSizeBinary(width) => {
+            let width = usize::try_from(*width).map_err(invalid)?;
+            let text_len = mul_checked(width, 2)?;
+            let per_key = entry_header
+                .checked_add(text_len)
+                .ok_or_else(|| invalid("materialized batch exceeds byte limit"))?;
+            charge_checked(total, mul_checked(len, per_key)?, budget)
+        }
+        A::Boolean => charge_checked(total, mul_checked(len, entry_header + 5)?, budget),
+        A::Int8 | A::UInt8 => charge_checked(total, mul_checked(len, entry_header + 4)?, budget),
+        A::Int16 | A::UInt16 => charge_checked(total, mul_checked(len, entry_header + 6)?, budget),
+        A::Int32 | A::UInt32 => charge_checked(total, mul_checked(len, entry_header + 11)?, budget),
+        A::Int64 | A::UInt64 | A::Time32(_) | A::Time64(_) => {
+            charge_checked(total, mul_checked(len, entry_header + 20)?, budget)
+        }
+        A::Float16 | A::Float32 | A::Float64 => {
+            charge_checked(total, mul_checked(len, entry_header + 24)?, budget)
+        }
+        A::Date32 => charge_checked(total, mul_checked(len, entry_header + 16)?, budget),
+        A::Timestamp(_, _) => charge_checked(total, mul_checked(len, entry_header + 32)?, budget),
+        A::Decimal128(_, _) => charge_checked(total, mul_checked(len, entry_header + 41)?, budget),
+        _ => {
+            charge_checked(total, mul_checked(len, entry_header + 32)?, budget)?;
+            charge_checked(total, keys.get_buffer_memory_size(), budget)
+        }
+    }
+}
+
+/// Computes an upper bound on the materialized `Variant` bytes (entries, container trailers,
+/// object key strings, and leaf payloads) for a nested Arrow column before allocation.
+fn charge_nested_variant_bytes(
+    root: &dyn Array,
+    total: &mut usize,
+    budget: usize,
+) -> exn::Result<(), IoError> {
+    let mut stack: Vec<(&dyn Array, usize, usize)> = vec![(root, 0, root.len())];
+    while let Some((arr, start, len)) = stack.pop() {
+        if len == 0 {
+            continue;
+        }
+        match arr.data_type() {
+            A::Null | A::Boolean => {
+                charge_checked(total, mul_checked(len, VARIANT_ENTRY_BYTES)?, budget)?;
+            }
+            A::Int8 | A::UInt8 => {
+                charge_checked(total, mul_checked(len, VARIANT_ENTRY_BYTES + 1)?, budget)?;
+            }
+            A::Int16 | A::UInt16 => {
+                charge_checked(total, mul_checked(len, VARIANT_ENTRY_BYTES + 2)?, budget)?;
+            }
+            A::Int32 | A::UInt32 | A::Float16 | A::Float32 | A::Date32 => {
+                charge_checked(total, mul_checked(len, VARIANT_ENTRY_BYTES + 4)?, budget)?;
+            }
+            A::Int64 | A::UInt64 | A::Float64 | A::Timestamp(_, _) | A::Time32(_) | A::Time64(_) => {
+                charge_checked(total, mul_checked(len, VARIANT_ENTRY_BYTES + 8)?, budget)?;
+            }
+            A::Decimal128(_, _) => {
+                charge_checked(total, mul_checked(len, VARIANT_ENTRY_BYTES + 17)?, budget)?;
+            }
+            A::Utf8 => {
+                charge_checked(total, mul_checked(len, VARIANT_ENTRY_BYTES + 4)?, budget)?;
+                let payload = offset_span_i32(arr.as_string::<i32>().value_offsets(), start, len)?;
+                charge_checked(total, payload, budget)?;
+            }
+            A::LargeUtf8 => {
+                charge_checked(total, mul_checked(len, VARIANT_ENTRY_BYTES + 4)?, budget)?;
+                let payload = offset_span_i64(arr.as_string::<i64>().value_offsets(), start, len)?;
+                charge_checked(total, payload, budget)?;
+            }
+            A::Binary => {
+                charge_checked(total, mul_checked(len, VARIANT_ENTRY_BYTES + 4)?, budget)?;
+                let payload = offset_span_i32(arr.as_binary::<i32>().value_offsets(), start, len)?;
+                charge_checked(total, payload, budget)?;
+            }
+            A::LargeBinary => {
+                charge_checked(total, mul_checked(len, VARIANT_ENTRY_BYTES + 4)?, budget)?;
+                let payload = offset_span_i64(arr.as_binary::<i64>().value_offsets(), start, len)?;
+                charge_checked(total, payload, budget)?;
+            }
+            A::Utf8View => {
+                charge_checked(total, mul_checked(len, VARIANT_ENTRY_BYTES + 4)?, budget)?;
+                let a = arr.as_string_view();
+                for i in start..start + len {
+                    if a.is_valid(i) {
+                        charge_checked(total, a.value(i).len(), budget)?;
+                    }
+                }
+            }
+            A::BinaryView => {
+                charge_checked(total, mul_checked(len, VARIANT_ENTRY_BYTES + 4)?, budget)?;
+                let a = arr.as_binary_view();
+                for i in start..start + len {
+                    if a.is_valid(i) {
+                        charge_checked(total, a.value(i).len(), budget)?;
+                    }
+                }
+            }
+            A::FixedSizeBinary(width) => {
+                let width = usize::try_from(*width).map_err(invalid)?;
+                let per_elem = (VARIANT_ENTRY_BYTES + 4)
+                    .checked_add(width)
+                    .ok_or_else(|| invalid("materialized batch exceeds byte limit"))?;
+                charge_checked(total, mul_checked(len, per_elem)?, budget)?;
+            }
+            A::List(_) => {
+                let la = arr
+                    .as_list_opt::<i32>()
+                    .ok_or_else(|| invalid("expected Arrow ListArray"))?;
+                charge_checked(
+                    total,
+                    mul_checked(len, VARIANT_ENTRY_BYTES + VARIANT_CONTAINER_TRAILER_BYTES)?,
+                    budget,
+                )?;
+                let (child_start, child_len) =
+                    child_range_i32(la.value_offsets(), start, len, la.values().len())?;
+                if child_len > 0 {
+                    stack.push((la.values().as_ref(), child_start, child_len));
+                }
+            }
+            A::LargeList(_) => {
+                let la = arr
+                    .as_list_opt::<i64>()
+                    .ok_or_else(|| invalid("expected Arrow LargeListArray"))?;
+                charge_checked(
+                    total,
+                    mul_checked(len, VARIANT_ENTRY_BYTES + VARIANT_CONTAINER_TRAILER_BYTES)?,
+                    budget,
+                )?;
+                let (child_start, child_len) =
+                    child_range_i64(la.value_offsets(), start, len, la.values().len())?;
+                if child_len > 0 {
+                    stack.push((la.values().as_ref(), child_start, child_len));
+                }
+            }
+            A::FixedSizeList(_, size) => {
+                let la = arr
+                    .as_fixed_size_list_opt()
+                    .ok_or_else(|| invalid("expected Arrow FixedSizeListArray"))?;
+                let size = usize::try_from(*size).map_err(invalid)?;
+                charge_checked(
+                    total,
+                    mul_checked(len, VARIANT_ENTRY_BYTES + VARIANT_CONTAINER_TRAILER_BYTES)?,
+                    budget,
+                )?;
+                let child_len = mul_checked(len, size)?;
+                if child_len > 0 {
+                    let child_start = la.value_offset_at(start);
+                    if child_start
+                        .checked_add(child_len)
+                        .is_none_or(|end| end > la.values().len())
+                    {
+                        exn::bail!(invalid("Arrow fixed-size list exceeds child array length"));
+                    }
+                    stack.push((la.values().as_ref(), child_start, child_len));
+                }
+            }
+            A::Struct(fields) => {
+                let sa = arr
+                    .as_struct_opt()
+                    .ok_or_else(|| invalid("expected Arrow StructArray"))?;
+                charge_checked(
+                    total,
+                    mul_checked(len, VARIANT_ENTRY_BYTES + VARIANT_CONTAINER_TRAILER_BYTES)?,
+                    budget,
+                )?;
+                for field in fields {
+                    let key_bytes = (VARIANT_ENTRY_BYTES + 4)
+                        .checked_add(field.name().len())
+                        .ok_or_else(|| invalid("materialized batch exceeds byte limit"))?;
+                    charge_checked(total, mul_checked(len, key_bytes)?, budget)?;
+                }
+                for col in sa.columns() {
+                    stack.push((col.as_ref(), start, len));
+                }
+            }
+            A::Map(_, _) => {
+                let ma = arr
+                    .as_map_opt()
+                    .ok_or_else(|| invalid("expected Arrow MapArray"))?;
+                charge_checked(
+                    total,
+                    mul_checked(len, VARIANT_ENTRY_BYTES + VARIANT_CONTAINER_TRAILER_BYTES)?,
+                    budget,
+                )?;
+                let (child_start, child_len) =
+                    child_range_i32(ma.value_offsets(), start, len, ma.values().len())?;
+                if child_len > 0 {
+                    if child_start
+                        .checked_add(child_len)
+                        .is_none_or(|end| end > ma.keys().len())
+                    {
+                        exn::bail!(invalid("Arrow map keys exceed child array length"));
+                    }
+                    charge_map_keys(ma.keys().as_ref(), child_start, child_len, total, budget)?;
+                    stack.push((ma.values().as_ref(), child_start, child_len));
+                }
+            }
+            _ => {
+                charge_checked(total, mul_checked(len, VARIANT_ENTRY_BYTES + 8)?, budget)?;
+                charge_checked(total, arr.get_buffer_memory_size(), budget)?;
+            }
+        }
+    }
+    Ok(())
+}
 
 fn invalid(error: impl std::fmt::Display) -> IoError {
     IoError::data_corruption(format!("Invalid Arrow IPC stream: {error}"))
@@ -302,24 +649,33 @@ impl<R: Read> ArrowIpcStreamReader<R> {
                 if n > rows_left {
                     exn::bail!(invalid("result exceeds row limit"));
                 }
-                let mut charge = std::mem::size_of::<RowVector>();
+                let mut charge = 0usize;
+                charge_checked(&mut charge, std::mem::size_of::<RowVector>(), budget)?;
                 for (array, field) in batch.columns().iter().zip(&self.schema.fields) {
                     // Binary and text builders allocate descriptors as well as value bytes.
-                    // Variant values also materialize a typed JSON representation.
-                    let buffer_bytes = array.get_buffer_memory_size();
-                    let (stride, multiplier) = match field.data_type {
-                        DataType::Variant => (32usize, 16usize),
-                        DataType::Binary | DataType::Utf8 => (16, 2),
-                        _ => (0, 1),
-                    };
-                    charge = charge
-                        .saturating_add(COLUMN_OVERHEAD)
-                        .saturating_add(n.div_ceil(8))
-                        .saturating_add(n.saturating_mul(stride))
-                        .saturating_add(buffer_bytes.saturating_mul(multiplier));
-                }
-                if charge > budget {
-                    exn::bail!(invalid("materialized batch exceeds byte limit"));
+                    // Nested Arrow columns materialize into binary Variant entries and payloads;
+                    // JSON text extension columns parse strings into typed Variant values.
+                    charge_checked(&mut charge, COLUMN_OVERHEAD, budget)?;
+                    charge_checked(&mut charge, n.div_ceil(8), budget)?;
+                    match field.data_type {
+                        DataType::Variant if is_nested_arrow_type(array.data_type()) => {
+                            charge_checked(&mut charge, mul_checked(n, 16)?, budget)?;
+                            charge_nested_variant_bytes(array.as_ref(), &mut charge, budget)?;
+                        }
+                        DataType::Variant => {
+                            let buffer_bytes = array.get_buffer_memory_size();
+                            charge_checked(&mut charge, mul_checked(n, 32)?, budget)?;
+                            charge_checked(&mut charge, mul_checked(buffer_bytes, 16)?, budget)?;
+                        }
+                        DataType::Binary | DataType::Utf8 => {
+                            let buffer_bytes = array.get_buffer_memory_size();
+                            charge_checked(&mut charge, mul_checked(n, 16)?, budget)?;
+                            charge_checked(&mut charge, mul_checked(buffer_bytes, 2)?, budget)?;
+                        }
+                        _ => {
+                            charge_checked(&mut charge, array.get_buffer_memory_size(), budget)?;
+                        }
+                    }
                 }
                 let cols = batch
                     .columns()

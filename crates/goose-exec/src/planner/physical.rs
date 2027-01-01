@@ -141,7 +141,7 @@ pub enum PhysicalPlan {
     },
 
     WithCtes {
-        #[rkyv(omit_bounds)]
+        #[rkyv(omit_bounds, with = goose_ir::rkyv_ext::StackSafeVec)]
         ctes: Vec<PhysicalCteDef>,
         #[rkyv(omit_bounds, with = goose_ir::rkyv_ext::StackSafeBox)]
         body: Box<PhysicalPlan>,

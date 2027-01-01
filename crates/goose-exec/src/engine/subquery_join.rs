@@ -613,6 +613,12 @@ pub(crate) fn execute_subquery_join(
     else {
         unreachable!()
     };
+    if filter.as_ref().is_some_and(Expr::contains_external) {
+        exn::bail!(ExecError::new(
+            goose_ir::ErrorCode::NotSupported,
+            "External scalar requires ProjectExec, FilterExec, or a non-volatile HashJoin residual filter",
+        ));
+    }
     let (mut probe, lp) = execute_node_stream(left, ctx, sink_summary)?;
     if crate::engine::pipeline::decompose::should_short_circuit_empty_join_side(
         *join_type,

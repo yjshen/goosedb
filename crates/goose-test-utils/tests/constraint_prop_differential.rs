@@ -620,9 +620,9 @@ fn common_expand_preserves_signed_zero_in_values_and_project_literals() {
                         keys: vec![],
                     }],
                     aggr_exprs: vec![Expr::Aggregate {
-                        func: goose_ir::AggFunc::AnyValue,
+                        func: goose_ir::AggregateFunctionRef::Builtin(goose_ir::AggFunc::AnyValue),
                         args: vec![col_ref(schema.field(0))],
-                        order_by: vec![],
+                        order_by: Box::default(),
                         distinct: false,
                         filter: None,
                         data_type: DataType::Float64,
@@ -976,9 +976,9 @@ fn compare_scalar_expand(exprs: [Expr; 2], data_type: DataType, expected: [&str;
     agg_fields.extend(schema.fields.clone());
     let aggr_exprs = [
         Expr::Aggregate {
-            func: goose_ir::AggFunc::AnyValue,
+            func: goose_ir::AggregateFunctionRef::Builtin(goose_ir::AggFunc::AnyValue),
             args: vec![exprs[0].clone()],
-            order_by: vec![],
+            order_by: Box::default(),
             distinct: false,
             filter: None,
             data_type: data_type.clone(),
@@ -986,9 +986,9 @@ fn compare_scalar_expand(exprs: [Expr; 2], data_type: DataType, expected: [&str;
             limit: None,
         },
         Expr::Aggregate {
-            func: goose_ir::AggFunc::AnyValue,
+            func: goose_ir::AggregateFunctionRef::Builtin(goose_ir::AggFunc::AnyValue),
             args: vec![exprs[1].clone()],
-            order_by: vec![],
+            order_by: Box::default(),
             distinct: false,
             filter: None,
             data_type,

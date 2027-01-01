@@ -883,7 +883,7 @@ impl ControlPlane {
                 ));
             }
         }
-        err.raise(ControlError::new(code, msg))
+        ControlError::from_distributed(err)
     }
 }
 

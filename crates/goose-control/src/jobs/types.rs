@@ -120,12 +120,21 @@ pub(crate) struct SessionNamespace {
     pub(crate) schema: Option<String>,
 }
 
+/// Distinguishes SQL script jobs from versioned logical plan jobs.
+#[derive(Clone, Debug)]
+pub enum JobPayload {
+    Sql(String),
+    Plan(Box<goose_plan::PlanEnvelope>),
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(try_from = "JobEnvelope")]
 pub struct JobRequest {
     pub write_origin: goose_ir::WriteOriginWire,
     pub tenant: goose_ir::TenantTag,
     pub sql: String,
+    #[serde(skip)]
+    pub plan: Option<Box<goose_plan::PlanEnvelope>>,
     pub params: BTreeMap<String, Value>,
     pub idempotency_key: Option<String>,
     pub workspace: Option<goose_lakehouse::workspace::WorkspaceSpec>,
@@ -259,12 +268,65 @@ pub(crate) fn parse_remote_workspace(
     Ok(spec)
 }
 
-fn stage_execution_mode<'de, D: serde::Deserializer<'de>>(
+pub(crate) fn stage_execution_mode<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<goose_ir::StageExecutionMode>, D::Error> {
     Option::<String>::deserialize(deserializer)?
         .map(|s| s.parse().map_err(serde::de::Error::custom))
         .transpose()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PlanJobEnvelope {
+    pub(crate) plan: goose_plan::PlanEnvelope,
+    #[serde(default)]
+    pub(crate) timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub(crate) wait_ms: Option<u64>,
+    #[serde(default)]
+    pub(crate) max_rows: Option<usize>,
+    #[serde(default)]
+    pub(crate) limits: JobLimits,
+    #[serde(default)]
+    pub(crate) result_mode: Option<String>,
+    #[serde(default, deserialize_with = "stage_execution_mode")]
+    pub(crate) stage_execution_mode: Option<goose_ir::StageExecutionMode>,
+    #[serde(default)]
+    pub(crate) idempotency_key: Option<String>,
+    #[serde(default)]
+    pub(crate) workspace: Option<Box<serde_json::value::RawValue>>,
+    #[serde(default)]
+    pub(crate) ephemeral: bool,
+}
+
+impl PlanJobEnvelope {
+    pub(crate) fn into_request(self) -> exn::Result<(JobRequest, SubmissionOptions), ControlError> {
+        let mut limits = self.limits;
+        limits.timeout_ms = match (self.timeout_ms, limits.timeout_ms) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let options = SubmissionOptions {
+            dry_run: false,
+            max_rows: self.max_rows,
+            include: Vec::new(),
+        };
+        let req = JobRequest {
+            sql: String::new(),
+            plan: Some(Box::new(self.plan)),
+            idempotency_key: self.idempotency_key,
+            wait_ms: self.wait_ms,
+            limits,
+            result_mode: self.result_mode,
+            stage_execution_mode: self.stage_execution_mode,
+            read_only: true,
+            ephemeral: self.ephemeral,
+            ..Default::default()
+        }
+        .with_remote_workspace(self.workspace)?;
+        Ok((req, options))
+    }
 }
 
 impl JobRequest {
@@ -293,6 +355,22 @@ impl JobRequest {
         Self {
             sql: sql.into(),
             ..Default::default()
+        }
+    }
+
+    pub fn plan(envelope: goose_plan::PlanEnvelope) -> Self {
+        Self {
+            sql: String::new(),
+            plan: Some(Box::new(envelope)),
+            read_only: true,
+            ..Default::default()
+        }
+    }
+
+    pub fn payload(&self) -> JobPayload {
+        match &self.plan {
+            Some(plan) => JobPayload::Plan(plan.clone()),
+            None => JobPayload::Sql(self.sql.clone()),
         }
     }
 }
@@ -617,7 +695,11 @@ impl JobRecord {
             owner_subject: default_owner(),
             tenant_id: q.tenant.id().into(),
             tenant_weight: q.tenant.weight(),
-            sql: goose_io::redact_uri_in_text(&q.sql),
+            sql: if q.plan.is_some() {
+                "<plan:v1>".into()
+            } else {
+                goose_io::redact_uri_in_text(&q.sql)
+            },
             params: q.params.clone(),
             idempotency_key: q.idempotency_key.clone(),
             ephemeral: q.ephemeral,

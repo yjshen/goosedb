@@ -44,6 +44,7 @@ goose-io = { workspace = true }
 goose-ir = { workspace = true }
 goose-lakehouse = { workspace = true }
 goose-optimizer = { workspace = true }
+goose-plan = { workspace = true }
 goose-sample = { workspace = true }
 goose-session = { workspace = true }
 goose-sql = { workspace = true }
@@ -58,6 +59,9 @@ tokio = { workspace = true }
 libc = { workspace = true }
 
 [dev-dependencies]
+arrow-array = { workspace = true }
+arrow-ipc = { workspace = true }
+arrow-schema = { workspace = true }
 goose-control = { workspace = true, features = ["test-utils"] }
 goose-dataframe = { workspace = true }
 goose-distributed = { workspace = true, features = ["test-utils"] }

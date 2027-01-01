@@ -369,9 +369,9 @@ pub(crate) fn oracle_windows(
                         eval_oracle_agg(
                             scope,
                             &Expr::Aggregate {
-                                func,
+                                func: func.into(),
                                 args: w.args.clone(),
-                                order_by: Vec::new(),
+                                order_by: Box::default(),
                                 distinct: false,
                                 ignore_nulls: false,
                                 limit: None,

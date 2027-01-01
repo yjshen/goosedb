@@ -51,7 +51,6 @@ use goose_ir::GlobalContext;
 use goose_ir::ScalarFunc as SF;
 use goose_ir::ScalarValue as V;
 use goose_ir::Schema;
-use goose_ir::SortExpr;
 use goose_ir::UnaryOp;
 use goose_ir::UntypedExpr;
 use goose_ir::variant::parse_json;
@@ -2118,12 +2117,12 @@ fn eval_agg_op(
         .resolve_return_type(&agg_arg_types)
         .map_err(|e| (e.code, e.message.clone()))?;
     let agg_expr = Expr::Aggregate {
-        func: *func,
+        func: (*func).into(),
         args: agg_args,
         distinct: *distinct,
         ignore_nulls: false,
         limit: None,
-        order_by: Vec::<SortExpr>::new(),
+        order_by: Box::default(),
         filter: None,
         data_type: agg_out_dt.clone(),
     };

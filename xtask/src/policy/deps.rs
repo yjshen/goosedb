@@ -128,6 +128,7 @@ pub fn expected_normal_dependencies(package_name: &str) -> Option<&'static [&'st
             "goose-ir",
             "goose-lakehouse",
             "goose-optimizer",
+            "goose-plan",
             "goose-sample",
             "goose-session",
             "goose-sql",
@@ -145,6 +146,7 @@ pub fn expected_normal_dependencies(package_name: &str) -> Option<&'static [&'st
             "goose-io",
             "goose-ir",
             "goose-lakehouse",
+            "goose-plan",
             "goose-session",
             "goose-sql",
             "goose-vector",
@@ -304,6 +306,16 @@ pub fn expected_normal_dependencies(package_name: &str) -> Option<&'static [&'st
             "zstd",
         ]),
         "goose-parser" => Some(&["exn", "goose-common", "nom", "nom-rule", "stacksafe"]),
+        "goose-plan" => Some(&[
+            "base64",
+            "exn",
+            "goose-common",
+            "goose-function",
+            "goose-ir",
+            "goose-optimizer",
+            "serde",
+            "serde_json",
+        ]),
         "goose-sample" => Some(&["exn", "goose-ir", "goose-vector", "serde", "serde_json"]),
         "goose-session" => Some(&[
             "exn",
@@ -313,6 +325,7 @@ pub fn expected_normal_dependencies(package_name: &str) -> Option<&'static [&'st
             "goose-ir",
             "goose-lakehouse",
             "goose-optimizer",
+            "goose-plan",
             "goose-sample",
             "goose-sql",
             "goose-vector",
@@ -512,6 +525,22 @@ pub fn check_normal_dependencies(
     }
 
     let wall: &[&str] = match package_name {
+        "goose-plan" => &[
+            "goose-io",
+            "goose-exec",
+            "goose-parquet",
+            "goose-format",
+            "goose-session",
+            "goose-dataframe",
+            "goose-control",
+            "goose-cli",
+            "tokio",
+            "arrow-array",
+            "arrow-buffer",
+            "arrow-ipc",
+            "arrow-schema",
+            "parquet",
+        ],
         "goose-control" => &["goose-cli", "goose-dataframe"],
         "goose-format" => &[
             "goose-common",

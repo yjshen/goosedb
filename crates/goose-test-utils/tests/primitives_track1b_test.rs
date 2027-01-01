@@ -83,9 +83,9 @@ fn collect_sorted_rows(batches: &[RowVector]) -> SortedRows {
 
 fn agg_expr(func: AggFunc, arg: Option<Expr>, data_type: DataType) -> Expr {
     Expr::Aggregate {
-        func,
+        func: func.into(),
         args: arg.into_iter().collect(),
-        order_by: vec![],
+        order_by: Box::default(),
         distinct: false,
         ignore_nulls: false,
         limit: None,

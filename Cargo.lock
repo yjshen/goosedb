@@ -1514,6 +1514,9 @@ dependencies = [
 name = "goose-control"
 version = "0.1.0"
 dependencies = [
+ "arrow-array",
+ "arrow-ipc",
+ "arrow-schema",
  "asyncband 0.8.0",
  "blake3",
  "bytes",
@@ -1527,6 +1530,7 @@ dependencies = [
  "goose-ir",
  "goose-lakehouse",
  "goose-optimizer",
+ "goose-plan",
  "goose-sample",
  "goose-session",
  "goose-sql",
@@ -1546,6 +1550,9 @@ dependencies = [
 name = "goose-dataframe"
 version = "0.1.0"
 dependencies = [
+ "arrow-array",
+ "arrow-ipc",
+ "arrow-schema",
  "exn",
  "fastant",
  "goose-dataframe",
@@ -1555,6 +1562,7 @@ dependencies = [
  "goose-ir",
  "goose-lakehouse",
  "goose-optimizer",
+ "goose-plan",
  "goose-sample",
  "goose-session",
  "goose-sql",
@@ -1856,6 +1864,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "goose-plan"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "exn",
+ "goose-common",
+ "goose-function",
+ "goose-ir",
+ "goose-optimizer",
+ "goose-vector",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "goose-sample"
 version = "0.1.0"
 dependencies = [
@@ -1878,6 +1901,7 @@ dependencies = [
  "goose-ir",
  "goose-lakehouse",
  "goose-optimizer",
+ "goose-plan",
  "goose-sample",
  "goose-sql",
  "goose-vector",

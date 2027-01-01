@@ -43,6 +43,7 @@ goose-exec = { workspace = true }
 goose-io = { workspace = true }
 goose-ir = { workspace = true }
 goose-lakehouse = { workspace = true }
+goose-plan = { workspace = true }
 goose-session = { workspace = true }
 goose-sql = { workspace = true }
 goose-vector = { workspace = true }
@@ -57,6 +58,9 @@ rustix = { workspace = true }
 tikv-jemalloc-sys = { workspace = true }
 
 [dev-dependencies]
+arrow-array = { workspace = true }
+arrow-ipc = { workspace = true }
+arrow-schema = { workspace = true }
 fastant = { workspace = true }
 goose-dataframe = { workspace = true, features = ["test-utils"] }
 goose-distributed = { workspace = true, features = ["test-utils"] }

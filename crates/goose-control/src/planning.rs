@@ -48,6 +48,7 @@ pub struct PreparedSql {
     pub(crate) referenced_tables: Option<Vec<String>>,
     pub(crate) admission_trace: Option<goose_optimizer::JoinTrace>,
     pub(crate) discovery_snapshot: Option<Arc<CatalogState>>,
+    pub(crate) pinned_uploads: Vec<Arc<crate::jobs::uploads::Upload>>,
     pub(crate) explain: Option<ExplainOptions>,
     pub logical_tree: Option<Box<ExplainNode>>,
     pub optimized: goose_optimizer::PreRoutingPlan,
@@ -338,12 +339,184 @@ impl ControlPlane {
             referenced_tables,
             admission_trace: need_rbo_trace.then(goose_optimizer::JoinTrace::default),
             discovery_snapshot: None,
+            pinned_uploads: Vec::new(),
             explain,
             logical_tree,
             optimized,
             sink,
             bytes,
         })
+    }
+
+    pub(crate) fn authorize_scan_binding(
+        &self,
+        state: &CatalogState,
+        scan: &goose_plan::ScanBinding,
+    ) -> exn::Result<(), ControlError> {
+        match scan {
+            goose_plan::ScanBinding::CatalogTable { name, .. } => {
+                self.check_table_location(state, name, crate::TableAccess::Select)?;
+            }
+            goose_plan::ScanBinding::ParquetFiles { locations } => {
+                for loc in locations {
+                    state
+                        .session
+                        .location_policy()
+                        .check_read_path(loc)
+                        .map_err(ControlError::from_io)?;
+                    self.check_location(&state.session, loc, crate::TableAccess::Select)?;
+                }
+            }
+            goose_plan::ScanBinding::IcebergTable { location, .. } => {
+                state
+                    .session
+                    .location_policy()
+                    .check_read_path(location)
+                    .map_err(ControlError::from_io)?;
+                self.check_location(&state.session, location, crate::TableAccess::Select)?;
+            }
+            goose_plan::ScanBinding::UploadRef { upload_id } => {
+                let id = upload_id.trim();
+                let id = id.strip_prefix("upload:").unwrap_or(id);
+                if id.is_empty() {
+                    exn::bail!(ControlError::invalid_request(
+                        "UploadRef upload_id must not be empty"
+                    ));
+                }
+            }
+            goose_plan::ScanBinding::Range { .. } | goose_plan::ScanBinding::InlineArrow { .. } => {
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn authorize_plan_scans(
+        &self,
+        state: &CatalogState,
+        envelope: &goose_plan::PlanEnvelope,
+    ) -> exn::Result<(), ControlError> {
+        for scan in &envelope.scans {
+            self.authorize_scan_binding(state, scan)?;
+        }
+        Ok(())
+    }
+
+    fn resolve_upload_scan(
+        &self,
+        alias: &str,
+        upload_id: &str,
+        pins: &mut Vec<Arc<crate::jobs::uploads::Upload>>,
+    ) -> Result<Arc<dyn goose_io::TableSource>, goose_plan::PlanBindError> {
+        let trimmed = upload_id.trim();
+        let id = trimmed.strip_prefix("upload:").unwrap_or(trimmed);
+        if id.is_empty() {
+            return Err(goose_plan::PlanBindError::invalid_request(
+                "UploadRef upload_id must not be empty",
+            ));
+        }
+        let upload = self
+            .jobs
+            .uploads
+            .lookup(self, id)
+            .map_err(|e| goose_plan::PlanBindError::new(e.code, e.message.clone()))?;
+        let source = upload
+            .open(&self.global, alias, &self.jobs.options)
+            .map_err(|e| goose_plan::PlanBindError::new(e.code, e.message.clone()))?;
+        pins.push(upload);
+        Ok(source)
+    }
+
+    /// Authorizes, binds, verifies, and optimizes a [`goose_plan::PlanEnvelope`] against a
+    /// request-scoped catalog snapshot so per-plan scan bindings never mutate the shared catalog.
+    pub(crate) fn prepare_plan_envelope(
+        &self,
+        envelope: &goose_plan::PlanEnvelope,
+        capture: PlanCapture,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> exn::Result<(Arc<CatalogState>, PreparedSql), ControlError> {
+        let mut state = self.snapshot_for_binding(cancel);
+        self.authorize_plan_scans(&state, envelope)?;
+        let stage_budget = crate::jobs::default_max_input_bytes_for_host(&self.global);
+        let mut pinned_uploads = Vec::new();
+        let mut resolve_upload = |alias: &str, upload_id: &str| {
+            self.resolve_upload_scan(alias, upload_id, &mut pinned_uploads)
+        };
+        let logical = state
+            .session
+            .prepare_plan_envelope_with_upload_resolver(
+                envelope,
+                stage_budget,
+                Some(&mut resolve_upload),
+            )
+            .map_err(ControlError::from_dataframe)?;
+        let mut prepared =
+            self.prepare_logical_plan(logical, None, None, capture, &state.session, false)?;
+        let snapshot = Arc::new(state);
+        prepared.discovery_snapshot = Some(Arc::clone(&snapshot));
+        prepared.pinned_uploads = pinned_uploads;
+        Ok((snapshot, prepared))
+    }
+
+    /// Resolves a table's authoritative schema with full control-plane table authorization and
+    /// location checks, without synthesizing `LIMIT 0` SQL.
+    pub fn describe_table_schema(
+        &self,
+        table: &str,
+    ) -> exn::Result<Option<goose_ir::Schema>, ControlError> {
+        let _context = self.global.enter();
+        let control = if self.overlay {
+            self.clone()
+        } else {
+            self.session_overlay()
+        };
+        let _gate = control.catalog_update.read();
+        control.sync_adhoc_epoch()?;
+        let state = control.snapshot_for_binding(None);
+        control.check_table_location(&state, table, crate::TableAccess::Select)?;
+        state
+            .session
+            .describe_table_schema(table)
+            .map_err(ControlError::from_dataframe)
+    }
+
+    /// Resolves a [`goose_plan::ScanBinding`]'s authoritative schema with full control-plane
+    /// authorization and `LocationPolicy` checks, without mutating the shared catalog.
+    pub fn describe_scan_schema(
+        &self,
+        scan: &goose_plan::ScanBinding,
+    ) -> exn::Result<Option<goose_ir::Schema>, ControlError> {
+        let _context = self.global.enter();
+        let control = if self.overlay {
+            self.clone()
+        } else {
+            self.session_overlay()
+        };
+        let _gate = control.catalog_update.read();
+        control.sync_adhoc_epoch()?;
+        let mut state = control.snapshot_for_binding(None);
+        control.authorize_scan_binding(&state, scan)?;
+        let mut pins = Vec::new();
+        let mut resolve_upload = |alias: &str, upload_id: &str| {
+            control.resolve_upload_scan(alias, upload_id, &mut pins)
+        };
+        state
+            .session
+            .describe_scan_schema_with_upload_resolver(scan, Some(&mut resolve_upload))
+            .map_err(ControlError::from_dataframe)
+    }
+
+    pub(crate) fn admission_plan_envelope(
+        &self,
+        envelope: &goose_plan::PlanEnvelope,
+        cfg: &PoolConfig,
+        cap: Option<u64>,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> exn::Result<(AdmissionPlan, crate::routing::WorkerDemand), ControlError> {
+        let _gate = self.catalog_update.read();
+        self.sync_adhoc_epoch()?;
+        let (snapshot, prepared) =
+            self.prepare_plan_envelope(envelope, PlanCapture::Trees, cancel)?;
+        self.route_admission(&snapshot, PreparedStatement::Plan(prepared), cfg, cap)
     }
 
     pub(crate) fn admission_plan(

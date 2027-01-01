@@ -51,6 +51,7 @@ pub struct UiFocusTarget {
 
 #[derive(Clone)]
 pub struct ControlPlaneConfig {
+    pub udf_registry: std::sync::Arc<goose_exec::UdfRegistry>,
     pub allow_local_paths: bool,
     pub allowed_local_roots: Vec<PathBuf>,
     pub location_grants: Vec<goose_io::policy::LocationGrant>,
@@ -149,6 +150,7 @@ impl Default for ControlPlaneConfig {
             allowed_local_roots: Vec::new(),
             location_grants: Vec::new(),
             cors_allow_origins: Vec::new(),
+            udf_registry: Default::default(),
             mode: "serve".into(),
             coordinator_advertise_host: None,
             scale_out_threshold_bytes: DEFAULT_SCALE_OUT_THRESHOLD_BYTES,

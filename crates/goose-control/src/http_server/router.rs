@@ -27,6 +27,7 @@ use crate::http_server::ParsedHttpRequest;
 use crate::http_server::WORKER_PREFIX;
 use crate::http_server::admin;
 use crate::http_server::jobs;
+use crate::http_server::plan;
 use crate::http_server::query;
 use crate::http_server::uploads;
 
@@ -40,6 +41,8 @@ enum Route {
     Manifest,
     Metrics,
     Query,
+    Plan,
+    CatalogDescribe,
     Submit,
     Jobs,
     Upload,
@@ -56,6 +59,8 @@ const ROUTES: &[(&str, &str, Route)] = &[
     ("GET", "/metrics", Route::Metrics),
     ("GET", "/api/v1", Route::Manifest),
     ("POST", query::PATH, Route::Query),
+    ("POST", plan::PLAN_PATH, Route::Plan),
+    ("POST", plan::DESCRIBE_PATH, Route::CatalogDescribe),
     ("POST", "/api/v1/jobs", Route::Submit),
     ("GET", "/api/v1/jobs", Route::Jobs),
     ("GET", "/api/v1/jobs/{}", Route::Jobs),
@@ -110,6 +115,7 @@ impl Route {
             ]),
             Self::Metrics => Some(&["metrics:read", "cluster:admin"]),
             Self::Query | Self::Submit => Some(&["query:read", "query:maintain", "query:write"]),
+            Self::Plan | Self::CatalogDescribe => Some(&["query:read"]),
             Self::Upload if read_only => Some(&[]),
             Self::Upload => Some(&["query:write"]),
             Self::Admin => Some(&["cluster:admin"]),
@@ -242,6 +248,7 @@ pub(crate) async fn route_request_with_peer(
     control: &ControlPlane,
 ) -> HttpOut {
     let needs_affinity = req.path == query::PATH
+        || req.path == plan::PLAN_PATH
         || req.path == "/api/v1/jobs"
         || req.path.starts_with("/api/v1/jobs/")
         || req.path.starts_with("/api/v1/uploads/");
@@ -416,7 +423,7 @@ async fn route_authorized_request(
 
     let allowed_method = match req.path.as_str() {
         "/" | "/api/v1" => Some("GET"),
-        query::PATH => Some("POST"),
+        query::PATH | plan::PLAN_PATH | plan::DESCRIBE_PATH => Some("POST"),
         _ => None,
     };
     if let Some(method) = allowed_method.filter(|method| req.method != *method) {
@@ -433,6 +440,8 @@ async fn route_authorized_request(
         req.path.as_str(),
         "/api/v1/jobs"
             | query::PATH
+            | plan::PLAN_PATH
+            | plan::DESCRIBE_PATH
             | "/api/v1/internal/worker/register"
             | "/api/v1/internal/worker/heartbeat"
     ) || (req.path == "/api/v1/cluster/reload" && !req.body.is_empty())
@@ -562,7 +571,11 @@ async fn route_authorized_request(
         && req.method == "POST"
         && matches!(
             req.path.as_str(),
-            "/api/v1/jobs" | uploads::PATH | query::PATH | "/api/v1/internal/worker/register"
+            "/api/v1/jobs"
+                | uploads::PATH
+                | query::PATH
+                | plan::PLAN_PATH
+                | "/api/v1/internal/worker/register"
         )
     {
         return req.api_error(&ControlError::transport("Coordinator is draining"));
@@ -585,6 +598,12 @@ async fn route_authorized_request(
         _ if route == Route::Upload => uploads::route(&req, request_control(), upload).await,
         _ if route == Route::Query => {
             query::run(&req, &request_control(), tenant.clone(), started_ns).await
+        }
+        _ if route == Route::Plan => {
+            plan::submit_plan(&req, &request_control(), tenant.clone()).await
+        }
+        _ if route == Route::CatalogDescribe => {
+            plan::describe_table(&req, &request_control()).await
         }
         _ if matches!(route, Route::Submit | Route::Jobs) => {
             let scoped = request_control();

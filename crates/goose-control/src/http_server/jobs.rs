@@ -74,15 +74,15 @@ impl Write for ChunkWriter {
         Ok(())
     }
 }
-struct Window {
-    offset: usize,
-    rows: usize,
-    index: usize,
-    count: usize,
-    next: Option<(usize, Value)>,
+pub(crate) struct Window {
+    pub(crate) offset: usize,
+    pub(crate) rows: usize,
+    pub(crate) index: usize,
+    pub(crate) count: usize,
+    pub(crate) next: Option<(usize, Value)>,
 }
 /// Encodes a result window on a blocking thread.
-fn spawn_result_stream(
+pub(crate) fn spawn_result_stream(
     global: &Arc<goose_ir::GlobalContext>,
     source: crate::jobs::ResultData,
     format: Format,

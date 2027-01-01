@@ -17,6 +17,7 @@ mod admin;
 pub mod jobs;
 #[cfg(not(feature = "test-utils"))]
 pub(crate) mod jobs;
+mod plan;
 #[cfg(feature = "test-utils")]
 pub mod query;
 #[cfg(not(feature = "test-utils"))]

@@ -146,9 +146,31 @@ fn emit_cli_error(ctx: &goose_ir::GlobalContext, e: &crate::error::CliError, jso
 }
 
 pub fn main() {
+    let code = run_cli_with_udf_registry(std::sync::Arc::default());
+    if code != std::process::ExitCode::SUCCESS {
+        std::process::exit(1);
+    }
+}
+
+/// Runs the `goose` CLI with process arguments and a startup-loaded [`goose_exec::UdfRegistry`].
+pub fn run_cli_with_udf_registry(
+    udf_registry: std::sync::Arc<goose_exec::UdfRegistry>,
+) -> std::process::ExitCode {
+    run_cli_from_with_udf_registry(std::env::args_os(), udf_registry)
+}
+
+/// Runs the `goose` CLI with explicit arguments and a startup-loaded [`goose_exec::UdfRegistry`].
+pub fn run_cli_from_with_udf_registry<I, T>(
+    args: I,
+    udf_registry: std::sync::Arc<goose_exec::UdfRegistry>,
+) -> std::process::ExitCode
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
     goose_dataframe::register_allocator_purge_hook();
     let ctx = goose_ir::GlobalContext::builder_from_host().build();
-    let cli = match cli::parse_cli_from(std::env::args_os()) {
+    let cli = match cli::parse_cli_from(args) {
         Ok(c) => c,
         Err(e) => e.exit(),
     };
@@ -168,20 +190,21 @@ pub fn main() {
         Ok(console) => console,
         Err(err) => {
             emit_cli_error(&ctx, &err, json_errors);
-            std::process::exit(1);
+            return std::process::ExitCode::from(1);
         }
     };
 
     if let Some(Command::Workspace(args)) = &cli.command {
-        std::process::exit(workspace_tools::run(&ctx, args, &cli.files, json_errors));
+        let code = workspace_tools::run(&ctx, args, &cli.files, json_errors);
+        return std::process::ExitCode::from(code.clamp(0, u8::MAX as i32) as u8);
     }
     if let Some(Command::Completions(args)) = cli.command {
         match completions::run(args) {
-            Ok(()) => return,
-            Err(e) if e.is_broken_pipe() => return,
+            Ok(()) => return std::process::ExitCode::SUCCESS,
+            Err(e) if e.is_broken_pipe() => return std::process::ExitCode::SUCCESS,
             Err(e) => {
                 emit_cli_error(&ctx, &e, json_errors);
-                std::process::exit(1);
+                return std::process::ExitCode::from(1);
             }
         }
     }
@@ -199,20 +222,26 @@ pub fn main() {
     let files = cli.files;
     let exit_code = rt.block_on(async {
         let res: exn::Result<i32, crate::error::CliError> = match cli.command {
-            None => sql::run(&ctx, *cli.sql, &files).await.map(|()| 0),
+            None => sql::run(&ctx, *cli.sql, &files, udf_registry)
+                .await
+                .map(|()| 0),
             Some(Command::Workspace(_) | Command::Completions(_)) => {
                 unreachable!("handled before runtime startup")
             }
-            Some(Command::Mcp(args)) => crate::mcp::run(&ctx, args, &files).await.map(|()| 0),
+            Some(Command::Mcp(args)) => crate::mcp::run(&ctx, args, &files, udf_registry)
+                .await
+                .map(|()| 0),
             Some(Command::Job(args)) => job::run(&ctx, args, &files).await.map(|()| 0),
             Some(Command::Flock(args)) => flock::run(&ctx, args, &files, console).await.map(|()| 0),
-            Some(Command::Ui(args)) => ui::run(&ctx, *args, &files, console).await.map(|()| 0),
-            Some(Command::Serve(args)) => {
-                serve::run(&ctx, *args, &files, console).await.map(|()| 0)
-            }
-            Some(Command::Worker(args)) => {
-                worker::run(&ctx, *args, &files, console).await.map(|()| 0)
-            }
+            Some(Command::Ui(args)) => ui::run(&ctx, *args, &files, console, udf_registry)
+                .await
+                .map(|()| 0),
+            Some(Command::Serve(args)) => serve::run(&ctx, *args, &files, console, udf_registry)
+                .await
+                .map(|()| 0),
+            Some(Command::Worker(args)) => worker::run(&ctx, *args, &files, console, udf_registry)
+                .await
+                .map(|()| 0),
         };
         match res {
             Ok(code) => code,
@@ -226,7 +255,5 @@ pub fn main() {
         }
     });
 
-    if exit_code != 0 {
-        std::process::exit(exit_code);
-    }
+    std::process::ExitCode::from(exit_code.clamp(0, u8::MAX as i32) as u8)
 }

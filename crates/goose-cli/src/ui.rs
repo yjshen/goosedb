@@ -382,6 +382,7 @@ pub(crate) async fn run(
     args: UiArgs,
     files: &crate::cli::ConfigFiles,
     console: crate::execution_log::ConsoleLog,
+    udf_registry: Arc<goose_exec::UdfRegistry>,
 ) -> exn::Result<(), CliError> {
     let file = config::layers::Settings::load_in(ctx, files, false)?.file;
     let resolved = resolve_ui_config(ctx, &args, &file)?;
@@ -439,6 +440,7 @@ pub(crate) async fn run(
     let ui_focus = build_ui_focus(&args, &mount);
 
     let config = ControlPlaneConfig {
+        udf_registry,
         mode: "ui".into(),
         allow_local_paths: false,
         allowed_local_roots: vec![mount.root.clone()],

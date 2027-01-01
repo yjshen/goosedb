@@ -49,6 +49,12 @@ use crate::planning::PlanCapture;
 use crate::planning::PreparedStatement;
 use crate::pool;
 
+#[derive(Clone, Copy)]
+pub(crate) enum ExecutionInput<'a> {
+    Sql(&'a str),
+    Plan(&'a goose_plan::PlanEnvelope),
+}
+
 impl ControlPlane {
     /// Executes SQL with adaptive Scale-Up First routing, records white-box telemetry
     /// in `QueryHistory`, and returns structured rows + raw batches + operator profile.
@@ -58,6 +64,23 @@ impl ControlPlane {
         max_rows: Option<usize>,
     ) -> exn::Result<QueryExecutionResponse, ControlError> {
         self.execute_sql_with_job(&self.history.next_id(), sql, max_rows, None, None, None)
+    }
+
+    /// Executes a versioned [`goose_plan::PlanEnvelope`] through the full control-plane
+    /// planning, admission, local/distributed execution, and telemetry pipeline.
+    pub fn execute_plan(
+        &self,
+        envelope: &goose_plan::PlanEnvelope,
+        max_rows: Option<usize>,
+    ) -> exn::Result<QueryExecutionResponse, ControlError> {
+        self.execute_plan_with_job(
+            &self.history.next_id(),
+            envelope,
+            max_rows,
+            None,
+            None,
+            None,
+        )
     }
 
     /// Executes SQL with a caller-owned cancellation flag.
@@ -86,14 +109,57 @@ impl ControlPlane {
         max_scan_bytes: Option<u64>,
         job_id: Option<&str>,
     ) -> exn::Result<QueryExecutionResponse, ControlError> {
+        self.execute_input_with_job(
+            query_id,
+            ExecutionInput::Sql(sql),
+            max_rows,
+            cancel,
+            max_scan_bytes,
+            job_id,
+        )
+    }
+
+    pub(crate) fn execute_plan_with_job(
+        &self,
+        query_id: &str,
+        envelope: &goose_plan::PlanEnvelope,
+        max_rows: Option<usize>,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+        max_scan_bytes: Option<u64>,
+        job_id: Option<&str>,
+    ) -> exn::Result<QueryExecutionResponse, ControlError> {
+        self.execute_input_with_job(
+            query_id,
+            ExecutionInput::Plan(envelope),
+            max_rows,
+            cancel,
+            max_scan_bytes,
+            job_id,
+        )
+    }
+
+    fn execute_input_with_job(
+        &self,
+        query_id: &str,
+        input: ExecutionInput<'_>,
+        max_rows: Option<usize>,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+        max_scan_bytes: Option<u64>,
+        job_id: Option<&str>,
+    ) -> exn::Result<QueryExecutionResponse, ControlError> {
         let _context = self.global.enter();
         let caller_tenant = self.tenant();
-        self.validate_stateless_sql(sql)?;
+        let (read_only, log_sql) = match input {
+            ExecutionInput::Sql(sql) => {
+                self.validate_stateless_sql(sql)?;
+                (goose_sql::validate_read_only_sql(sql).is_ok(), sql)
+            }
+            ExecutionInput::Plan(_) => (true, "<plan:v1>"),
+        };
         let (session_read_only, sandbox) = {
             let session = self.catalog.read_session();
             (session.is_read_only(), session.sandbox())
         };
-        let read_only = goose_sql::validate_read_only_sql(sql).is_ok();
         if session_read_only && !read_only {
             exn::bail!(ControlError::access_denied(
                 "Session is read-only; only read-only queries are allowed"
@@ -182,39 +248,60 @@ impl ControlPlane {
             let guards = lock_catalog();
             let planner = phases.enter(PlanningPhase::PlannerCpu);
             self.sync_adhoc_epoch()?;
-            let (reused_admission, candidate) = {
-                let live = self.catalog.read_state();
-                match prepared {
-                    // Admission already ran any data-dependent binding. Its own
-                    // source snapshot is checked below, after worker acquisition.
-                    Some(admission)
-                        if matches!(
-                            &admission.prepared,
-                            PreparedStatement::Plan(p) if p.discovery_snapshot.is_some()
-                        ) =>
-                    {
-                        (false, Some(admission.prepared))
+            let (reused_admission, candidate) = match input {
+                ExecutionInput::Sql(sql) => {
+                    let live = self.catalog.read_state();
+                    match prepared {
+                        // Admission already ran any data-dependent binding. Its own
+                        // source snapshot is checked below, after worker acquisition.
+                        Some(admission)
+                            if matches!(
+                                &admission.prepared,
+                                PreparedStatement::Plan(p) if p.discovery_snapshot.is_some()
+                            ) =>
+                        {
+                            (false, Some(admission.prepared))
+                        }
+                        Some(admission) if admission.valid_for(&live) => {
+                            (true, Some(admission.prepared))
+                        }
+                        _ => (
+                            false,
+                            self.try_prepare_sql(sql, &live, PlanCapture::Trees, false)?,
+                        ),
                     }
-                    Some(admission) if admission.valid_for(&live) => {
-                        (true, Some(admission.prepared))
-                    }
-                    _ => (
-                        false,
-                        self.try_prepare_sql(sql, &live, PlanCapture::Trees, false)?,
-                    ),
                 }
+                ExecutionInput::Plan(envelope) => match prepared {
+                    Some(admission) => (false, Some(admission.prepared)),
+                    None => {
+                        let (_, plan) = self.prepare_plan_envelope(
+                            envelope,
+                            PlanCapture::Trees,
+                            cancel.clone(),
+                        )?;
+                        (false, Some(PreparedStatement::Plan(plan)))
+                    }
+                },
             };
             let (_guards, prepared) = match candidate {
                 Some(prepared) => (guards, prepared),
                 None => {
                     drop(guards);
+                    let ExecutionInput::Sql(sql) = input else {
+                        unreachable!("plan preparation never defers");
+                    };
                     let (_, prepared) = self.prepare_discovered_sql(sql, cancel.clone())?;
                     (lock_catalog(), prepared)
                 }
             };
             drop(planner);
-            let effective_cache_hint = if reused_admission { cache_hint } else { None };
-            if let PreparedStatement::Plan(plan) = &prepared
+            let effective_cache_hint = match input {
+                ExecutionInput::Plan(_) => Some(None),
+                ExecutionInput::Sql(_) if reused_admission => cache_hint,
+                ExecutionInput::Sql(_) => None,
+            };
+            if matches!(input, ExecutionInput::Sql(_))
+                && let PreparedStatement::Plan(plan) = &prepared
                 && let Some(snapshot) = &plan.discovery_snapshot
             {
                 self.check_discovery_snapshot(snapshot, &plan.optimized.plan)?;
@@ -315,7 +402,17 @@ impl ControlPlane {
             // Release catalog locks before admission so cold workers can synchronize.
             let (mut prepared, demand) = {
                 let _planner = phases.enter(PlanningPhase::PlannerCpu);
-                self.admission_plan(sql, &pool.cfg, max_scan_bytes, cancel.clone())?
+                match input {
+                    ExecutionInput::Sql(sql) => {
+                        self.admission_plan(sql, &pool.cfg, max_scan_bytes, cancel.clone())?
+                    }
+                    ExecutionInput::Plan(envelope) => self.admission_plan_envelope(
+                        envelope,
+                        &pool.cfg,
+                        max_scan_bytes,
+                        cancel.clone(),
+                    )?,
+                }
             };
             // Check the snapshot-keyed result cache completely lock-free before leasing any
             // workers.
@@ -525,7 +622,10 @@ impl ControlPlane {
             // latest commit of every source table, as a query does.
             let refreshed = {
                 let _refresh = phases.enter(PlanningPhase::SourceRefresh);
-                self.refresh_query_sources(sql)
+                match input {
+                    ExecutionInput::Sql(sql) => self.refresh_query_sources(sql),
+                    ExecutionInput::Plan(_) => Ok(()),
+                }
             };
             refreshed.and_then(|()| run())
         };
@@ -561,7 +661,7 @@ impl ControlPlane {
                     "job_id": job_id,
                     "error_code": error.code.as_str(),
                     "decision": "return_error",
-                    "sql_preview": redact_log_preview(sql, 512),
+                    "sql_preview": redact_log_preview(log_sql, 512),
                     "reason": redact_log_preview(&error.message, 512)
                 })
             });
@@ -580,7 +680,7 @@ impl ControlPlane {
         let routing_mode = response.map_or(chosen_route, |r| r.routing_mode);
         let bytes_scanned = response.map_or(0, |r| r.bytes_scanned);
         let spilled_bytes = response.map_or(0, |r| r.spilled_bytes);
-        let redacted_sql = goose_io::redact_uri_in_text(sql);
+        let redacted_sql = goose_io::redact_uri_in_text(log_sql);
         let slow = self
             .slow_query_threshold_ms
             .is_some_and(|threshold| wall_ms >= threshold as f64);

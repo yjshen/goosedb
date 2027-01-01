@@ -144,6 +144,7 @@ pub(crate) async fn run(
     ctx: &std::sync::Arc<goose_ir::GlobalContext>,
     opts: Options,
     files: &crate::cli::ConfigFiles,
+    udf_registry: std::sync::Arc<goose_exec::UdfRegistry>,
 ) -> exn::Result<(), CliError> {
     let read_only = opts.read_only || !opts.allow_writes;
     let mut scan =
@@ -189,6 +190,7 @@ pub(crate) async fn run(
         let db = Database::open(
             ":memory:",
             DatabaseOptions::new()
+                .with_udf_registry(udf_registry)
                 .with_workspace_spec(spec)
                 .with_trust_posture(posture),
         )

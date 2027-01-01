@@ -127,11 +127,50 @@ pub(crate) async fn wait_for_coordinator_idle(
     }
 }
 
+pub fn build_control_plane_config(
+    ctx: &goose_ir::GlobalContext,
+    resolved: &self::config::ResolvedServeConfig,
+    warehouse_dir: Option<std::path::PathBuf>,
+    warehouse_location: Option<String>,
+    udf_registry: Arc<goose_exec::UdfRegistry>,
+) -> ControlPlaneConfig {
+    let threshold_bytes = resolved.pool.scale_out_threshold_bytes;
+    let advertised_host = cli_config::non_empty_env_in(ctx, "GOOSE_ADVERTISE_HOST")
+        .map(|host| host.trim().to_owned())
+        .filter(|host| !host.is_empty());
+    let threads = resolved
+        .common_threads
+        .unwrap_or_else(|| default_threads(ctx));
+    ControlPlaneConfig {
+        udf_registry,
+        mode: "serve".into(),
+        coordinator_advertise_host: advertised_host,
+        allow_local_paths: resolved.allow_local_paths,
+        location_grants: resolved.grants.clone(),
+        cors_allow_origins: resolved.cors_allow_origins.clone(),
+        scale_out_threshold_bytes: threshold_bytes,
+        num_threads: threads,
+        memory_limit_bytes: resolved.memory_limit_bytes,
+        result_cache: resolved.result_cache.clone(),
+        warehouse_dir,
+        warehouse_location,
+        shuffle_mode: resolved.shuffle_mode.into(),
+        shuffle_wire_compression: resolved.shuffle_compression.into(),
+        shuffle_uri: resolved.shuffle_uri.clone(),
+        spill_dir: resolved.scratch_dir.as_ref().map(|d| d.join("spill")),
+        remote_spill_uri: resolved.remote_spill_uri.clone(),
+        slow_query_threshold_ms: resolved.slow_query_ms,
+        pg_port: resolved.pg_port,
+        ..Default::default()
+    }
+}
+
 pub(crate) async fn run(
     ctx: &Arc<goose_ir::GlobalContext>,
     args: ServeArgs,
     files: &crate::cli::ConfigFiles,
     console: ConsoleLog,
+    udf_registry: Arc<goose_exec::UdfRegistry>,
 ) -> exn::Result<(), CliError> {
     let server_file = cli_config::layers::Settings::load_in(ctx, files, true)?.file;
     if server_file.auth.token.is_some() {
@@ -209,34 +248,15 @@ pub(crate) async fn run(
     #[cfg(unix)]
     let hup = reload::register_hangup()?;
 
-    let threshold_bytes = resolved.pool.scale_out_threshold_bytes;
-    let advertised_host = cli_config::non_empty_env_in(ctx, "GOOSE_ADVERTISE_HOST")
-        .map(|host| host.trim().to_owned())
-        .filter(|host| !host.is_empty());
-    let threads = resolved
-        .common_threads
-        .unwrap_or_else(|| default_threads(ctx));
-    let config = ControlPlaneConfig {
-        mode: "serve".into(),
-        coordinator_advertise_host: advertised_host.clone(),
-        allow_local_paths: resolved.allow_local_paths,
-        location_grants: resolved.grants.clone(),
-        cors_allow_origins: resolved.cors_allow_origins.clone(),
-        scale_out_threshold_bytes: threshold_bytes,
-        num_threads: threads,
-        memory_limit_bytes: resolved.memory_limit_bytes,
-        result_cache: resolved.result_cache.clone(),
+    let config = build_control_plane_config(
+        ctx,
+        &resolved,
         warehouse_dir,
-        warehouse_location: warehouse_location.clone(),
-        shuffle_mode: resolved.shuffle_mode.into(),
-        shuffle_wire_compression: resolved.shuffle_compression.into(),
-        shuffle_uri: resolved.shuffle_uri.clone(),
-        spill_dir: resolved.scratch_dir.as_ref().map(|d| d.join("spill")),
-        remote_spill_uri: resolved.remote_spill_uri.clone(),
-        slow_query_threshold_ms: resolved.slow_query_ms,
-        pg_port: resolved.pg_port,
-        ..Default::default()
-    };
+        warehouse_location.clone(),
+        udf_registry,
+    );
+    let advertised_host = config.coordinator_advertise_host.clone();
+    let threads = config.num_threads;
     if let Some(dir) = &config.spill_dir {
         goose_io::DiskSpillRuntime::reclaim_orphans(dir)
             .map_err(|e| CliError::invalid_arg(format!("Cannot recover scratch directory: {e}")))?;

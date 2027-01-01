@@ -58,6 +58,7 @@ use crate::DataFrameError;
 
 #[non_exhaustive]
 pub struct DatabaseOptions {
+    udf_registry: Arc<goose_exec::UdfRegistry>,
     host: Option<Arc<GlobalContext>>,
     /// Pre-parsed workspace specification applied before any `workspace_dsl` override.
     pub workspace: Option<WorkspaceSpec>,
@@ -82,6 +83,11 @@ impl DatabaseOptions {
     /// default process host context.
     pub fn with_host(mut self, host: Arc<GlobalContext>) -> Self {
         self.host = Some(host);
+        self
+    }
+
+    pub fn with_udf_registry(mut self, registry: Arc<goose_exec::UdfRegistry>) -> Self {
+        self.udf_registry = registry;
         self
     }
 
@@ -143,6 +149,7 @@ impl Default for DatabaseOptions {
     fn default() -> Self {
         Self {
             host: None,
+            udf_registry: Arc::default(),
             workspace: None,
             workspace_dsl: None,
             scratch_dir: None,
@@ -250,6 +257,7 @@ impl Database {
         });
         let mut config =
             ExecutionConfig::for_host(&global).with_memory_limit_bytes(memory_limit_bytes);
+        config.udf_registry = opts.udf_registry;
         if let Some(n) = opts.num_threads {
             config = config.with_num_drivers(n);
         }

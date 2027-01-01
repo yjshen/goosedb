@@ -235,6 +235,7 @@ pub mod repl {
     }
 }
 pub mod serve {
+    pub use crate::serve::build_control_plane_config;
     pub use crate::serve::parse_shuffle_compression_env;
     pub use crate::serve::resolve_serve_config;
 }
@@ -271,6 +272,7 @@ pub mod ui {
     pub use crate::ui::resolve_ui_config;
 }
 pub mod worker {
+    pub use crate::worker::build_worker_execution_config;
     pub use crate::worker::connect_tunnel_seeds;
     pub use crate::worker::resolve_worker_config;
     pub use crate::worker::resolve_worker_id;

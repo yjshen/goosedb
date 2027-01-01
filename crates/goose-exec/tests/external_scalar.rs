@@ -559,20 +559,23 @@ fn structured_udf_disallowed_error_code_coerced_to_internal() {
         }
     }
 
-    // Direct conversion check: disallowed Transport is coerced to Internal without user_error.
-    let coerced: goose_function::FunctionError = UdfError::Value(UdfValueError::Structured {
-        code: ErrorCode::Transport,
-        message: "spoofed transport".into(),
-        detail: goose_ir::UserErrorDetail {
-            error_class: "SPOOFED".into(),
-            sqlstate: None,
-            exception_kind: None,
-            parameters: vec![],
-        },
-    })
-    .into();
-    assert_eq!(coerced.code, ErrorCode::Internal);
-    assert!(coerced.user_error.is_none());
+    // Direct conversion check: disallowed codes (Transport, InvalidSql) are coerced to Internal
+    // without user_error.
+    for disallowed in [ErrorCode::Transport, ErrorCode::InvalidSql] {
+        let coerced: goose_function::FunctionError = UdfError::Value(UdfValueError::Structured {
+            code: disallowed,
+            message: format!("spoofed {disallowed:?}"),
+            detail: goose_ir::UserErrorDetail {
+                error_class: "SPOOFED".into(),
+                sqlstate: None,
+                exception_kind: None,
+                parameters: vec![],
+            },
+        })
+        .into();
+        assert_eq!(coerced.code, ErrorCode::Internal);
+        assert!(coerced.user_error.is_none());
+    }
 
     // End-to-end execution check via Coordinator: Transport -> Internal (non-retryable, no user_error),
     // while UserError preserves ErrorCode::UserError + user_error detail.

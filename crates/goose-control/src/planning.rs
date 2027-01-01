@@ -403,7 +403,7 @@ impl ControlPlane {
 
     fn resolve_upload_scan(
         &self,
-        scan_id: u32,
+        alias: &str,
         upload_id: &str,
         pins: &mut Vec<Arc<crate::jobs::uploads::Upload>>,
     ) -> Result<Arc<dyn goose_io::TableSource>, goose_plan::PlanBindError> {
@@ -419,9 +419,8 @@ impl ControlPlane {
             .uploads
             .lookup(self, id)
             .map_err(|e| goose_plan::PlanBindError::new(e.code, e.message.clone()))?;
-        let alias = format!("__plan_upload_{scan_id}");
         let source = upload
-            .open(&alias, &self.jobs.options)
+            .open(alias, &self.jobs.options)
             .map_err(|e| goose_plan::PlanBindError::new(e.code, e.message.clone()))?;
         pins.push(upload);
         Ok(source)
@@ -439,8 +438,8 @@ impl ControlPlane {
         self.authorize_plan_scans(&state, envelope)?;
         let stage_budget = crate::jobs::default_max_input_bytes_for_host(&self.global);
         let mut pinned_uploads = Vec::new();
-        let mut resolve_upload = |scan_id: u32, upload_id: &str| {
-            self.resolve_upload_scan(scan_id, upload_id, &mut pinned_uploads)
+        let mut resolve_upload = |alias: &str, upload_id: &str| {
+            self.resolve_upload_scan(alias, upload_id, &mut pinned_uploads)
         };
         let logical = state
             .session
@@ -497,8 +496,8 @@ impl ControlPlane {
         let mut state = control.snapshot_for_binding(None);
         control.authorize_scan_binding(&state, scan)?;
         let mut pins = Vec::new();
-        let mut resolve_upload = |scan_id: u32, upload_id: &str| {
-            control.resolve_upload_scan(scan_id, upload_id, &mut pins)
+        let mut resolve_upload = |alias: &str, upload_id: &str| {
+            control.resolve_upload_scan(alias, upload_id, &mut pins)
         };
         state
             .session

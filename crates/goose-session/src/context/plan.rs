@@ -15,6 +15,7 @@
 //! Plan-envelope ingestion (`PlanEnvelope -> LogicalPlan`) and table schema inspection shared
 //! across embedded (`goose-dataframe`) and remote (`goose-control`) entry points.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use goose_exec::UdfRegistry;
@@ -37,15 +38,67 @@ use crate::stream::RecordBatchStream;
 const DEFAULT_INLINE_STAGE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
 type UploadResolver<'a> =
-    &'a mut dyn FnMut(u32, &str) -> Result<Arc<dyn TableSource>, PlanBindError>;
+    &'a mut dyn FnMut(&str, &str) -> Result<Arc<dyn TableSource>, PlanBindError>;
 
 struct SessionPlanBindContext<'a, 'b> {
     session: &'a mut SessionContext,
     stage_budget: usize,
     upload_resolver: Option<UploadResolver<'b>>,
+    reserved_names: HashSet<String>,
+    allocated_aliases: HashSet<String>,
 }
 
 impl SessionPlanBindContext<'_, '_> {
+    fn collect_reserved_names(scans: &[ScanBinding]) -> HashSet<String> {
+        let mut reserved = HashSet::new();
+        for binding in scans {
+            if let ScanBinding::CatalogTable { name, .. } = binding {
+                reserved.insert(name.clone());
+                reserved.insert(name.to_ascii_lowercase());
+                if let Some(leaf) = name.rsplit('.').next() {
+                    reserved.insert(leaf.to_owned());
+                    reserved.insert(leaf.to_ascii_lowercase());
+                }
+            }
+        }
+        reserved
+    }
+
+    fn alias_collides(&self, candidate: &str) -> bool {
+        if self.reserved_names.contains(candidate)
+            || self.reserved_names.contains(&candidate.to_ascii_lowercase())
+            || self.allocated_aliases.contains(candidate)
+        {
+            return true;
+        }
+        if self.session.registered_source(candidate).is_some()
+            || self.session.table_schema(candidate).is_some()
+        {
+            return true;
+        }
+        if self.session.catalog_table_exists(candidate).unwrap_or(true) {
+            return true;
+        }
+        !matches!(self.session.table_schema_checked(candidate), Ok(None))
+    }
+
+    fn allocate_internal_alias(&mut self, prefix: &str, scan_id: u32) -> String {
+        let base = format!("{prefix}_{scan_id}");
+        if !self.alias_collides(&base) {
+            self.allocated_aliases.insert(base.clone());
+            return base;
+        }
+        let mut nonce: u64 = 1;
+        loop {
+            let candidate = format!("{base}_{nonce}");
+            if !self.alias_collides(&candidate) {
+                self.allocated_aliases.insert(candidate.clone());
+                return candidate;
+            }
+            nonce += 1;
+        }
+    }
+
     fn check_location_access(&self, location: &str) -> Result<(), PlanBindError> {
         self.session
             .location_policy()
@@ -135,7 +188,7 @@ impl PlanBindContext for SessionPlanBindContext<'_, '_> {
                     .session
                     .credentials_for_location(&locations[0])
                     .map_err(|e| PlanBindError::new(e.code, e.message.clone()))?;
-                let alias = format!("__plan_scan_{scan_id}");
+                let alias = self.allocate_internal_alias("__plan_parquet", scan_id);
                 self.session
                     .register_parquet_locations(&alias, locations.clone(), creds)
                     .map_err(|e| PlanBindError::new(e.code, e.message.clone()))?;
@@ -159,7 +212,7 @@ impl PlanBindContext for SessionPlanBindContext<'_, '_> {
                     .session
                     .credentials_for_location(location)
                     .map_err(|e| PlanBindError::new(e.code, e.message.clone()))?;
-                let alias = format!("__plan_scan_{scan_id}");
+                let alias = self.allocate_internal_alias("__plan_iceberg", scan_id);
                 self.session
                     .register_iceberg_location(&alias, location, *snapshot_id, creds)
                     .map_err(|e| PlanBindError::new(e.code, e.message.clone()))?;
@@ -175,7 +228,7 @@ impl PlanBindContext for SessionPlanBindContext<'_, '_> {
                 Ok((alias, schema))
             }
             ScanBinding::InlineArrow { arrow_ipc } => {
-                let alias = format!("__plan_inline_{scan_id}");
+                let alias = self.allocate_internal_alias("__plan_inline", scan_id);
                 let (schema, batches) =
                     goose_io::arrow_ipc::decode_batches_from_arrow_ipc(std::io::Cursor::new(
                         arrow_ipc,
@@ -195,14 +248,14 @@ impl PlanBindContext for SessionPlanBindContext<'_, '_> {
                         "UploadRef upload_id must not be empty",
                     ));
                 }
+                let alias = self.allocate_internal_alias("__plan_upload", scan_id);
                 let Some(resolver) = self.upload_resolver.as_deref_mut() else {
                     return Err(PlanBindError::new(
                         ErrorCode::NotSupported,
                         "ScanBinding::UploadRef is only supported by the control-plane server",
                     ));
                 };
-                let source = resolver(scan_id, upload_id)?;
-                let alias = format!("__plan_upload_{scan_id}");
+                let source = resolver(&alias, upload_id)?;
                 let schema = source.schema().clone();
                 self.session.register_table(&alias, source);
                 Ok((alias, schema))
@@ -264,6 +317,10 @@ impl SessionContext {
             session: self,
             stage_budget,
             upload_resolver,
+            reserved_names: SessionPlanBindContext::collect_reserved_names(std::slice::from_ref(
+                binding,
+            )),
+            allocated_aliases: HashSet::new(),
         };
         match bind_ctx.resolve_scan(0, binding) {
             Ok((_, schema)) => Ok(Some(schema)),
@@ -300,10 +357,13 @@ impl SessionContext {
         upload_resolver: Option<UploadResolver<'_>>,
     ) -> exn::Result<LogicalPlan, DataFrameError> {
         let _context = self.enter_context();
+        let reserved_names = SessionPlanBindContext::collect_reserved_names(&envelope.scans);
         let mut bind_ctx = SessionPlanBindContext {
             session: self,
             stage_budget,
             upload_resolver,
+            reserved_names,
+            allocated_aliases: HashSet::new(),
         };
         goose_plan::bind_plan(envelope, &mut bind_ctx)
             .map_err(|err| exn::Exn::new(DataFrameError::new(err.code, err.message)))

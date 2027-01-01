@@ -2794,3 +2794,60 @@ fn embedded_external_udaf_multi_driver_small_int_and_dict_utf8_group_by() {
     }
     assert_eq!(actual_str, expected_str);
 }
+
+#[test]
+fn embedded_plan_internal_scan_alias_does_not_shadow_catalog_table() {
+    let db = open_db_with_udfs();
+    let session = db.session(SessionOptions::new()).unwrap();
+
+    let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+    let catalog_batch = RowVector::new(
+        schema.clone(),
+        vec![Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(1)]).unwrap()],
+    )
+    .unwrap();
+    let inline_batch = RowVector::new(
+        schema.clone(),
+        vec![Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(2)]).unwrap()],
+    )
+    .unwrap();
+
+    // Register a real user catalog table whose name collides with the synthetic inline alias.
+    session
+        .register("__plan_inline_0", vec![catalog_batch])
+        .unwrap();
+
+    let arrow_ipc = encode_batches_to_arrow_ipc(&schema, &[inline_batch]).unwrap();
+
+    let plan = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(2),
+        nodes: vec![
+            PlanNode::TableScan {
+                scan_id: 0,
+                projection: None,
+                expected_schema: None,
+            },
+            PlanNode::TableScan {
+                scan_id: 1,
+                projection: None,
+                expected_schema: None,
+            },
+            PlanNode::Union {
+                inputs: vec![NodeId(0), NodeId(1)],
+            },
+        ],
+        exprs: vec![],
+        scans: vec![
+            ScanBinding::InlineArrow { arrow_ipc },
+            ScanBinding::CatalogTable {
+                name: "__plan_inline_0".into(),
+                snapshot_id: None,
+            },
+        ],
+        options: PlanOptions::default(),
+    };
+
+    let mut stream = session.execute_plan(&plan).unwrap();
+    assert_eq!(collect_i64_col(&mut stream), vec![Some(2), Some(1)]);
+}

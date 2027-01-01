@@ -257,13 +257,12 @@ pub enum UdfValueError {
     },
 }
 
-const fn sanitize_structured_code(code: ErrorCode) -> Option<ErrorCode> {
+pub const fn sanitize_structured_code(code: ErrorCode) -> Option<ErrorCode> {
     match code {
         ErrorCode::UserError
         | ErrorCode::Overflow
         | ErrorCode::DivisionByZero
-        | ErrorCode::TypeMismatch
-        | ErrorCode::InvalidSql => Some(code),
+        | ErrorCode::TypeMismatch => Some(code),
         _ => None,
     }
 }

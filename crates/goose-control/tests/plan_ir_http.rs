@@ -1852,3 +1852,83 @@ async fn http_upload_ref_inline_list_and_describe_iceberg_and_policy() {
 
     server.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn http_plan_internal_scan_alias_does_not_shadow_catalog_table() {
+    let control = ControlPlane::new(ControlPlaneConfig {
+        num_threads: 2,
+        udf_registry: build_udf_registry(),
+        ..Default::default()
+    });
+
+    let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+    let catalog_batch = RowVector::new(
+        schema.clone(),
+        vec![Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(1)]).unwrap()],
+    )
+    .unwrap();
+    let inline_batch = RowVector::new(
+        schema.clone(),
+        vec![Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(2)]).unwrap()],
+    )
+    .unwrap();
+    control
+        .catalog
+        .register_memory("__plan_inline_0", (*schema).clone(), vec![catalog_batch]);
+
+    let arrow_ipc = encode_batches_to_arrow_ipc(&schema, &[inline_batch]).unwrap();
+    let plan = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(2),
+        nodes: vec![
+            PlanNode::TableScan {
+                scan_id: 0,
+                projection: None,
+                expected_schema: None,
+            },
+            PlanNode::TableScan {
+                scan_id: 1,
+                projection: None,
+                expected_schema: None,
+            },
+            PlanNode::Union {
+                inputs: vec![NodeId(0), NodeId(1)],
+            },
+        ],
+        exprs: vec![],
+        scans: vec![
+            ScanBinding::InlineArrow { arrow_ipc },
+            ScanBinding::CatalogTable {
+                name: "__plan_inline_0".into(),
+                snapshot_id: None,
+            },
+        ],
+        options: PlanOptions::default(),
+    };
+
+    let server = ServerGuard::start(control).await;
+    let body = serde_json::to_vec(&json!({ "plan": plan, "timeout_ms": 5000 })).unwrap();
+    let resp = http_request(
+        "POST",
+        &format!("{}/api/v1/plan", server.url),
+        Some(&body),
+        &[
+            ("Content-Type", "application/json"),
+            ("Accept", "application/vnd.apache.arrow.stream"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status, 200);
+    let (_out_schema, out_batches) =
+        decode_batches_from_arrow_ipc(std::io::Cursor::new(&resp.body)).unwrap();
+    let mut vals = Vec::new();
+    for b in out_batches {
+        let b = b.into_compact();
+        for r in 0..b.num_rows {
+            vals.push(b.columns[0].get_scalar(r));
+        }
+    }
+    assert_eq!(vals, vec![ScalarValue::Int64(2), ScalarValue::Int64(1)]);
+    server.stop().await;
+}

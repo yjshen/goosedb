@@ -245,6 +245,7 @@ fn bounded_integer_domain_radix_gate_guards_and_spills() {
         table: build_table,
         probe_keys: vec![col("k")].into(),
         residual_filter: None,
+        external_residual: None,
         probe_schema: schema.as_ref().clone(),
         output_schema: Arc::clone(&join_out),
         output_projection: Some((vec![0, 1], vec![0])),

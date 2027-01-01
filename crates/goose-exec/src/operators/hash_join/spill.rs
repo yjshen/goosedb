@@ -554,8 +554,8 @@ pub struct GraceJoinParams<'a> {
     pub cancelled: Option<&'a AtomicBool>,
     pub parent_cancelled: Option<&'a AtomicBool>,
     pub fast_paths: &'a FastPathSwitches,
-    pub(crate) external_residual: Option<&'a crate::expr_compile::external::ExternalProgram>,
-    pub(crate) exec_ctx: Option<&'a crate::engine::ExecutionContext<'a>>,
+    pub external_residual: Option<&'a crate::expr_compile::external::ExternalProgram>,
+    pub exec_ctx: Option<&'a crate::engine::ExecutionContext<'a>>,
 }
 impl std::ops::Deref for GraceJoinParams<'_> {
     type Target = GraceSource;

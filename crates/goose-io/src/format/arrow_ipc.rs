@@ -199,8 +199,44 @@ fn charge_map_keys(
         A::Int64 | A::UInt64 | A::Time32(_) | A::Time64(_) => {
             charge_checked(total, mul_checked(len, entry_header + 20)?, budget)
         }
-        A::Float16 | A::Float32 | A::Float64 => {
-            charge_checked(total, mul_checked(len, entry_header + 24)?, budget)
+        A::Float16 => {
+            charge_checked(total, mul_checked(len, entry_header)?, budget)?;
+            let a = keys.as_primitive::<arrow_array::types::Float16Type>();
+            let mut buf = String::new();
+            for i in start..start + len {
+                if a.is_valid(i) {
+                    buf.clear();
+                    let _ = std::fmt::Write::write_fmt(&mut buf, format_args!("{}", a.value(i)));
+                    charge_checked(total, buf.len(), budget)?;
+                }
+            }
+            Ok(())
+        }
+        A::Float32 => {
+            charge_checked(total, mul_checked(len, entry_header)?, budget)?;
+            let a = keys.as_primitive::<arrow_array::types::Float32Type>();
+            let mut buf = String::new();
+            for i in start..start + len {
+                if a.is_valid(i) {
+                    buf.clear();
+                    let _ = std::fmt::Write::write_fmt(&mut buf, format_args!("{}", a.value(i)));
+                    charge_checked(total, buf.len(), budget)?;
+                }
+            }
+            Ok(())
+        }
+        A::Float64 => {
+            charge_checked(total, mul_checked(len, entry_header)?, budget)?;
+            let a = keys.as_primitive::<arrow_array::types::Float64Type>();
+            let mut buf = String::new();
+            for i in start..start + len {
+                if a.is_valid(i) {
+                    buf.clear();
+                    let _ = std::fmt::Write::write_fmt(&mut buf, format_args!("{}", a.value(i)));
+                    charge_checked(total, buf.len(), budget)?;
+                }
+            }
+            Ok(())
         }
         A::Date32 => charge_checked(total, mul_checked(len, entry_header + 16)?, budget),
         A::Timestamp(_, _) => charge_checked(total, mul_checked(len, entry_header + 32)?, budget),

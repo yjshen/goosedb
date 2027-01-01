@@ -203,4 +203,41 @@ fn ipc_rejects_compact_nested_list_exceeding_variant_batch_limit() {
     let batch = reader.next_batch().unwrap().expect("expected 1 batch");
     assert_eq!(batch.num_rows, 1);
     assert!(reader.next_batch().unwrap().is_none());
+
+    // 1-row Map<Float64, Boolean> with 2,000 keys near 1e300: each Rust `f64::to_string()` is
+    // ~301 bytes (~602 KB total key strings), exceeding the 512 KiB Variant batch budget.
+    let key_field = Arc::new(arrow_schema::Field::new("key", A::Float64, false));
+    let val_field = Arc::new(arrow_schema::Field::new("value", A::Boolean, true));
+    let entries_fields = arrow_schema::Fields::from(vec![key_field.clone(), val_field.clone()]);
+    let entries_field = Arc::new(arrow_schema::Field::new(
+        "entries",
+        A::Struct(entries_fields.clone()),
+        false,
+    ));
+    let float_keys = Arc::new(arrow_array::Float64Array::from_iter_values(
+        (0..2_000).map(|i| 1e300_f64 + (i as f64) * 1e285_f64),
+    ));
+    let map_vals = Arc::new(BooleanArray::from(vec![true; 2_000]));
+    let entries = arrow_array::StructArray::try_new(entries_fields, vec![float_keys, map_vals], None)
+        .unwrap();
+    let map_arr = arrow_array::MapArray::try_new(
+        entries_field.clone(),
+        OffsetBuffer::new(vec![0i32, 2_000].into()),
+        entries,
+        None,
+        false,
+    )
+    .unwrap();
+    let map_ipc = encode_single_col(
+        arrow_schema::Field::new("m", A::Map(entries_field, false), false),
+        Arc::new(map_arr),
+    );
+    let mut reader = ArrowIpcStreamReader::with_batch_limit(map_ipc.as_slice(), 512 * 1024)
+        .expect("Map<Float64, Boolean> stream schema should open within 512 KiB");
+    let err = reader.next_batch().unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("materialized batch exceeds byte limit"),
+        "expected materialized byte limit error for Map<Float64, Boolean>, got {err}"
+    );
 }

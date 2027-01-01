@@ -31,6 +31,10 @@ pub struct ExecError {
     pub code: ErrorCode,
     pub message: String,
     pub report: Option<Box<ErrorReport>>,
+    /// Set when the error originated from a fatal UDF error (such as
+    /// `UdfFatalError::ResourceExhausted`). Engine spill/retry loops MUST NOT
+    /// treat fatal UDF errors as recoverable memory-limit triggers.
+    pub(crate) udf_fatal: bool,
 }
 
 impl ExecError {
@@ -39,7 +43,17 @@ impl ExecError {
             code,
             message: message.into(),
             report: None,
+            udf_fatal: false,
         }
+    }
+
+    pub(crate) fn mark_udf_fatal(mut self) -> Self {
+        self.udf_fatal = true;
+        self
+    }
+
+    pub(crate) fn is_recoverable_memory_limit(&self) -> bool {
+        self.code == ErrorCode::MemoryLimitExceeded && !self.udf_fatal
     }
 
     pub fn with_report(mut self, mut report: ErrorReport) -> Self {
@@ -136,7 +150,9 @@ impl ExecError {
             err.report.as_deref().cloned().unwrap_or_else(|| {
                 report_from_exn_frame(err.code, err.message.clone(), err.frame())
             });
-        Self::new(err.code, err.message.clone()).with_report(report)
+        let mut out = Self::new(err.code, err.message.clone()).with_report(report);
+        out.udf_fatal = err.udf_fatal;
+        out
     }
 
     pub fn from_io_value(err: &IoError) -> Self {

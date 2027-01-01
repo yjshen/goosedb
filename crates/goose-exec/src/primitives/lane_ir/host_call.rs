@@ -588,6 +588,7 @@ pub(crate) fn eval_call_vector_fn(
     }
 
     let call_mark = goose_vector::eval_memory::held_bytes();
+    let mut force_pin_inputs = false;
     let out_res: exn::Result<Vector, ExecError> = match &spec.op {
         HostCallOp::Unary(entry) => (entry.eval)(entry.op, &args[0], None, &spec.output_type)
             .map_err(ExecError::from_function),
@@ -639,6 +640,10 @@ pub(crate) fn eval_call_vector_fn(
                 *nullable,
                 host.external,
             )
+            .map(|(vec, shares_input)| {
+                force_pin_inputs = shares_input;
+                vec
+            })
         }
         HostCallOp::VariantFieldPath { fields, as_text } => {
             goose_function::variant::eval_variant_field_path(&args[0], fields, *as_text, None)
@@ -701,9 +706,10 @@ pub(crate) fn eval_call_vector_fn(
     if spec.dst_lane_ty == LaneType::Vector {
         let dst_slot = program.vec_slot(dst);
         host.vecs.slot_bytes[dst_slot] = call_delta;
-        if call_delta == 0 {
-            // A zero-allocation vector result may borrow buffers from its vector arguments;
-            // keep those argument slots pinned until tile end so their charges stay live.
+        if call_delta == 0 || force_pin_inputs {
+            // A vector result that allocates nothing OR shares any backing allocation with an
+            // argument (even when new descriptors/nulls were allocated) must keep argument slots
+            // pinned until tile end so their backing buffer charges stay live.
             for arg in &spec.args {
                 if arg.lane_ty == LaneType::Vector {
                     host.vecs.pinned[program.vec_slot(arg.reg)] = true;

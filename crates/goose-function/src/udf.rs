@@ -539,6 +539,7 @@ impl UdfRegistry {
             id,
             &mut args,
             false,
+            ExternalScalarRef::valid_signature,
             |req| {
                 let sig = f.resolve(req)?;
                 if !f.signatures().is_empty()
@@ -699,6 +700,7 @@ impl UdfRegistry {
         id: &FunctionId,
         args: &mut [Expr],
         numeric_promotion: bool,
+        valid_signature: fn(&[DataType]) -> bool,
         resolve: impl FnOnce(&ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError>,
         bind: impl FnOnce(&[UdfArg]) -> Result<Vec<u8>, UdfError>,
     ) -> Result<(Vec<DataType>, Vec<u8>), FunctionError> {
@@ -708,7 +710,7 @@ impl UdfRegistry {
             args: &args,
         };
         let ResolvedSignature { argument_types } = resolve(&req)?;
-        if !ExternalScalarRef::valid_signature(&argument_types)
+        if !valid_signature(&argument_types)
             || !req.accepts_inputs(&argument_types, numeric_promotion)
         {
             return Err(FunctionError::type_mismatch(format!(
@@ -752,6 +754,7 @@ impl UdfRegistry {
             id,
             args,
             true,
+            ExternalAggregateRef::valid_signature,
             |req| f.resolve(req),
             |inputs| f.bind(inputs),
         )?;
@@ -804,7 +807,7 @@ impl UdfRegistry {
             args,
         };
         let ResolvedSignature { argument_types } = f.resolve(&req)?;
-        if !ExternalScalarRef::valid_signature(&argument_types)
+        if !ExternalAggregateRef::valid_signature(&argument_types)
             || !req.accepts_inputs(&argument_types, true)
         {
             return Err(FunctionError::type_mismatch(format!(

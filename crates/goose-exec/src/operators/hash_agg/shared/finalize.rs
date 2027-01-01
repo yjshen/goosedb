@@ -122,10 +122,7 @@ where
     let mut locals = locals.into_iter();
     while let Some(mut other) = locals.next() {
         if let super::super::Ingest::Denied(error) = tbl.try_merge_from(&mut other, charge)? {
-            let Some(spill) = spec
-                .spill
-                .filter(|_| error.code == goose_ir::ErrorCode::MemoryLimitExceeded)
-            else {
+            let Some(spill) = spec.spill.filter(|_| error.is_recoverable_memory_limit()) else {
                 return Err(error);
             };
             // The donor has not been consumed. Spill both sides and every remaining piece.
@@ -168,15 +165,14 @@ where
             let size = tbl
                 .approx_memory_bytes_dedup(&mut slabs)
                 .saturating_add(gids.capacity() * size_of::<u32>());
-            let private = size.saturating_sub(slabs.values().sum());
+            let private = size
+                .saturating_sub(slabs.values().sum())
+                .saturating_sub(tbl.self_reserved_bytes());
             let next = pieces.as_slice().first().map_or(0, |p| p.part.num_rows);
             let private =
                 private.saturating_add(next.saturating_mul(entry_bytes + size_of::<u32>()));
             if let Err(error) = charge.resize_state(private, slabs) {
-                let Some(spill) = spec
-                    .spill
-                    .filter(|_| error.code == goose_ir::ErrorCode::MemoryLimitExceeded)
-                else {
+                let Some(spill) = spec.spill.filter(|_| error.is_recoverable_memory_limit()) else {
                     return Err(error);
                 };
                 // No group from this partition has reached the sink. The table
@@ -318,7 +314,7 @@ where
             .saturating_mul(size_of::<AggHashTable<K>>() + 128);
         let estimate = saved.saturating_mul(2).saturating_add(fanout);
         if let Err(err) = split_charge.try_resize(estimate) {
-            if err.code != goose_ir::ErrorCode::MemoryLimitExceeded {
+            if !err.is_recoverable_memory_limit() {
                 return Err(err);
             }
             spill.spill_radix_inputs(locals, per_part_stages)?;
@@ -333,10 +329,18 @@ where
             .flatten()
             .map(|t| t.approx_memory_bytes_dedup(&mut slabs))
             .fold(0usize, usize::saturating_add);
-        if let Err(err) =
-            split_charge.resize_state(bytes.saturating_sub(slabs.values().sum()), slabs)
-        {
-            if err.code != goose_ir::ErrorCode::MemoryLimitExceeded {
+        let self_reserved = locals
+            .iter()
+            .flatten()
+            .map(AggHashTable::self_reserved_bytes)
+            .fold(0usize, usize::saturating_add);
+        if let Err(err) = split_charge.resize_state(
+            bytes
+                .saturating_sub(slabs.values().sum())
+                .saturating_sub(self_reserved),
+            slabs,
+        ) {
+            if !err.is_recoverable_memory_limit() {
                 return Err(err);
             }
             spill.spill_radix_inputs(locals.into_iter().flatten(), per_part_stages)?;

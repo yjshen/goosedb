@@ -35,25 +35,38 @@ mod import_schema;
 mod raw;
 
 pub use export::export_arrow_array;
+pub use export::export_arrow_array_with_options;
 pub use export::export_arrow_batch;
+pub use export::export_arrow_batch_with_options;
 pub use export::export_arrow_schema;
+pub use export::export_arrow_schema_with_options;
 pub use export::export_arrow_stream;
 pub use export::export_arrow_stream_from_iter;
+pub use export::export_arrow_stream_from_iter_with_options;
+pub use export::export_arrow_stream_with_options;
 pub use import::ArrowTableArgument;
 pub use import::import_arrow_batch;
 pub use import::import_arrow_parameter_row;
 pub use import::import_arrow_schema;
 pub use import::import_arrow_stream;
 pub use import::import_arrow_stream_checked;
+pub use import::import_arrow_stream_with_limit;
 
 pub const ARROW_FLAG_DICTIONARY_ORDERED: i64 = 1;
 pub const ARROW_FLAG_NULLABLE: i64 = 2;
 pub const ARROW_FLAG_MAP_KEYS_SORTED: i64 = 4;
 
 /// Arrow schema extension metadata key & value used to round-trip Goose `Variant` columns
-/// across the Apache Arrow C Data Interface.
-pub const ARROW_EXTENSION_NAME_KEY: &str = "ARROW:extension:name";
+/// across the Apache Arrow C Data Interface, Arrow IPC, and lossless Parquet files.
+pub use goose_parquet::variant::ARROW_EXTENSION_METADATA_KEY;
+pub use goose_parquet::variant::ARROW_EXTENSION_NAME_KEY;
+pub use goose_parquet::variant::VARIANT_BIN_EXTENSION_METADATA_V1;
+pub use goose_parquet::variant::VARIANT_BIN_EXTENSION_NAME;
 pub const VARIANT_EXTENSION_NAME: &str = "goose.variant_json";
+
+/// Validates `ARROW:extension:metadata` for `goose.variant_bin` (must be `{"version":1}` with no
+/// unknown keys).
+pub(crate) use goose_parquet::variant::validate_variant_bin_metadata;
 
 const ERRNO_EINVAL: c_int = 22;
 pub(crate) const ERRNO_EIO: c_int = 5;
@@ -73,6 +86,21 @@ pub struct ArrowSchema {
 }
 
 impl ArrowSchema {
+    /// # Safety
+    /// The fixture transfers exclusive ownership of `private_data` to a matching
+    /// callback that accepts this descriptor and marks it released.
+    #[cfg(feature = "test-utils")]
+    pub unsafe fn from_raw_for_test(
+        release: unsafe extern "C" fn(*mut Self),
+        private_data: *mut c_void,
+    ) -> Self {
+        Self {
+            release: Some(release),
+            private_data,
+            ..Self::empty()
+        }
+    }
+
     pub const fn empty() -> Self {
         Self {
             format: ptr::null(),

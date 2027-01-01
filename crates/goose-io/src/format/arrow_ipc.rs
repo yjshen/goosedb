@@ -31,11 +31,15 @@ use goose_ir::Schema;
 use goose_vector::RowVector;
 
 use crate::IoError;
-use crate::arrow_batch::arrow_field;
+use crate::arrow_batch::VariantWireFormat;
+use crate::arrow_batch::arrow_field_with_format;
 use crate::arrow_batch::ipc_array_to_vector;
 use crate::arrow_batch::to_record_batch;
+use crate::arrow_ffi::ARROW_EXTENSION_METADATA_KEY;
 use crate::arrow_ffi::ARROW_EXTENSION_NAME_KEY;
+use crate::arrow_ffi::VARIANT_BIN_EXTENSION_NAME;
 use crate::arrow_ffi::VARIANT_EXTENSION_NAME;
+use crate::arrow_ffi::validate_variant_bin_metadata;
 
 const MAX_META: usize = 16 << 20;
 const MAX_DATA: usize = i32::MAX as usize;
@@ -71,10 +75,18 @@ fn offset_span_i32(offsets: &[i32], start: usize, len: usize) -> exn::Result<usi
     let end_idx = start
         .checked_add(len)
         .ok_or_else(|| invalid("Arrow offset index overflow"))?;
-    let lo = usize::try_from(*offsets.get(start).ok_or_else(|| invalid("invalid offset index"))?)
-        .map_err(invalid)?;
-    let hi = usize::try_from(*offsets.get(end_idx).ok_or_else(|| invalid("invalid offset index"))?)
-        .map_err(invalid)?;
+    let lo = usize::try_from(
+        *offsets
+            .get(start)
+            .ok_or_else(|| invalid("invalid offset index"))?,
+    )
+    .map_err(invalid)?;
+    let hi = usize::try_from(
+        *offsets
+            .get(end_idx)
+            .ok_or_else(|| invalid("invalid offset index"))?,
+    )
+    .map_err(invalid)?;
     hi.checked_sub(lo)
         .ok_or_else(|| invalid("non-monotonic Arrow offsets").into())
 }
@@ -83,10 +95,18 @@ fn offset_span_i64(offsets: &[i64], start: usize, len: usize) -> exn::Result<usi
     let end_idx = start
         .checked_add(len)
         .ok_or_else(|| invalid("Arrow offset index overflow"))?;
-    let lo = usize::try_from(*offsets.get(start).ok_or_else(|| invalid("invalid offset index"))?)
-        .map_err(invalid)?;
-    let hi = usize::try_from(*offsets.get(end_idx).ok_or_else(|| invalid("invalid offset index"))?)
-        .map_err(invalid)?;
+    let lo = usize::try_from(
+        *offsets
+            .get(start)
+            .ok_or_else(|| invalid("invalid offset index"))?,
+    )
+    .map_err(invalid)?;
+    let hi = usize::try_from(
+        *offsets
+            .get(end_idx)
+            .ok_or_else(|| invalid("invalid offset index"))?,
+    )
+    .map_err(invalid)?;
     hi.checked_sub(lo)
         .ok_or_else(|| invalid("non-monotonic Arrow offsets").into())
 }
@@ -100,10 +120,18 @@ fn child_range_i32(
     let end_idx = start
         .checked_add(len)
         .ok_or_else(|| invalid("Arrow offset index overflow"))?;
-    let lo = usize::try_from(*offsets.get(start).ok_or_else(|| invalid("invalid offset index"))?)
-        .map_err(invalid)?;
-    let hi = usize::try_from(*offsets.get(end_idx).ok_or_else(|| invalid("invalid offset index"))?)
-        .map_err(invalid)?;
+    let lo = usize::try_from(
+        *offsets
+            .get(start)
+            .ok_or_else(|| invalid("invalid offset index"))?,
+    )
+    .map_err(invalid)?;
+    let hi = usize::try_from(
+        *offsets
+            .get(end_idx)
+            .ok_or_else(|| invalid("invalid offset index"))?,
+    )
+    .map_err(invalid)?;
     let span = hi
         .checked_sub(lo)
         .ok_or_else(|| invalid("non-monotonic Arrow offsets"))?;
@@ -122,10 +150,18 @@ fn child_range_i64(
     let end_idx = start
         .checked_add(len)
         .ok_or_else(|| invalid("Arrow offset index overflow"))?;
-    let lo = usize::try_from(*offsets.get(start).ok_or_else(|| invalid("invalid offset index"))?)
-        .map_err(invalid)?;
-    let hi = usize::try_from(*offsets.get(end_idx).ok_or_else(|| invalid("invalid offset index"))?)
-        .map_err(invalid)?;
+    let lo = usize::try_from(
+        *offsets
+            .get(start)
+            .ok_or_else(|| invalid("invalid offset index"))?,
+    )
+    .map_err(invalid)?;
+    let hi = usize::try_from(
+        *offsets
+            .get(end_idx)
+            .ok_or_else(|| invalid("invalid offset index"))?,
+    )
+    .map_err(invalid)?;
     let span = hi
         .checked_sub(lo)
         .ok_or_else(|| invalid("non-monotonic Arrow offsets"))?;
@@ -273,7 +309,12 @@ fn charge_nested_variant_bytes(
             A::Int32 | A::UInt32 | A::Float16 | A::Float32 | A::Date32 => {
                 charge_checked(total, mul_checked(len, VARIANT_ENTRY_BYTES + 4)?, budget)?;
             }
-            A::Int64 | A::UInt64 | A::Float64 | A::Timestamp(_, _) | A::Time32(_) | A::Time64(_) => {
+            A::Int64
+            | A::UInt64
+            | A::Float64
+            | A::Timestamp(_, _)
+            | A::Time32(_)
+            | A::Time64(_) => {
                 charge_checked(total, mul_checked(len, VARIANT_ENTRY_BYTES + 8)?, budget)?;
             }
             A::Decimal128(_, _) => {
@@ -430,13 +471,13 @@ fn invalid(error: impl std::fmt::Display) -> IoError {
     IoError::data_corruption(format!("Invalid Arrow IPC stream: {error}"))
 }
 
-fn arrow_schema(schema: &Schema) -> ArrowSchema {
+fn arrow_schema_with_options(schema: &Schema, variant_format: VariantWireFormat) -> ArrowSchema {
     ArrowSchema::new(
         schema
             .fields
             .iter()
             .map(|f| {
-                let field = arrow_field(f, VARIANT_EXTENSION_NAME);
+                let field = arrow_field_with_format(f, variant_format);
                 if f.data_type == DataType::TimestampMicros {
                     field.with_data_type(A::Timestamp(
                         arrow_schema::TimeUnit::Microsecond,
@@ -450,9 +491,173 @@ fn arrow_schema(schema: &Schema) -> ArrowSchema {
     )
 }
 
+fn is_variant_bin_field(field: &arrow_schema::Field) -> bool {
+    field
+        .metadata()
+        .get(ARROW_EXTENSION_NAME_KEY)
+        .is_some_and(|ext| ext == VARIANT_BIN_EXTENSION_NAME)
+}
+
+fn arrow_bytes_payload_len(arr: &dyn Array) -> exn::Result<usize, IoError> {
+    let len = arr.len();
+    match arr.data_type() {
+        A::Binary => offset_span_i32(arr.as_binary::<i32>().value_offsets(), 0, len),
+        A::LargeBinary => offset_span_i64(arr.as_binary::<i64>().value_offsets(), 0, len),
+        A::Utf8 => offset_span_i32(arr.as_string::<i32>().value_offsets(), 0, len),
+        A::LargeUtf8 => offset_span_i64(arr.as_string::<i64>().value_offsets(), 0, len),
+        A::BinaryView => {
+            let a = arr.as_binary_view();
+            let mut total = 0usize;
+            for i in 0..len {
+                if a.is_valid(i) {
+                    total = total
+                        .checked_add(a.value(i).len())
+                        .ok_or_else(|| invalid("materialized batch exceeds byte limit"))?;
+                }
+            }
+            Ok(total)
+        }
+        A::Utf8View => {
+            let a = arr.as_string_view();
+            let mut total = 0usize;
+            for i in 0..len {
+                if a.is_valid(i) {
+                    total = total
+                        .checked_add(a.value(i).len())
+                        .ok_or_else(|| invalid("materialized batch exceeds byte limit"))?;
+                }
+            }
+            Ok(total)
+        }
+        _ => Ok(arr.get_buffer_memory_size()),
+    }
+}
+
+fn variant_bin_payload_bytes(arr: &dyn Array) -> exn::Result<usize, IoError> {
+    match arr.data_type() {
+        A::Binary | A::LargeBinary | A::BinaryView => arrow_bytes_payload_len(arr),
+        other => exn::bail!(invalid(format!(
+            "goose.variant_bin requires Binary, LargeBinary, or BinaryView array, got {other}"
+        ))),
+    }
+}
+
+fn aligned_alloc_bytes<T: Copy + Default + Send + Sync + 'static>(cap: usize) -> usize {
+    goose_vector::MutableBuffer::<T>::allocation_bytes_for_capacity(cap)
+}
+
+fn bitmap_alloc_bytes(rows: usize) -> usize {
+    aligned_alloc_bytes::<u64>(rows.div_ceil(64))
+}
+
+/// Conservative upper bound on the capacity reached by a `Vec<u8>` initialized with `init` bytes
+/// that grows via `Vec::try_reserve` (`max(2 * cap, required)`).
+fn vec_geometric_cap(init: usize, needed: usize) -> exn::Result<usize, IoError> {
+    if needed <= init {
+        return Ok(init);
+    }
+    let doubled = needed
+        .checked_mul(2)
+        .ok_or_else(|| invalid("materialized batch exceeds byte limit"))?;
+    Ok(init.max(doubled))
+}
+
+fn variant_bin_peak_bytes(rows: usize, payload_bytes: usize) -> exn::Result<usize, IoError> {
+    let slices_bytes = aligned_alloc_bytes::<goose_vector::VariantSlice>(rows);
+    let validity_bytes = bitmap_alloc_bytes(rows);
+    // Account for both the builder Vec (`payload_bytes`) and the power-of-2 rounded aligned arena
+    // copy produced by `VariantVectorBuilder::finish()`.
+    let aligned_arena = aligned_alloc_bytes::<u8>(payload_bytes);
+    let peak_arena = payload_bytes
+        .checked_add(aligned_arena)
+        .ok_or_else(|| invalid("materialized batch exceeds byte limit"))?;
+    Ok(slices_bytes
+        .checked_add(validity_bytes)
+        .and_then(|n| n.checked_add(peak_arena))
+        .ok_or_else(|| invalid("materialized batch exceeds byte limit"))?)
+}
+
+fn decode_variant_bin_array(
+    arr: &dyn Array,
+    budget: Option<usize>,
+) -> exn::Result<goose_vector::Vector, IoError> {
+    let len = arr.len();
+    let payload_bytes = variant_bin_payload_bytes(arr)?;
+    if let Some(limit) = budget {
+        let needed = variant_bin_peak_bytes(len, payload_bytes)?;
+        if needed > limit {
+            exn::bail!(invalid("materialized batch exceeds byte limit"));
+        }
+    }
+    let mut builder =
+        goose_vector::VariantVectorBuilder::with_capacity_and_bytes(len, payload_bytes);
+    let append = |builder: &mut goose_vector::VariantVectorBuilder,
+                  bytes: &[u8]|
+     -> exn::Result<(), IoError> {
+        let vref = goose_ir::variant::VariantRef::from_bytes(bytes)
+            .map_err(|e| invalid(format!("invalid goose.variant_bin payload: {e}")))?;
+        vref.validate_deep()
+            .map_err(|e| invalid(format!("invalid goose.variant_bin payload: {e}")))?;
+        builder
+            .try_append_variant_bytes(bytes)
+            .map_err(IoError::from_vector)
+    };
+    match arr.data_type() {
+        A::Binary => {
+            let a = arr.as_binary::<i32>();
+            for row in 0..len {
+                if a.is_null(row) {
+                    builder.append_null();
+                } else {
+                    append(&mut builder, a.value(row))?;
+                }
+            }
+        }
+        A::LargeBinary => {
+            let a = arr.as_binary::<i64>();
+            for row in 0..len {
+                if a.is_null(row) {
+                    builder.append_null();
+                } else {
+                    append(&mut builder, a.value(row))?;
+                }
+            }
+        }
+        A::BinaryView => {
+            let a = arr.as_binary_view();
+            for row in 0..len {
+                if a.is_null(row) {
+                    builder.append_null();
+                } else {
+                    append(&mut builder, a.value(row))?;
+                }
+            }
+        }
+        other => exn::bail!(invalid(format!(
+            "goose.variant_bin requires Binary, LargeBinary, or BinaryView array, got {other}"
+        ))),
+    }
+    Ok(goose_vector::Vector::Flat(builder.finish()))
+}
+
 fn goose_schema(schema: &ArrowSchema) -> exn::Result<Schema, IoError> {
     let mut fields = Vec::with_capacity(schema.fields.len());
     for f in &schema.fields {
+        if is_variant_bin_field(f) {
+            if !matches!(f.data_type(), A::Binary | A::LargeBinary | A::BinaryView) {
+                exn::bail!(invalid(format!(
+                    "goose.variant_bin requires Binary, LargeBinary, or BinaryView column, got {}",
+                    f.data_type()
+                )));
+            }
+            validate_variant_bin_metadata(
+                f.metadata()
+                    .get(ARROW_EXTENSION_METADATA_KEY)
+                    .map(String::as_str),
+            )?;
+            fields.push(Field::new(f.name(), DataType::Variant, f.is_nullable()));
+            continue;
+        }
         let dt = match f.data_type() {
             A::Null => DataType::Null,
             A::Boolean => DataType::Boolean,
@@ -480,11 +685,9 @@ fn goose_schema(schema: &ArrowSchema) -> exn::Result<Schema, IoError> {
                 DataType::Variant
             }
             A::Utf8 | A::LargeUtf8 | A::Utf8View => DataType::Utf8,
-            A::List(_)
-            | A::LargeList(_)
-            | A::FixedSizeList(_, _)
-            | A::Struct(_)
-            | A::Map(_, _) => DataType::Variant,
+            A::List(_) | A::LargeList(_) | A::FixedSizeList(_, _) | A::Struct(_) | A::Map(_, _) => {
+                DataType::Variant
+            }
             dt => exn::bail!(invalid(format!("unsupported column type {dt}"))),
         };
         fields.push(Field::new(f.name(), dt, f.is_nullable()));
@@ -509,11 +712,25 @@ pub fn record_batch_to_row_vector(
             schema.len()
         )));
     }
+    let arrow_schema = batch.schema();
     let cols = batch
         .columns()
         .iter()
+        .zip(arrow_schema.fields())
         .zip(&schema.fields)
-        .map(|(arr, f)| ipc_array_to_vector(arr, &f.data_type))
+        .map(|((arr, arrow_field), f)| {
+            if f.data_type == DataType::Variant && is_variant_bin_field(arrow_field) {
+                validate_variant_bin_metadata(
+                    arrow_field
+                        .metadata()
+                        .get(ARROW_EXTENSION_METADATA_KEY)
+                        .map(String::as_str),
+                )?;
+                decode_variant_bin_array(arr.as_ref(), None)
+            } else {
+                ipc_array_to_vector(arr, &f.data_type)
+            }
+        })
         .collect::<exn::Result<Vec<_>, _>>()?;
     RowVector::new_with_rows(Arc::clone(schema), cols, batch.num_rows())
         .map_err(IoError::from_vector)
@@ -527,8 +744,16 @@ pub struct ArrowIpcStreamWriter<W: Write> {
 
 impl<W: Write> ArrowIpcStreamWriter<W> {
     pub fn new(writer: W, schema: &Schema) -> exn::Result<Self, IoError> {
+        Self::new_with_options(writer, schema, VariantWireFormat::Json)
+    }
+
+    pub fn new_with_options(
+        writer: W,
+        schema: &Schema,
+        variant_format: VariantWireFormat,
+    ) -> exn::Result<Self, IoError> {
         let logical = schema.clone();
-        let schema = Arc::new(arrow_schema(schema));
+        let schema = Arc::new(arrow_schema_with_options(schema, variant_format));
         Ok(Self {
             logical,
             writer: StreamWriter::try_new(writer, &schema).map_err(invalid)?,
@@ -673,7 +898,11 @@ impl<R: Read> ArrowIpcStreamReader<R> {
         if self.ended {
             return Ok(None);
         }
-        match read_frame(&mut self.input, &mut self.decoder, self.batch_limit)? {
+        match read_frame(
+            &mut self.input,
+            &mut self.decoder,
+            budget.min(self.batch_limit),
+        )? {
             None => {
                 self.decoder.finish().map_err(invalid)?;
                 self.ended = true;
@@ -687,37 +916,95 @@ impl<R: Read> ArrowIpcStreamReader<R> {
                 }
                 let mut charge = 0usize;
                 charge_checked(&mut charge, std::mem::size_of::<RowVector>(), budget)?;
-                for (array, field) in batch.columns().iter().zip(&self.schema.fields) {
+                let batch_schema = batch.schema();
+                for ((array, arrow_field), field) in batch
+                    .columns()
+                    .iter()
+                    .zip(batch_schema.fields())
+                    .zip(&self.schema.fields)
+                {
                     // Binary and text builders allocate descriptors as well as value bytes.
                     // Nested Arrow columns materialize into binary Variant entries and payloads;
-                    // JSON text extension columns parse strings into typed Variant values.
+                    // JSON text extension columns parse strings into typed Variant values;
+                    // binary Variant extension columns validate and copy exact raw arena bytes
+                    // (2x payload accounts for builder Vec + aligned copy in finish()).
                     charge_checked(&mut charge, COLUMN_OVERHEAD, budget)?;
-                    charge_checked(&mut charge, n.div_ceil(8), budget)?;
+                    charge_checked(&mut charge, bitmap_alloc_bytes(n), budget)?;
                     match field.data_type {
+                        DataType::Variant if is_variant_bin_field(arrow_field) => {
+                            let payload = variant_bin_payload_bytes(array.as_ref())?;
+                            let aligned_arena = aligned_alloc_bytes::<u8>(payload);
+                            let peak_arena = payload
+                                .checked_add(aligned_arena)
+                                .ok_or_else(|| invalid("materialized batch exceeds byte limit"))?;
+                            charge_checked(
+                                &mut charge,
+                                aligned_alloc_bytes::<goose_vector::VariantSlice>(n),
+                                budget,
+                            )?;
+                            charge_checked(&mut charge, peak_arena, budget)?;
+                        }
                         DataType::Variant if is_nested_arrow_type(array.data_type()) => {
-                            charge_checked(&mut charge, mul_checked(n, 16)?, budget)?;
+                            charge_checked(
+                                &mut charge,
+                                aligned_alloc_bytes::<goose_vector::VariantSlice>(n),
+                                budget,
+                            )?;
                             charge_nested_variant_bytes(array.as_ref(), &mut charge, budget)?;
                         }
                         DataType::Variant => {
-                            let buffer_bytes = array.get_buffer_memory_size();
-                            charge_checked(&mut charge, mul_checked(n, 32)?, budget)?;
-                            charge_checked(&mut charge, mul_checked(buffer_bytes, 16)?, budget)?;
+                            let payload = arrow_bytes_payload_len(array.as_ref())?;
+                            // Worst-case JSON -> Goose binary Variant expansion is 9x ("0" is
+                            // 1 B -> 9 B; "{}" is 2 B -> 16 B); 12x is kept as headroom.
+                            // `VariantVectorBuilder::with_capacity(n)` starts at `16 * n` and
+                            // grows geometrically via `Vec::try_reserve`, living alongside the
+                            // power-of-2 rounded final aligned arena copy during `finish()`.
+                            let encoded = mul_checked(payload, 12)?;
+                            let builder_bytes = vec_geometric_cap(n.saturating_mul(16), encoded)?;
+                            let peak_arena = builder_bytes
+                                .checked_add(aligned_alloc_bytes::<u8>(encoded))
+                                .ok_or_else(|| invalid("materialized batch exceeds byte limit"))?;
+                            charge_checked(
+                                &mut charge,
+                                aligned_alloc_bytes::<goose_vector::VariantSlice>(n),
+                                budget,
+                            )?;
+                            charge_checked(&mut charge, peak_arena, budget)?;
                         }
                         DataType::Binary | DataType::Utf8 => {
-                            let buffer_bytes = array.get_buffer_memory_size();
-                            charge_checked(&mut charge, mul_checked(n, 16)?, budget)?;
-                            charge_checked(&mut charge, mul_checked(buffer_bytes, 2)?, budget)?;
+                            let payload = arrow_bytes_payload_len(array.as_ref())?;
+                            charge_checked(
+                                &mut charge,
+                                aligned_alloc_bytes::<goose_vector::StringView>(n),
+                                budget,
+                            )?;
+                            let peak_payload = payload
+                                .checked_add(aligned_alloc_bytes::<u8>(payload))
+                                .ok_or_else(|| invalid("materialized batch exceeds byte limit"))?;
+                            charge_checked(&mut charge, peak_payload, budget)?;
                         }
                         _ => {
-                            charge_checked(&mut charge, array.get_buffer_memory_size(), budget)?;
+                            let raw_bytes = array.get_buffer_memory_size();
+                            charge_checked(
+                                &mut charge,
+                                aligned_alloc_bytes::<u8>(raw_bytes),
+                                budget,
+                            )?;
                         }
                     }
                 }
                 let cols = batch
                     .columns()
                     .iter()
+                    .zip(batch_schema.fields())
                     .zip(&self.schema.fields)
-                    .map(|(arr, f)| ipc_array_to_vector(arr, &f.data_type))
+                    .map(|((arr, arrow_field), f)| {
+                        if f.data_type == DataType::Variant && is_variant_bin_field(arrow_field) {
+                            decode_variant_bin_array(arr.as_ref(), Some(budget))
+                        } else {
+                            ipc_array_to_vector(arr, &f.data_type)
+                        }
+                    })
                     .collect::<exn::Result<Vec<_>, _>>()?;
                 Ok(Some(
                     RowVector::new_with_rows(self.schema.clone(), cols, batch.num_rows())
@@ -731,7 +1018,14 @@ pub fn encode_batches_to_arrow_ipc(
     schema: &Schema,
     batches: &[RowVector],
 ) -> exn::Result<Vec<u8>, IoError> {
-    let mut writer = ArrowIpcStreamWriter::new(Vec::new(), schema)?;
+    encode_batches_to_arrow_ipc_with_options(schema, batches, VariantWireFormat::Json)
+}
+pub fn encode_batches_to_arrow_ipc_with_options(
+    schema: &Schema,
+    batches: &[RowVector],
+    variant_format: VariantWireFormat,
+) -> exn::Result<Vec<u8>, IoError> {
+    let mut writer = ArrowIpcStreamWriter::new_with_options(Vec::new(), schema, variant_format)?;
     for batch in batches {
         writer.write_batch(batch)?;
     }
@@ -740,16 +1034,28 @@ pub fn encode_batches_to_arrow_ipc(
 pub fn decode_batches_from_arrow_ipc<R: Read>(
     input: R,
 ) -> exn::Result<(Schema, Vec<RowVector>), IoError> {
-    let mut reader = ArrowIpcStreamReader::new(input)?;
+    decode_batches_from_arrow_ipc_with_limit(input, MAX_DATA)
+}
+
+/// Decodes all batches from an Arrow IPC stream while enforcing a cumulative byte limit
+/// before allocating each batch (including expanded `BinaryView` / `goose.variant_bin` arenas).
+pub fn decode_batches_from_arrow_ipc_with_limit<R: Read>(
+    input: R,
+    limit: usize,
+) -> exn::Result<(Schema, Vec<RowVector>), IoError> {
+    let max_bytes = limit.min(MAX_DATA);
+    let mut reader = ArrowIpcStreamReader::with_batch_limit(input, max_bytes)?;
     let mut batches = Vec::new();
     let mut bytes = 0usize;
     let mut rows = 0usize;
-    while let Some(batch) = reader.next_with_budget(MAX_DATA - bytes, MAX_COLLECT_ROWS - rows)? {
+    while let Some(batch) =
+        reader.next_with_budget(max_bytes.saturating_sub(bytes), MAX_COLLECT_ROWS - rows)?
+    {
         rows += batch.num_rows;
         bytes = bytes
             .saturating_add(batch.approx_memory_bytes())
             .saturating_add(batch.columns.len().saturating_mul(COLUMN_OVERHEAD));
-        if bytes > MAX_DATA || batches.len() >= MAX_COLLECT_BATCHES {
+        if bytes > max_bytes || batches.len() >= MAX_COLLECT_BATCHES {
             exn::bail!(invalid("result exceeds collection limit"));
         }
         batches.push(batch);

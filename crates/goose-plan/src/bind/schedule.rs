@@ -55,7 +55,6 @@ pub(super) enum BindStep {
     },
 }
 
-
 enum WalkFrame {
     EnterNode {
         node_idx: usize,
@@ -133,8 +132,8 @@ impl Pass1ExprWalker {
         nodes_len: usize,
         direct_subqueries: &mut Vec<(ExprId, usize)>,
     ) -> Result<(usize, bool, Option<ExprId>), PlanBindError> {
-        let root_idx = expr_index(root, exprs.len())
-            .map_err(|e| e.with_node(owner_node).with_expr(root))?;
+        let root_idx =
+            expr_index(root, exprs.len()).map_err(|e| e.with_node(owner_node).with_expr(root))?;
         self.stack.push((root_idx, false));
         let mut first_subq_expr: Option<ExprId> = None;
 
@@ -144,8 +143,7 @@ impl Pass1ExprWalker {
                 self.state[idx] = 2;
                 self.order.push(idx);
                 let subq = match &exprs[idx] {
-                    ExprNode::ScalarSubquery { subquery }
-                    | ExprNode::Exists { subquery, .. } => {
+                    ExprNode::ScalarSubquery { subquery } | ExprNode::Exists { subquery, .. } => {
                         let subq_idx = node_index(*subquery, nodes_len)
                             .map_err(|e| e.with_node(owner_node).with_expr(eid))?;
                         direct_subqueries.push((eid, subq_idx));

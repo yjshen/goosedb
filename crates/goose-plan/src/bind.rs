@@ -182,11 +182,11 @@ impl PlanType {
 impl PlanFloat32 {
     pub fn to_f32(self) -> Result<f32, PlanBindError> {
         match self {
-            Self::Finite(v) if v == 0.0 && v.is_sign_negative() => Err(
-                PlanBindError::invalid_request(
+            Self::Finite(v) if v == 0.0 && v.is_sign_negative() => {
+                Err(PlanBindError::invalid_request(
                     "PlanFloat32::Finite(-0.0) is non-canonical; use NegZero",
-                ),
-            ),
+                ))
+            }
             Self::Finite(v) if v.is_finite() => Ok(v),
             Self::Finite(_) => Err(PlanBindError::invalid_request(
                 "PlanFloat32::Finite must contain a finite number",
@@ -202,11 +202,11 @@ impl PlanFloat32 {
 impl PlanFloat64 {
     pub fn to_f64(self) -> Result<f64, PlanBindError> {
         match self {
-            Self::Finite(v) if v == 0.0 && v.is_sign_negative() => Err(
-                PlanBindError::invalid_request(
+            Self::Finite(v) if v == 0.0 && v.is_sign_negative() => {
+                Err(PlanBindError::invalid_request(
                     "PlanFloat64::Finite(-0.0) is non-canonical; use NegZero",
-                ),
-            ),
+                ))
+            }
             Self::Finite(v) if v.is_finite() => Ok(v),
             Self::Finite(_) => Err(PlanBindError::invalid_request(
                 "PlanFloat64::Finite must contain a finite number",
@@ -483,9 +483,8 @@ pub fn bind_plan(
             }
             BindStep::PushSubqueryScope { node_idx } => {
                 let node_id = NodeId(node_idx as u32);
-                let scope =
-                    compute_subquery_scope(&envelope.nodes[node_idx], &bound_nodes)
-                        .map_err(|e| e.with_node(node_id))?;
+                let scope = compute_subquery_scope(&envelope.nodes[node_idx], &bound_nodes)
+                    .map_err(|e| e.with_node(node_id))?;
                 outer_scopes.push(scope);
             }
             BindStep::PopSubqueryScope => {

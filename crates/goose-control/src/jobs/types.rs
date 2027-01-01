@@ -584,6 +584,8 @@ pub struct JobRecord {
     #[serde(default)]
     pub encode_report: Option<goose_io::ParquetEncodeReport>,
     pub result_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant_wire_format: Option<goose_plan::PlanVariantWireFormat>,
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
@@ -601,6 +603,15 @@ fn default_owner() -> String {
 }
 
 impl JobRecord {
+    pub(crate) fn effective_variant_wire_format(&self) -> goose_io::VariantWireFormat {
+        match self.variant_wire_format {
+            Some(goose_plan::PlanVariantWireFormat::Binary) => goose_io::VariantWireFormat::Binary,
+            None | Some(goose_plan::PlanVariantWireFormat::Json) => {
+                goose_io::VariantWireFormat::Json
+            }
+        }
+    }
+
     pub(crate) fn same_result(&self, other: &Self) -> bool {
         self.state == JobState::Succeeded
             && other.state == JobState::Succeeded
@@ -728,6 +739,10 @@ impl JobRecord {
             sink_summary: None,
             encode_report: None,
             result_uri: None,
+            variant_wire_format: q
+                .plan
+                .as_deref()
+                .and_then(|p| p.options.variant_wire_format),
             error: None,
             error_code: None,
             error_detail: None,

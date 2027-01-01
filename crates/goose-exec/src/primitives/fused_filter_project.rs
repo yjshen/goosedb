@@ -113,7 +113,9 @@ impl FusedFilterProjectOp {
         if steps.len() < 2
             || steps.iter().any(|step| match step {
                 FusedStep::Filter { op, .. } => op.predicate.contains_external(),
-                FusedStep::Project { op, .. } => op.exprs.iter().any(goose_ir::Expr::contains_external),
+                FusedStep::Project { op, .. } => {
+                    op.exprs.iter().any(goose_ir::Expr::contains_external)
+                }
             })
         {
             return Err(steps);

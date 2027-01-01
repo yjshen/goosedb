@@ -69,7 +69,7 @@ impl AggSpec {
             let mut charge =
                 crate::memory_pool::MemoryReservation::new(pool.cloned(), "HashAggIdentity");
             charge.try_grow(self.external_group_bytes())?;
-            let mut col = super::external::ExternalAccCol::new(runtime.clone());
+            let mut col = super::external::ExternalAccCol::new(runtime.clone(), false);
             col.push();
             return Ok(col.emit(self.external_call(), false)?[0].get_scalar(0));
         }
@@ -221,12 +221,10 @@ impl AggSpec {
             if !order_by.is_empty()
                 || matches!(
                     expr,
-                    Expr::Aggregate { distinct: true, .. }
-                        | Expr::Aggregate {
-                            ignore_nulls: true,
-                            ..
-                        }
-                        | Expr::Aggregate { limit: Some(_), .. }
+                    Expr::Aggregate {
+                        ignore_nulls: true,
+                        ..
+                    } | Expr::Aggregate { limit: Some(_), .. }
                 )
             {
                 exn::bail!(ExecError::new(
@@ -261,6 +259,7 @@ impl AggSpec {
                 func,
                 args,
                 filter.as_deref(),
+                *distinct,
                 inner.get_type(),
                 name,
             ));
@@ -329,6 +328,7 @@ impl AggSpec {
         func: &goose_ir::AggregateFunctionRef,
         args: &[Expr],
         filter: Option<&Expr>,
+        distinct: bool,
         output_type: DataType,
         name: String,
     ) -> Self {
@@ -341,7 +341,7 @@ impl AggSpec {
             extra_type: DataType::Null,
             filter_expr: filter.cloned(),
             order_by: Arc::default(),
-            distinct: false,
+            distinct,
             ignore_nulls: false,
             limit: None,
             wide_decimal_sum: false,
@@ -372,7 +372,13 @@ impl AggSpec {
         };
         let col_dt = |off: usize| input_schema.fields.get(col + off).map(|f| &f.data_type);
         let goose_ir::AggregateFunctionRef::Builtin(func) = func else {
-            let spec = Self::external(func, &[], None, output_type, name);
+            if *distinct {
+                exn::bail!(ExecError::new(
+                    goose_ir::ErrorCode::NotSupported,
+                    "DISTINCT external aggregates require single-phase aggregation"
+                ));
+            }
+            let spec = Self::external(func, &[], None, false, output_type, name);
             if spec.output_type != inner.get_type()
                 || spec.partial_fields(0).iter().enumerate().any(|(i, field)| {
                     input_schema.fields.get(col + i).is_none_or(|actual| {

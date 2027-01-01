@@ -137,9 +137,13 @@ impl SessionContext {
     }
 
     pub fn remaining_table_bytes(&self) -> Option<usize> {
+        self.remaining_table_bytes_excluding("")
+    }
+
+    pub fn remaining_table_bytes_excluding(&self, omit: &str) -> Option<usize> {
         self.config
             .memory_limit_bytes
-            .map(|limit| limit.saturating_sub(self.retained_table_allocations("").0))
+            .map(|limit| limit.saturating_sub(self.retained_table_allocations(omit).0))
     }
 
     pub fn memory_table_budget(

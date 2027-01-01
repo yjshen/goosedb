@@ -20,8 +20,8 @@ use goose_control::ControlPlaneConfig;
 use goose_control::HttpControlServer;
 use goose_control::RoutingMode;
 use goose_control::http_request;
-use goose_exec::ExecutionConfig;
 use goose_distributed::WorkerNode;
+use goose_exec::ExecutionConfig;
 use goose_exec::udf::*;
 use goose_io::arrow_ipc::decode_batches_from_arrow_ipc;
 use goose_io::arrow_ipc::encode_batches_to_arrow_ipc;
@@ -515,7 +515,9 @@ async fn http_plan_arrow_ipc_user_error_and_catalog_describe() {
         ],
     )
     .unwrap();
-    control.catalog.register_memory("metrics", (*schema).clone(), vec![batch]);
+    control
+        .catalog
+        .register_memory("metrics", (*schema).clone(), vec![batch]);
 
     let server = ServerGuard::start(control).await;
     let base = &server.url;
@@ -1227,7 +1229,11 @@ async fn distributed_two_worker_joins_inline_arrow_and_external_residual() {
             .flat_map(|b| {
                 let b = b.into_compact();
                 (0..b.num_rows)
-                    .map(|r| (0..b.columns.len()).map(|c| b.columns[c].get_scalar(r)).collect())
+                    .map(|r| {
+                        (0..b.columns.len())
+                            .map(|c| b.columns[c].get_scalar(r))
+                            .collect()
+                    })
                     .collect::<Vec<_>>()
             })
             .collect()
@@ -1750,8 +1756,8 @@ async fn http_upload_ref_inline_list_and_describe_iceberg_and_policy() {
     .unwrap();
     let mut arrow_bytes = Vec::new();
     {
-        let mut w = arrow_ipc::writer::StreamWriter::try_new(&mut arrow_bytes, &arrow_schema)
-            .unwrap();
+        let mut w =
+            arrow_ipc::writer::StreamWriter::try_new(&mut arrow_bytes, &arrow_schema).unwrap();
         w.write(&rb).unwrap();
         w.finish().unwrap();
     }
@@ -1803,7 +1809,8 @@ async fn http_upload_ref_inline_list_and_describe_iceberg_and_policy() {
         }],
         options: PlanOptions::default(),
     };
-    let plan_body = serde_json::to_vec(&json!({ "plan": upload_plan, "timeout_ms": 5000 })).unwrap();
+    let plan_body =
+        serde_json::to_vec(&json!({ "plan": upload_plan, "timeout_ms": 5000 })).unwrap();
     let plan_resp = http_request(
         "POST",
         &format!("{base}/api/v1/plan"),
@@ -2101,10 +2108,7 @@ async fn distributed_multi_worker_window_cte_and_subqueries() {
     assert_eq!(
         win_rows,
         vec![
-            vec![
-                ScalarValue::Int64(0),
-                ScalarValue::Null(DataType::Int64),
-            ],
+            vec![ScalarValue::Int64(0), ScalarValue::Null(DataType::Int64),],
             vec![ScalarValue::Int64(1), ScalarValue::Int64(120)],
             vec![ScalarValue::Int64(2), ScalarValue::Int64(60)],
             vec![ScalarValue::Int64(3), ScalarValue::Int64(160)],
@@ -2113,7 +2117,9 @@ async fn distributed_multi_worker_window_cte_and_subqueries() {
         ]
     );
 
-    let win_err = control.execute_plan(&make_dist_window(false), None).unwrap_err();
+    let win_err = control
+        .execute_plan(&make_dist_window(false), None)
+        .unwrap_err();
     assert_eq!(win_err.code, ErrorCode::DivisionByZero);
     assert_eq!(
         win_err.error_report().user_error.unwrap().error_class,
@@ -2508,4 +2514,530 @@ async fn distributed_multi_worker_window_cte_and_subqueries() {
     };
     let mark_err = control.execute_plan(&dist_subq_ext_mark, None).unwrap_err();
     assert_eq!(mark_err.code, ErrorCode::NotSupported);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_plan_ir_variant_bin_lossless_and_distributed_distinct_external_agg() {
+    use goose_ir::variant::{VariantBuilder, VariantValue};
+    use goose_plan::PlanVariantWireFormat;
+
+    let registry = build_udf_registry();
+    let mut cfg = ControlPlaneConfig {
+        num_threads: 2,
+        mode: "coordinator".into(),
+        scale_out_threshold_bytes: 1,
+        udf_registry: Arc::clone(&registry),
+        ..Default::default()
+    };
+    cfg.allow_local_paths = true;
+    let control = ControlPlane::new(cfg);
+
+    let make_worker = |reg: Arc<UdfRegistry>| {
+        let mut wcfg = ExecutionConfig::default().with_num_drivers(2);
+        wcfg.udf_registry = reg;
+        WorkerNode::start_with_storage("127.0.0.1:0", wcfg, goose_lakehouse::io_storage_provider())
+            .unwrap()
+    };
+    let w1 = make_worker(Arc::clone(&registry));
+    let w2 = make_worker(Arc::clone(&registry));
+    control
+        .register_worker("w1".into(), w1.addr(), None, 2)
+        .unwrap();
+    control
+        .register_worker("w2".into(), w2.addr(), None, 2)
+        .unwrap();
+    let server = ServerGuard::start(control.clone()).await;
+    let base = server.url.clone();
+
+    // 1. 2-worker Distributed PlanAggExpr::External { distinct: true } over [1, 1, 2, 2, NULL]
+    //    split across 2 Parquet files -> MUST yield 3 (NOT 6!).
+    let dir = tempfile::tempdir().unwrap();
+    let pq_schema = Arc::new(Schema::new(vec![
+        Field::new("g", DataType::Int64, false),
+        Field::new("v", DataType::Int64, true),
+    ]));
+    let write_part = |name: &str, rows: &[(i64, Option<i64>)]| -> String {
+        let path = dir.path().join(name);
+        let g: Vec<ScalarValue> = rows.iter().map(|(g, _)| ScalarValue::Int64(*g)).collect();
+        let v: Vec<ScalarValue> = rows
+            .iter()
+            .map(|(_, v)| v.map_or(ScalarValue::Null(DataType::Int64), ScalarValue::Int64))
+            .collect();
+        let batch = RowVector::new(
+            pq_schema.clone(),
+            vec![
+                Vector::from_scalars(&DataType::Int64, &g).unwrap(),
+                Vector::from_scalars(&DataType::Int64, &v).unwrap(),
+            ],
+        )
+        .unwrap();
+        goose_io::write_parquet_file(&path, &pq_schema, &[batch], 1024).unwrap();
+        path.to_string_lossy().into_owned()
+    };
+    let p1 = write_part("d0.parquet", &[(1, Some(1)), (1, Some(2)), (1, None)]);
+    let p2 = write_part("d1.parquet", &[(1, Some(1)), (1, Some(2))]);
+    let distinct_plan = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(1),
+        nodes: vec![
+            PlanNode::TableScan {
+                scan_id: 0,
+                projection: None,
+                expected_schema: None,
+            },
+            PlanNode::Aggregate {
+                input: NodeId(0),
+                group_exprs: vec![],
+                aggr_exprs: vec![PlanAggExpr::External {
+                    func: PlanExternalFunc {
+                        namespace: "spark".into(),
+                        name: "DIST_LATCH_SUM".into(),
+                        version: 1,
+                        payload: vec![1],
+                    },
+                    args: vec![ExprId(0)],
+                    distinct: true,
+                    filter: None,
+                    alias: "dsum".into(),
+                }],
+                grouping_sets: vec![],
+                default_groups: vec![],
+            },
+        ],
+        exprs: vec![ExprNode::Column { index: 1 }],
+        scans: vec![ScanBinding::ParquetFiles {
+            locations: vec![p1, p2],
+        }],
+        options: PlanOptions::default(),
+    };
+    let resp = control.execute_plan(&distinct_plan, None).unwrap();
+    assert_eq!(resp.routing_mode, RoutingMode::DistributedCluster);
+    assert_eq!(resp.total_rows, 1);
+    assert_eq!(
+        resp.batches[0].columns[0].get_scalar(0),
+        ScalarValue::Int64(3)
+    );
+
+    // 2. Remote HTTP POST /api/v1/plan (direct Arrow IPC AND job-mode /api/v1/jobs/{id}/results)
+    //    with variant_wire_format = Binary: lossless round-trip of NaN, +Inf, -Inf,
+    //    Decimal128(38, 10), Date32, TimestampMicros, Binary, nested Array, JsonNull, SQL NULL!
+    let mut nested = VariantBuilder::new();
+    nested.begin_array();
+    nested.add_f64(f64::NAN);
+    nested.add_f64(f64::INFINITY);
+    nested.add_f64(f64::NEG_INFINITY);
+    nested.add_decimal128(12345678901234567890123456789012345678_i128, 10);
+    nested.add_date32(19_800);
+    nested.add_timestamp_micros(1_700_000_000_123_456);
+    nested.add_binary(&[0x00, 0xde, 0xad, 0xbe, 0xef]).unwrap();
+    nested.add_json_null();
+    nested.end_array().unwrap();
+    let nested_val = nested.finish().unwrap();
+
+    let rows: Vec<Option<VariantValue>> = vec![
+        Some(VariantValue::float(f64::NAN)),
+        Some(VariantValue::float(f64::INFINITY)),
+        Some(VariantValue::float(f64::NEG_INFINITY)),
+        Some(VariantValue::decimal128(
+            12345678901234567890123456789012345678_i128,
+            10,
+        )),
+        Some(VariantValue::date32(19_800)),
+        Some(VariantValue::timestamp_micros(1_700_000_000_123_456)),
+        Some(VariantValue::binary(&[0x00, 0x01, 0xfe, 0xff]).unwrap()),
+        Some(nested_val),
+        Some(VariantValue::json_null()),
+        None,
+    ];
+    let expected_bytes: Vec<Option<Vec<u8>>> = rows
+        .iter()
+        .map(|opt| opt.as_ref().map(|v| v.as_bytes().to_vec()))
+        .collect();
+    let v_schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("v", DataType::Variant, true),
+    ]);
+    let v_batch = RowVector::new(
+        Arc::new(v_schema.clone()),
+        vec![
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(0..rows.len() as i64)
+                    .map(ScalarValue::Int64)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Variant,
+                &rows
+                    .into_iter()
+                    .map(|opt| match opt {
+                        Some(v) => ScalarValue::Variant(v),
+                        None => ScalarValue::Null(DataType::Variant),
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let inline_bin_ipc = goose_io::arrow_ipc::encode_batches_to_arrow_ipc_with_options(
+        &v_schema,
+        &[v_batch],
+        goose_io::VariantWireFormat::Binary,
+    )
+    .unwrap();
+    let v_plan = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(0),
+        nodes: vec![PlanNode::TableScan {
+            scan_id: 0,
+            projection: None,
+            expected_schema: None,
+        }],
+        exprs: vec![],
+        scans: vec![ScanBinding::InlineArrow {
+            arrow_ipc: inline_bin_ipc,
+        }],
+        options: PlanOptions {
+            variant_wire_format: Some(PlanVariantWireFormat::Binary),
+            ..PlanOptions::default()
+        },
+    };
+
+    let extract_variant_bytes = |ipc_bytes: &[u8]| -> Vec<Option<Vec<u8>>> {
+        let (_, batches) = decode_batches_from_arrow_ipc(std::io::Cursor::new(ipc_bytes)).unwrap();
+        let mut out = Vec::new();
+        for b in batches {
+            let b = b.into_compact();
+            for r in 0..b.num_rows {
+                if b.columns[1].is_null(r) {
+                    out.push(None);
+                } else if let ScalarValue::Variant(v) = b.columns[1].get_scalar(r) {
+                    out.push(Some(v.as_bytes().to_vec()));
+                } else {
+                    panic!("expected Variant");
+                }
+            }
+        }
+        out
+    };
+
+    // 2a. Direct Arrow IPC response from POST /api/v1/plan.
+    let direct_body = serde_json::to_vec(&json!({ "plan": v_plan, "timeout_ms": 5000 })).unwrap();
+    let direct_resp = http_request(
+        "POST",
+        &format!("{base}/api/v1/plan"),
+        Some(&direct_body),
+        &[
+            ("Content-Type", "application/json"),
+            ("Accept", "application/vnd.apache.arrow.stream"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(direct_resp.status, 200);
+    assert_eq!(extract_variant_bytes(&direct_resp.body), expected_bytes);
+
+    // 2b. Job-mode POST /api/v1/plan -> GET /api/v1/jobs/{id}/results as Arrow IPC.
+    let job_body = serde_json::to_vec(&json!({ "plan": v_plan, "wait_ms": 5000 })).unwrap();
+    let job_resp = http_request(
+        "POST",
+        &format!("{base}/api/v1/plan"),
+        Some(&job_body),
+        &[
+            ("Content-Type", "application/json"),
+            ("Accept", "application/json"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(job_resp.status, 200);
+    let job_json: Value = serde_json::from_slice(&job_resp.body).unwrap();
+    assert_eq!(job_json["state"], "SUCCEEDED");
+    let job_id = job_json["job_id"].as_str().unwrap();
+    let res_resp = http_request(
+        "GET",
+        &format!("{base}/api/v1/jobs/{job_id}/results"),
+        None,
+        &[("Accept", "application/vnd.apache.arrow.stream")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(res_resp.status, 200);
+    assert_eq!(extract_variant_bytes(&res_resp.body), expected_bytes);
+
+    drop(server);
+    drop(w1);
+    drop(w2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_plan_ir_lossless_variant_across_spill_parquet_and_upload_ref() {
+    use goose_control::JobOptions;
+    use goose_control::MemoryJobStore;
+    use goose_ir::variant::{VariantBuilder, VariantValue};
+    use goose_plan::PlanVariantWireFormat;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let cfg = ControlPlaneConfig {
+        num_threads: 2,
+        ..Default::default()
+    };
+    let control = ControlPlane::new(cfg)
+        .with_job_store(
+            Arc::new(MemoryJobStore::new(32)),
+            JobOptions {
+                scratch_dir: Some(scratch.path().to_path_buf()),
+                job_store_tier: goose_control::JobStoreTier::Scratch,
+                ..JobOptions::default()
+            },
+        )
+        .unwrap();
+    let server = ServerGuard::start(control.clone()).await;
+    let base = server.url.clone();
+
+    let mut nested = VariantBuilder::new();
+    nested.begin_array();
+    nested.add_binary(&[0xde]).unwrap();
+    nested.add_string("de").unwrap();
+    nested.add_f64(f64::NAN);
+    nested.add_date32(19_800);
+    nested.add_json_null();
+    nested.end_array().unwrap();
+    let nested_val = nested.finish().unwrap();
+
+    // Includes Binary([0xde]) vs String("de") which MUST stay distinct (not both String),
+    // plus NaN, +Inf, -Inf, Date32, TimestampMicros, Decimal128, JsonNull, and SQL NULL.
+    let rows: Vec<Option<VariantValue>> = vec![
+        Some(VariantValue::binary(&[0xde]).unwrap()),
+        Some(VariantValue::string("de").unwrap()),
+        Some(VariantValue::float(f64::NAN)),
+        Some(VariantValue::float(f64::INFINITY)),
+        Some(VariantValue::float(f64::NEG_INFINITY)),
+        Some(VariantValue::date32(19_800)),
+        Some(VariantValue::timestamp_micros(1_700_000_000_123_456)),
+        Some(VariantValue::decimal128(
+            12345678901234567890123456789012345678_i128,
+            10,
+        )),
+        Some(nested_val),
+        Some(VariantValue::json_null()),
+        None,
+    ];
+    let expected_bytes: Vec<Option<Vec<u8>>> = rows
+        .iter()
+        .map(|opt| opt.as_ref().map(|v| v.as_bytes().to_vec()))
+        .collect();
+    let v_schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("v", DataType::Variant, true),
+    ]);
+    let v_batch = RowVector::new(
+        Arc::new(v_schema.clone()),
+        vec![
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(0..rows.len() as i64)
+                    .map(ScalarValue::Int64)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Variant,
+                &rows
+                    .into_iter()
+                    .map(|opt| match opt {
+                        Some(v) => ScalarValue::Variant(v),
+                        None => ScalarValue::Null(DataType::Variant),
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let bin_ipc = goose_io::arrow_ipc::encode_batches_to_arrow_ipc_with_options(
+        &v_schema,
+        &[v_batch],
+        goose_io::VariantWireFormat::Binary,
+    )
+    .unwrap();
+
+    let extract_variant_bytes = |ipc_bytes: &[u8]| -> Vec<Option<Vec<u8>>> {
+        let (_, batches) = decode_batches_from_arrow_ipc(std::io::Cursor::new(ipc_bytes)).unwrap();
+        let mut out = Vec::new();
+        for b in batches {
+            let b = b.into_compact();
+            for r in 0..b.num_rows {
+                if b.columns[1].is_null(r) {
+                    out.push(None);
+                } else if let ScalarValue::Variant(v) = b.columns[1].get_scalar(r) {
+                    out.push(Some(v.as_bytes().to_vec()));
+                } else {
+                    panic!("expected Variant");
+                }
+            }
+        }
+        out
+    };
+
+    // 1. P1-1: InlineArrow -> forced result_mode = "spill_parquet" + variant_wire_format = Binary.
+    let spill_plan = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(0),
+        nodes: vec![PlanNode::TableScan {
+            scan_id: 0,
+            projection: None,
+            expected_schema: None,
+        }],
+        exprs: vec![],
+        scans: vec![ScanBinding::InlineArrow {
+            arrow_ipc: bin_ipc.clone(),
+        }],
+        options: PlanOptions {
+            variant_wire_format: Some(PlanVariantWireFormat::Binary),
+            ..PlanOptions::default()
+        },
+    };
+    let job_body = serde_json::to_vec(&json!({
+        "plan": spill_plan,
+        "result_mode": "spill_parquet",
+        "wait_ms": 5000,
+    }))
+    .unwrap();
+    let job_resp = http_request(
+        "POST",
+        &format!("{base}/api/v1/plan"),
+        Some(&job_body),
+        &[
+            ("Content-Type", "application/json"),
+            ("Accept", "application/json"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(job_resp.status, 200);
+    let job_json: Value = serde_json::from_slice(&job_resp.body).unwrap();
+    assert_eq!(job_json["state"], "SUCCEEDED");
+    let job_id = job_json["job_id"].as_str().unwrap();
+    assert!(
+        job_json["result_uri"].as_str().is_some(),
+        "expected spilled Parquet result_uri"
+    );
+    let res_resp = http_request(
+        "GET",
+        &format!("{base}/api/v1/jobs/{job_id}/results"),
+        None,
+        &[("Accept", "application/vnd.apache.arrow.stream")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(res_resp.status, 200);
+    assert_eq!(
+        extract_variant_bytes(&res_resp.body),
+        expected_bytes,
+        "forced spill_parquet MUST preserve exact Variant bytes bit-for-bit"
+    );
+
+    // 2. P1-2: UploadRef staged via POST /api/v1/uploads?format=arrow with goose.variant_bin,
+    //    queried with BOTH direct Arrow IPC AND forced spill_parquet!
+    let upload_resp = http_request(
+        "POST",
+        &format!("{base}/api/v1/uploads?format=arrow"),
+        Some(&bin_ipc),
+        &[("Content-Type", "application/vnd.apache.arrow.stream")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(upload_resp.status, 201);
+    let upload_json: Value = serde_json::from_slice(&upload_resp.body).unwrap();
+    let upload_id = upload_json["upload_id"].as_str().unwrap().to_owned();
+
+    let upload_plan = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(1),
+        nodes: vec![
+            PlanNode::TableScan {
+                scan_id: 0,
+                projection: None,
+                expected_schema: None,
+            },
+            PlanNode::Sort {
+                input: NodeId(0),
+                exprs: vec![PlanSortExpr {
+                    expr: ExprId(0),
+                    asc: true,
+                    nulls_first: false,
+                }],
+            },
+        ],
+        exprs: vec![ExprNode::Column { index: 0 }],
+        scans: vec![ScanBinding::UploadRef {
+            upload_id: upload_id.clone(),
+        }],
+        options: PlanOptions {
+            variant_wire_format: Some(PlanVariantWireFormat::Binary),
+            ..PlanOptions::default()
+        },
+    };
+    let direct_body =
+        serde_json::to_vec(&json!({ "plan": upload_plan, "timeout_ms": 5000 })).unwrap();
+    let direct_resp = http_request(
+        "POST",
+        &format!("{base}/api/v1/plan"),
+        Some(&direct_body),
+        &[
+            ("Content-Type", "application/json"),
+            ("Accept", "application/vnd.apache.arrow.stream"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(direct_resp.status, 200);
+    assert_eq!(
+        extract_variant_bytes(&direct_resp.body),
+        expected_bytes,
+        "UploadRef MUST preserve exact Variant bytes bit-for-bit"
+    );
+
+    // Also verify UploadRef -> forced spill_parquet round-trip preserves Binary([0xde]) vs String("de")!
+    let upload_spill_body = serde_json::to_vec(&json!({
+        "plan": upload_plan,
+        "result_mode": "spill_parquet",
+        "wait_ms": 5000,
+    }))
+    .unwrap();
+    let upload_spill_resp = http_request(
+        "POST",
+        &format!("{base}/api/v1/plan"),
+        Some(&upload_spill_body),
+        &[
+            ("Content-Type", "application/json"),
+            ("Accept", "application/json"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(upload_spill_resp.status, 200);
+    let upload_spill_json: Value = serde_json::from_slice(&upload_spill_resp.body).unwrap();
+    assert_eq!(upload_spill_json["state"], "SUCCEEDED");
+    let upload_job_id = upload_spill_json["job_id"].as_str().unwrap();
+    let upload_res_resp = http_request(
+        "GET",
+        &format!("{base}/api/v1/jobs/{upload_job_id}/results"),
+        None,
+        &[("Accept", "application/vnd.apache.arrow.stream")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(upload_res_resp.status, 200);
+    let actual_upload_spill = extract_variant_bytes(&upload_res_resp.body);
+    assert_eq!(actual_upload_spill, expected_bytes);
+    assert_ne!(
+        actual_upload_spill[0], actual_upload_spill[1],
+        "Variant::Binary([0xde]) and Variant::String(\"de\") must remain distinct"
+    );
+
+    server.stop().await;
 }

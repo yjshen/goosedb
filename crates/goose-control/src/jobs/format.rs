@@ -199,15 +199,36 @@ pub(crate) enum Encoder<W: Write> {
 }
 
 impl<W: Write> Encoder<W> {
+    #[cfg(feature = "test-utils")]
     pub(crate) fn new(
         writer: W,
         schema: &goose_ir::Schema,
         format: Format,
         window: Option<JsonWindow>,
     ) -> Result<Self, PageError> {
+        Self::new_with_variant_format(
+            writer,
+            schema,
+            format,
+            window,
+            goose_io::VariantWireFormat::Json,
+        )
+    }
+
+    pub(crate) fn new_with_variant_format(
+        writer: W,
+        schema: &goose_ir::Schema,
+        format: Format,
+        window: Option<JsonWindow>,
+        variant_format: goose_io::VariantWireFormat,
+    ) -> Result<Self, PageError> {
         if format == Format::Arrow {
             return Ok(Self::Arrow(Box::new(
-                goose_io::arrow_ipc::ArrowIpcStreamWriter::new(writer, schema)?,
+                goose_io::arrow_ipc::ArrowIpcStreamWriter::new_with_options(
+                    writer,
+                    schema,
+                    variant_format,
+                )?,
             )));
         }
         let mut out = std::io::BufWriter::with_capacity(32768, writer);

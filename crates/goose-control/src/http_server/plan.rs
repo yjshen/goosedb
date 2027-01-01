@@ -129,14 +129,15 @@ pub(crate) async fn submit_plan(
                     .map_or(record.total_rows, |m| m.min(record.total_rows));
                 let manager = control.jobs.clone();
                 let job_copy = record.clone();
-                let source = match spawn_checked(&control.global, "Result fetch failed", move || {
-                    manager.data(&job_copy).map_err(|e| exn::Exn::new(e.into()))
-                })
-                .await
-                {
-                    Ok(s) => s,
-                    Err(e) => return HttpOut::error(&e),
-                };
+                let source =
+                    match spawn_checked(&control.global, "Result fetch failed", move || {
+                        manager.data(&job_copy).map_err(|e| exn::Exn::new(e.into()))
+                    })
+                    .await
+                    {
+                        Ok(s) => s,
+                        Err(e) => return HttpOut::error(&e),
+                    };
                 let window = jobs::Window {
                     offset: 0,
                     rows,
@@ -144,12 +145,14 @@ pub(crate) async fn submit_plan(
                     count: record.total_rows.div_ceil(crate::jobs::CHUNK_ROWS),
                     next: None,
                 };
+                let variant_format = record.effective_variant_wire_format();
                 let body = jobs::spawn_result_stream(
                     &control.global,
                     source,
                     Format::Arrow,
                     window,
                     None,
+                    variant_format,
                 );
                 return HttpOut::streamed(Format::Arrow.media(), body, None)
                     .with_header("X-Goose-Job-Id", record.job_id);

@@ -344,8 +344,7 @@ impl ColumnarAccs {
         {
             match (dst_col, src_col) {
                 (TypedAccCol::External(dst), TypedAccCol::External(src)) => {
-                    let call = spec.external_call();
-                    dst.apply(call, &src.emit(call, true)?, gid_map, &[], None, true)?;
+                    dst.merge_from(src, spec.external_call(), gid_map)?;
                 }
                 (TypedAccCol::Distinct(a), TypedAccCol::Distinct(b)) => a.merge_bulk(b, gid_map),
                 (TypedAccCol::DistinctSum(a), TypedAccCol::DistinctSum(b)) => {
@@ -365,26 +364,12 @@ impl ColumnarAccs {
         for (col_idx, src_col) in self.cols.into_iter().enumerate() {
             match src_col {
                 TypedAccCol::External(src) => {
-                    let call = self.specs[col_idx].external_call();
-                    let vectors = src.emit(call, true)?;
-                    // The split consumes its donor. Transfer its already admitted state
-                    // budget to the destinations while the exported vectors stay live.
-                    drop(src);
-                    let mut by_part = vec![(Vec::new(), Vec::new()); parts.len()];
-                    for (row, &(p, gid)) in part_map.iter().enumerate() {
-                        let (rows, ids) = &mut by_part[p as usize];
-                        rows.push(row);
-                        ids.push(gid);
-                    }
-                    for (part, (rows, ids)) in parts.iter_mut().zip(by_part) {
-                        if ids.is_empty() {
-                            continue;
-                        }
-                        let TypedAccCol::External(dst) = &mut part.accs.cols[col_idx] else {
-                            unreachable!()
-                        };
-                        dst.apply(call, &vectors, &ids, &rows, None, true)?;
-                    }
+                    src.split_into(
+                        self.specs[col_idx].external_call(),
+                        parts,
+                        col_idx,
+                        part_map,
+                    )?;
                 }
                 TypedAccCol::Distinct(src) => {
                     let mut targets: Vec<&mut _> = parts
@@ -537,6 +522,12 @@ impl ColumnarAccs {
             Self::header_bytes(self.cols.capacity()).saturating_add(pair_bytes),
             |acc, (c, spec)| acc.saturating_add(c.approx_memory_bytes(spec)),
         )
+    }
+
+    pub fn self_reserved_bytes(&self) -> usize {
+        self.cols
+            .iter()
+            .fold(0usize, |acc, c| acc.saturating_add(c.self_reserved_bytes()))
     }
 
     pub fn emit_columns(

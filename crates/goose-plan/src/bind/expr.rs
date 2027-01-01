@@ -358,7 +358,9 @@ fn bind_expr_inner(
                             ts,
                             scratch.clock.session_timezone,
                         )
-                        .map_err(|e| PlanBindError::new(e.code, e.message.clone()).with_expr(eid))?;
+                        .map_err(|e| {
+                            PlanBindError::new(e.code, e.message.clone()).with_expr(eid)
+                        })?;
                         UntypedExpr::Literal(ScalarValue::Date32(day))
                     } else {
                         UntypedExpr::Literal(ScalarValue::TimestampMicros(ts))
@@ -411,8 +413,7 @@ fn bind_expr_inner(
                 UntypedExpr::from(bound)
             }
             ExprNode::ScalarSubquery { subquery } => {
-                let subq =
-                    take_bound_node(bound_nodes, *subquery).map_err(|e| e.with_expr(eid))?;
+                let subq = take_bound_node(bound_nodes, *subquery).map_err(|e| e.with_expr(eid))?;
                 if subq.schema().len() != 1 {
                     return Err(PlanBindError::invalid_request(format!(
                         "ScalarSubquery requires exactly 1 output column, got {}",
@@ -423,8 +424,7 @@ fn bind_expr_inner(
                 UntypedExpr::ScalarSubquery(Box::new(subq))
             }
             ExprNode::Exists { subquery, negated } => {
-                let subq =
-                    take_bound_node(bound_nodes, *subquery).map_err(|e| e.with_expr(eid))?;
+                let subq = take_bound_node(bound_nodes, *subquery).map_err(|e| e.with_expr(eid))?;
                 UntypedExpr::Exists {
                     subquery: Box::new(subq),
                     negated: *negated,
@@ -436,8 +436,7 @@ fn bind_expr_inner(
                 negated,
             } => {
                 let probe = take_expr(&mut scratch.built, *expr)?;
-                let subq =
-                    take_bound_node(bound_nodes, *subquery).map_err(|e| e.with_expr(eid))?;
+                let subq = take_bound_node(bound_nodes, *subquery).map_err(|e| e.with_expr(eid))?;
                 if subq.schema().len() != 1 {
                     return Err(PlanBindError::invalid_request(format!(
                         "InSubquery requires exactly 1 output column, got {}",

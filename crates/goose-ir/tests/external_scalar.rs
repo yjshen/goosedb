@@ -71,7 +71,15 @@ fn descriptor_limits() {
     udf.argument_types.push(DataType::Int8);
     assert!(!udf.valid());
     udf.argument_types = vec![DataType::Variant];
+    assert!(udf.valid());
+    let prev_ret = std::mem::replace(&mut udf.return_type, DataType::Variant);
+    assert!(udf.valid());
+    udf.return_type = prev_ret;
+    udf.argument_types = vec![DataType::Null];
     assert!(!udf.valid());
+    assert!(!goose_ir::ExternalAggregateRef::valid_signature(&[
+        DataType::Variant
+    ]));
     udf.argument_types.clear();
     udf.id.version = 0;
     assert!(!udf.valid());

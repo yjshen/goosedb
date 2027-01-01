@@ -123,14 +123,18 @@ impl ExternalScalarRef {
             )
     }
 
+    pub fn valid_scalar_type(ty: &DataType) -> bool {
+        Self::primitive(ty) || *ty == DataType::Variant
+    }
+
     pub fn valid_signature(types: &[DataType]) -> bool {
-        types.len() <= 16 && types.iter().all(Self::primitive)
+        types.len() <= 16 && types.iter().all(Self::valid_scalar_type)
     }
 
     pub fn valid(&self) -> bool {
         self.id.valid()
             && Self::valid_signature(&self.argument_types)
-            && Self::primitive(&self.return_type)
+            && Self::valid_scalar_type(&self.return_type)
             && self.payload.len() <= Self::MAX_PAYLOAD_BYTES
     }
 
@@ -213,9 +217,13 @@ pub struct ExternalAggregateRef {
 }
 
 impl ExternalAggregateRef {
+    pub fn valid_signature(types: &[DataType]) -> bool {
+        types.len() <= 16 && types.iter().all(ExternalScalarRef::primitive)
+    }
+
     pub fn valid(&self) -> bool {
         self.id.valid()
-            && ExternalScalarRef::valid_signature(&self.argument_types)
+            && Self::valid_signature(&self.argument_types)
             && self.payload.len() <= ExternalScalarRef::MAX_PAYLOAD_BYTES
             && ExternalScalarRef::primitive(&self.return_type)
             && (1..=65536).contains(&self.bytes_per_group)

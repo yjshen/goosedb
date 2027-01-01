@@ -52,9 +52,7 @@ fn user_error_code_properties_and_bounds() {
     assert!(bad_kind.validate().is_err());
 
     let mut too_many_params = valid.clone();
-    too_many_params.parameters = (0..33)
-        .map(|i| (format!("k{i}"), "v".into()))
-        .collect();
+    too_many_params.parameters = (0..33).map(|i| (format!("k{i}"), "v".into())).collect();
     assert!(too_many_params.validate().is_err());
 
     let mut oversized_params = valid.clone();
@@ -95,7 +93,11 @@ fn error_report_json_emits_unredacted_user_error_and_preserves_valid_detail() {
     // Valid user_error is never truncated even when causes push report over budget.
     let mut heavy = ErrorReport::new(ErrorCode::UserError, "msg").with_user_error(detail.clone());
     for i in 0..16 {
-        heavy.push_cause(ErrorCode::Internal, format!("cause {i}: {}", "x".repeat(400)), None);
+        heavy.push_cause(
+            ErrorCode::Internal,
+            format!("cause {i}: {}", "x".repeat(400)),
+            None,
+        );
     }
     heavy.enforce_bounds();
     assert_eq!(heavy.user_error, Some(detail));

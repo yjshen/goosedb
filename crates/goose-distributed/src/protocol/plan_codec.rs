@@ -34,10 +34,10 @@ pub use goose_exec::wire_buf::encode_scalar;
 use goose_exec::wire_buf::validate_datatype;
 use goose_exec::wire_buf::validate_scalar;
 pub(crate) use goose_exec::wire_buf::validate_schema;
-use goose_ir::FunctionId;
 use goose_ir::AsofJoinType;
 use goose_ir::DataType;
 use goose_ir::Expr;
+use goose_ir::FunctionId;
 use goose_ir::PartitionTransform;
 use goose_ir::Partitioning;
 use goose_ir::Schema;
@@ -596,7 +596,7 @@ pub(crate) fn validate_physical_plan(
                         data_type,
                     } = expr
                     {
-                        if *distinct
+                        if (*distinct && !matches!(mode, HashAggMode::Single))
                             || *ignore_nulls
                             || !order_by.is_empty()
                             || limit.is_some()
@@ -776,17 +776,14 @@ pub(crate) fn validate_physical_plan(
                 }
                 let expected = left_schema.fields.iter().chain(&right_schema.fields);
                 if schema.len() != left_schema.len() + right_schema.len()
-                    || schema
-                        .fields
-                        .iter()
-                        .zip(expected)
-                        .enumerate()
-                        .any(|(index, (field, source))| {
+                    || schema.fields.iter().zip(expected).enumerate().any(
+                        |(index, (field, source))| {
                             field.data_type != source.data_type
                                 || (*join_type == AsofJoinType::Left
                                     && index >= left_schema.len()
                                     && !field.nullable)
-                        })
+                        },
+                    )
                 {
                     exn::bail!(DistributedError::data_corruption(
                         "Invalid ASOF output schema"

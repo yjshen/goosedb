@@ -450,6 +450,7 @@ impl JobManager {
                 }
                 Data::Memory(..) => StreamingParquetWriter::new_in_memory(schema, 4096),
             }
+            .and_then(|w| w.with_variant_wire_format(goose_io::VariantWireFormat::Binary))
             .map_err(storage)?;
             while let Some(batch) = reader.next_batch().map_err(ControlError::from_io)? {
                 writer.write_batch(&batch).map_err(storage)?;

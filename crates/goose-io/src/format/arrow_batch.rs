@@ -110,6 +110,19 @@ fn arrow_type(data_type: &DataType) -> ArrowDataType {
     }
 }
 
+/// Wire encoding for `DataType::Variant` columns in Arrow IPC and Arrow C Stream outputs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum VariantWireFormat {
+    /// UTF-8 JSON text (`ARROW:extension:name = "goose.variant_json"`). Default for backwards
+    /// compatibility.
+    #[default]
+    Json,
+    /// Lossless Goose Variant binary (`ArrowDataType::Binary`,
+    /// `ARROW:extension:name = "goose.variant_bin"`,
+    /// `ARROW:extension:metadata = "{\"version\":1}"`).
+    Binary,
+}
+
 pub(crate) fn arrow_field(field: &goose_ir::Field, variant_extension: &str) -> ArrowField {
     let result = ArrowField::new(&field.name, arrow_type(&field.data_type), field.nullable);
     if field.data_type == DataType::Variant {
@@ -119,6 +132,28 @@ pub(crate) fn arrow_field(field: &goose_ir::Field, variant_extension: &str) -> A
         )]))
     } else {
         result
+    }
+}
+
+pub(crate) fn arrow_field_with_format(
+    field: &goose_ir::Field,
+    variant_format: VariantWireFormat,
+) -> ArrowField {
+    if field.data_type == DataType::Variant && variant_format == VariantWireFormat::Binary {
+        ArrowField::new(&field.name, ArrowDataType::Binary, field.nullable).with_metadata(
+            std::collections::HashMap::from([
+                (
+                    crate::arrow_ffi::ARROW_EXTENSION_NAME_KEY.to_owned(),
+                    crate::arrow_ffi::VARIANT_BIN_EXTENSION_NAME.to_owned(),
+                ),
+                (
+                    crate::arrow_ffi::ARROW_EXTENSION_METADATA_KEY.to_owned(),
+                    crate::arrow_ffi::VARIANT_BIN_EXTENSION_METADATA_V1.to_owned(),
+                ),
+            ]),
+        )
+    } else {
+        arrow_field(field, crate::arrow_ffi::VARIANT_EXTENSION_NAME)
     }
 }
 
@@ -396,6 +431,24 @@ pub fn to_record_batch(
                 slices,
                 arena,
                 nulls,
+            } if *field.data_type() == ArrowDataType::Binary => {
+                let slice = slices.as_slice();
+                let arena_s = arena.as_slice();
+                let (offsets, data) = byte_buffers(
+                    slice.len(),
+                    nulls.as_ref(),
+                    |row| slice[row].as_bytes(arena_s),
+                    "Variant binary column exceeds Arrow BinaryArray 2 GiB offset limit",
+                )?;
+                Arc::new(
+                    BinaryArray::try_new(offsets, data, nulls_to_arrow(nulls.as_ref()))
+                        .map_err(|e| IoError::internal(format!("BinaryArray build error: {e}")))?,
+                )
+            }
+            FlatVector::Variant {
+                slices,
+                arena,
+                nulls,
             } => {
                 let slice = slices.as_slice();
                 let arena_s = arena.as_slice();
@@ -441,4 +494,21 @@ pub fn to_record_batch(
         };
         exn::Exn::new(IoError::new(code, message))
     })
+}
+
+/// Converts a Goose [`RowVector`] into an Arrow [`RecordBatch`] using the given
+/// [`VariantWireFormat`] for `DataType::Variant` columns.
+pub fn to_record_batch_with_options(
+    schema: &goose_ir::Schema,
+    batch: &RowVector,
+    variant_format: VariantWireFormat,
+) -> exn::Result<RecordBatch, IoError> {
+    let arrow_schema = Arc::new(ArrowSchema::new(
+        schema
+            .fields
+            .iter()
+            .map(|f| arrow_field_with_format(f, variant_format))
+            .collect::<Vec<_>>(),
+    ));
+    to_record_batch(&arrow_schema, batch)
 }

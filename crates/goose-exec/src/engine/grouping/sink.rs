@@ -15,7 +15,6 @@
 //! Per-driver aggregation state and its spill lifetime.
 use std::sync::Arc;
 
-use goose_ir::ErrorCode;
 use goose_vector::RowVector;
 use parking_lot::Mutex;
 use parking_lot::MutexGuard;
@@ -197,7 +196,7 @@ impl AggregateDriver {
         let state = self.state.ordinary()?;
         match state.charge_to(&mut self.reservation) {
             Err(err)
-                if err.code == ErrorCode::MemoryLimitExceeded
+                if err.is_recoverable_memory_limit()
                     && self.spill.is_some()
                     && state.has_groups() =>
             {
@@ -227,7 +226,7 @@ impl AggregateDriver {
                 return Err(error);
             }
             match state.charge_to(&mut self.reservation) {
-                Err(err) if err.code == ErrorCode::MemoryLimitExceeded && state.has_groups() => {
+                Err(err) if err.is_recoverable_memory_limit() && state.has_groups() => {
                     return self.spill_groups(None);
                 }
                 Err(err) => return Err(err),

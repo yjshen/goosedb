@@ -348,7 +348,10 @@ pub(crate) fn update_float_extremum(
 impl TypedAccCol {
     pub fn new(spec: &AggSpec) -> Self {
         if let Some(runtime) = &spec.runtime {
-            return Self::External(super::external::ExternalAccCol::new(runtime.clone()));
+            return Self::External(super::external::ExternalAccCol::new(
+                runtime.clone(),
+                spec.distinct,
+            ));
         }
         if spec.distinct {
             if spec.func == AggFunc::Count {
@@ -429,6 +432,7 @@ impl TypedAccCol {
             Self::External(col) => col
                 .groups
                 .saturating_mul(spec.external_group_bytes())
+                .saturating_add(col.distinct_memory_bytes())
                 .max(col.memory_bytes()),
             Self::Fallback(slots) => {
                 let dynamic = if spec.func.uses_moments() && !spec.distinct {
@@ -444,6 +448,13 @@ impl TypedAccCol {
                     .saturating_mul(size_of::<AggSlot>())
                     .saturating_add(dynamic)
             }
+        }
+    }
+
+    pub fn self_reserved_bytes(&self) -> usize {
+        match self {
+            Self::External(col) => col.reserved_distinct_bytes(),
+            _ => 0,
         }
     }
 

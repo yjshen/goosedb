@@ -69,12 +69,14 @@ fn key_entry_bytes(dt: &DataType) -> usize {
 }
 
 pub(crate) fn agg_entry_bytes(spec: &AggSpec) -> usize {
+    if let goose_ir::AggregateFunctionRef::External(call) = &spec.func {
+        return (call.bytes_per_group as usize).saturating_add(if spec.distinct { 64 } else { 0 });
+    }
     if spec.distinct {
         return 64;
     }
-    let func = match &spec.func {
-        goose_ir::AggregateFunctionRef::External(call) => return call.bytes_per_group as usize,
-        goose_ir::AggregateFunctionRef::Builtin(f) => *f,
+    let goose_ir::AggregateFunctionRef::Builtin(func) = spec.func else {
+        unreachable!("external handled above")
     };
     match func {
         AggFunc::Count => 8,
@@ -406,6 +408,7 @@ impl HashAggExec {
                     bound,
                     cancelled: cancelled.clone(),
                     deadline: config.query_deadline,
+                    pool: self.memory_pool.clone(),
                 }));
             }
         }
@@ -471,6 +474,18 @@ impl HashAggExec {
             self.host = Some(Arc::clone(host));
         }
         self.memory_pool = pool.filter(|p| p.is_bounded()).cloned();
+        if self.agg_specs.iter().any(|spec| spec.runtime.is_some()) {
+            for spec in Arc::make_mut(&mut self.agg_specs) {
+                if let Some(rt) = &mut spec.runtime {
+                    *rt = Arc::new(super::slot::external::Runtime {
+                        bound: Arc::clone(&rt.bound),
+                        cancelled: rt.cancelled.clone(),
+                        deadline: rt.deadline,
+                        pool: self.memory_pool.clone(),
+                    });
+                }
+            }
+        }
         self
     }
 
@@ -659,6 +674,12 @@ impl HashAggExec {
                 .map(|a| AggSpec::from_expr(a, input_schema))
                 .collect::<Result<Vec<_>, _>>()?
         };
+        if mode != HashAggMode::Single && agg_specs.iter().any(|s| s.is_external() && s.distinct) {
+            exn::bail!(ExecError::new(
+                goose_ir::ErrorCode::NotSupported,
+                "DISTINCT external aggregates require single-phase aggregation"
+            ));
+        }
         let est_entry_bytes = est_agg_entry_bytes(&key_types, &agg_specs);
         let local_spill_threshold = compute_local_spill_threshold(est_entry_bytes);
         let agg_specs = Arc::new(agg_specs);

@@ -162,9 +162,19 @@ pub struct LiveArrow {
     pub bytes: AtomicUsize,
     cancel: Arc<AtomicBool>,
     host: Arc<goose_ir::GlobalContext>,
+    variant_format: goose_io::VariantWireFormat,
 }
 impl LiveArrow {
+    #[cfg(feature = "test-utils")]
     pub fn new(host: Arc<goose_ir::GlobalContext>, cancel: Arc<AtomicBool>) -> Self {
+        Self::new_with_variant_format(host, cancel, goose_io::VariantWireFormat::Json)
+    }
+
+    pub fn new_with_variant_format(
+        host: Arc<goose_ir::GlobalContext>,
+        cancel: Arc<AtomicBool>,
+        variant_format: goose_io::VariantWireFormat,
+    ) -> Self {
         let (send, recv) = asyncband::mpsc::bounded(2);
         Self {
             writer: Default::default(),
@@ -181,6 +191,7 @@ impl LiveArrow {
             bytes: Default::default(),
             cancel,
             host,
+            variant_format,
         }
     }
     pub(crate) async fn wait_ready(&self) {
@@ -282,7 +293,9 @@ impl LiveArrow {
                 finalizing: self.finalizing.clone(),
             };
             let failed = |e: crate::jobs::PageError| ControlError::internal(e.to_string());
-            let mut encoder = Encoder::new(output, schema, format, None).map_err(failed)?;
+            let mut encoder =
+                Encoder::new_with_variant_format(output, schema, format, None, self.variant_format)
+                    .map_err(failed)?;
             // Emit the first-line schema frame only when the client negotiated it and the schema
             // exceeds the response-header cap.
             if format == Format::Ndjson

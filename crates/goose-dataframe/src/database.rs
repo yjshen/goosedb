@@ -880,11 +880,18 @@ impl Session {
             exn::bail!(DataFrameError::invalid_sql("Table name must not be empty"));
         }
         let _global = self.db.global.enter();
-        let check = self.ctx.lock().memory_table_budget(name);
+        let (remaining, check) = {
+            let ctx = self.ctx.lock();
+            (
+                ctx.remaining_table_bytes_excluding(name),
+                ctx.memory_table_budget(name),
+            )
+        };
         // SAFETY: The caller guarantees the stream contract and transfers ownership.
-        let (schema, batches) =
-            unsafe { goose_io::arrow_ffi::import_arrow_stream_checked(&mut stream, check) }
-                .map_err(DataFrameError::from_io)?;
+        let (schema, batches) = unsafe {
+            goose_io::arrow_ffi::import_arrow_stream_with_limit(&mut stream, remaining, check)
+        }
+        .map_err(DataFrameError::from_io)?;
 
         // Callbacks may have changed the session catalog while producing batches.
         let mut ctx = self.ctx.lock();

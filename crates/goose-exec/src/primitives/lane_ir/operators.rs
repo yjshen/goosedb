@@ -720,7 +720,13 @@ impl LaneProjection {
         preserve_dictionaries: bool,
         mask_inactive_slots: bool,
     ) -> exn::Result<Vec<Vector>, ExecError> {
-        self.eval_with_external(batch, active, preserve_dictionaries, mask_inactive_slots, None)
+        self.eval_with_external(
+            batch,
+            active,
+            preserve_dictionaries,
+            mask_inactive_slots,
+            None,
+        )
     }
 
     pub(crate) fn eval_with_external(

@@ -27,11 +27,15 @@ use goose_vector::FlatVector;
 use goose_vector::RowVector;
 
 use crate::IoError;
+use crate::arrow_batch::VariantWireFormat;
+use crate::arrow_ffi::ARROW_EXTENSION_METADATA_KEY;
 use crate::arrow_ffi::ARROW_EXTENSION_NAME_KEY;
 use crate::arrow_ffi::ARROW_FLAG_NULLABLE;
 use crate::arrow_ffi::ArrowArray;
 use crate::arrow_ffi::ArrowArrayStream;
 use crate::arrow_ffi::ArrowSchema;
+use crate::arrow_ffi::VARIANT_BIN_EXTENSION_METADATA_V1;
+use crate::arrow_ffi::VARIANT_BIN_EXTENSION_NAME;
 use crate::arrow_ffi::VARIANT_EXTENSION_NAME;
 #[cfg(feature = "test-utils")]
 pub use crate::arrow_ffi::raw::ArrayPrivateData;
@@ -51,18 +55,19 @@ pub unsafe extern "C" fn release_arrow_array(array: *mut ArrowArray) {
 
 struct StreamSource {
     schema: Schema,
+    variant_format: VariantWireFormat,
     pending: VecDeque<RowVector>,
     source: Option<Box<dyn Iterator<Item = exn::Result<RowVector, IoError>> + Send>>,
 }
 
 impl ExportedStreamSource for StreamSource {
     fn export_schema(&mut self) -> exn::Result<ArrowSchema, IoError> {
-        export_arrow_schema(&self.schema)
+        export_arrow_schema_with_options(&self.schema, self.variant_format)
     }
 
     fn export_next(&mut self) -> exn::Result<ArrowArray, IoError> {
         if let Some(batch) = self.pending.pop_front() {
-            return export_arrow_array(&batch);
+            return export_arrow_array_with_options(&batch, self.variant_format);
         }
         let Some(batch) = self.source.as_mut().and_then(|source| source.next()) else {
             self.source = None;
@@ -71,12 +76,13 @@ impl ExportedStreamSource for StreamSource {
         };
         let batch = batch?;
         validate_export(&batch, &self.schema)?;
-        self.pending = split_arrow_batch(batch, i32::MAX as usize)?;
+        self.pending =
+            split_arrow_batch_with_options(batch, i32::MAX as usize, self.variant_format)?;
         let head = self
             .pending
             .pop_front()
             .expect("split retains an empty batch");
-        export_arrow_array(&head)
+        export_arrow_array_with_options(&head, self.variant_format)
     }
 
     fn clear_on_error(&mut self) {
@@ -108,8 +114,13 @@ fn encode_arrow_metadata(pairs: &[(&str, &str)]) -> Vec<u8> {
     buf
 }
 
-fn datatype_to_arrow_format(dt: &DataType, large_utf8: bool) -> (String, Option<Vec<u8>>) {
+fn datatype_to_arrow_format(
+    dt: &DataType,
+    large_utf8: bool,
+    variant_format: VariantWireFormat,
+) -> (String, Option<Vec<u8>>) {
     let utf8_fmt = || if large_utf8 { "U" } else { "u" }.to_owned();
+    let bin_fmt = || if large_utf8 { "Z" } else { "z" }.to_owned();
     match dt {
         DataType::Boolean => ("b".to_owned(), None),
         DataType::Int32 => ("i".to_owned(), None),
@@ -119,7 +130,7 @@ fn datatype_to_arrow_format(dt: &DataType, large_utf8: bool) -> (String, Option<
         DataType::UInt16 => ("S".to_owned(), None),
         DataType::UInt32 => ("I".to_owned(), None),
         DataType::UInt64 => ("L".to_owned(), None),
-        DataType::Binary => (if large_utf8 { "Z" } else { "z" }.to_owned(), None),
+        DataType::Binary => (bin_fmt(), None),
         DataType::Int64 => ("l".to_owned(), None),
         DataType::Float32 => ("f".to_owned(), None),
         DataType::Float64 => ("g".to_owned(), None),
@@ -128,13 +139,25 @@ fn datatype_to_arrow_format(dt: &DataType, large_utf8: bool) -> (String, Option<
         DataType::Decimal(p, s) => (format!("d:{p},{s}"), None),
         DataType::Utf8 => (utf8_fmt(), None),
         DataType::Null => ("n".to_owned(), None),
-        DataType::Variant => (
-            utf8_fmt(),
-            Some(encode_arrow_metadata(&[(
-                ARROW_EXTENSION_NAME_KEY,
-                VARIANT_EXTENSION_NAME,
-            )])),
-        ),
+        DataType::Variant => match variant_format {
+            VariantWireFormat::Json => (
+                utf8_fmt(),
+                Some(encode_arrow_metadata(&[(
+                    ARROW_EXTENSION_NAME_KEY,
+                    VARIANT_EXTENSION_NAME,
+                )])),
+            ),
+            VariantWireFormat::Binary => (
+                bin_fmt(),
+                Some(encode_arrow_metadata(&[
+                    (ARROW_EXTENSION_NAME_KEY, VARIANT_BIN_EXTENSION_NAME),
+                    (
+                        ARROW_EXTENSION_METADATA_KEY,
+                        VARIANT_BIN_EXTENSION_METADATA_V1,
+                    ),
+                ])),
+            ),
+        },
         _ => unreachable!("unsupported DataType: {dt:?}"),
     }
 }
@@ -157,17 +180,27 @@ fn build_arrow_schema(
 
 /// Exports a Goose [`Schema`] as an Arrow C Data Interface struct schema (`+s`).
 pub fn export_arrow_schema(schema: &Schema) -> exn::Result<ArrowSchema, IoError> {
-    export_arrow_schema_with_large_flags(schema, &[])
+    export_arrow_schema_with_options(schema, VariantWireFormat::Json)
+}
+
+/// Exports a Goose [`Schema`] as an Arrow C Data Interface struct schema (`+s`) using the given
+/// [`VariantWireFormat`].
+pub fn export_arrow_schema_with_options(
+    schema: &Schema,
+    variant_format: VariantWireFormat,
+) -> exn::Result<ArrowSchema, IoError> {
+    export_arrow_schema_with_large_flags(schema, &[], variant_format)
 }
 
 fn export_arrow_schema_with_large_flags(
     schema: &Schema,
     large_utf8: &[bool],
+    variant_format: VariantWireFormat,
 ) -> exn::Result<ArrowSchema, IoError> {
     let mut children = Vec::with_capacity(schema.len());
     for (idx, field) in schema.fields.iter().enumerate() {
         let is_large = large_utf8.get(idx).copied().unwrap_or(false);
-        let (fmt, meta) = datatype_to_arrow_format(&field.data_type, is_large);
+        let (fmt, meta) = datatype_to_arrow_format(&field.data_type, is_large, variant_format);
         let flags = if field.nullable {
             ARROW_FLAG_NULLABLE
         } else {
@@ -275,7 +308,11 @@ impl std::fmt::Write for JsonByteBuffer<'_> {
     }
 }
 
-fn arrow_utf8_cell_bytes(flat: &FlatVector, i: usize) -> exn::Result<usize, IoError> {
+fn arrow_utf8_cell_bytes(
+    flat: &FlatVector,
+    i: usize,
+    variant_format: VariantWireFormat,
+) -> exn::Result<usize, IoError> {
     match flat {
         FlatVector::Utf8 { views, nulls, .. } if nulls.as_ref().is_none_or(|b| b.is_set(i)) => {
             Ok(views[i].len as usize)
@@ -287,34 +324,50 @@ fn arrow_utf8_cell_bytes(flat: &FlatVector, i: usize) -> exn::Result<usize, IoEr
             slices,
             arena,
             nulls,
-        } if nulls.as_ref().is_none_or(|b| b.is_set(i)) => {
-            let mut count = JsonByteCount(0);
-            goose_ir::variant::json::write_variant_json_to(
-                slices[i].as_variant(arena.as_slice()),
-                &mut count,
-            )
-            .map_err(|_| IoError::overflow("Variant JSON exceeds Arrow offset capacity"))?;
-            Ok(count.0)
-        }
+        } if nulls.as_ref().is_none_or(|b| b.is_set(i)) => match variant_format {
+            VariantWireFormat::Binary => Ok(slices[i].len as usize),
+            VariantWireFormat::Json => {
+                let mut count = JsonByteCount(0);
+                goose_ir::variant::json::write_variant_json_to(
+                    slices[i].as_variant(arena.as_slice()),
+                    &mut count,
+                )
+                .map_err(|_| IoError::overflow("Variant JSON exceeds Arrow offset capacity"))?;
+                Ok(count.0)
+            }
+        },
         _ => Ok(0),
     }
 }
 
-fn arrow_utf8_column_bytes(flat: &FlatVector, len: usize) -> exn::Result<usize, IoError> {
+fn arrow_utf8_column_bytes(
+    flat: &FlatVector,
+    len: usize,
+    variant_format: VariantWireFormat,
+) -> exn::Result<usize, IoError> {
     if !flat.data_type().is_variable_width() {
         return Ok(0);
     }
     (0..len).try_fold(0usize, |total, row| {
-        let bytes = arrow_utf8_cell_bytes(flat, row)?;
+        let bytes = arrow_utf8_cell_bytes(flat, row, variant_format)?;
         Ok(total
             .checked_add(bytes)
             .ok_or_else(|| IoError::overflow("Arrow column size exceeds address space"))?)
     })
 }
 
+#[cfg(feature = "test-utils")]
 pub fn split_arrow_batch(
     batch: RowVector,
     byte_cap: usize,
+) -> exn::Result<VecDeque<RowVector>, IoError> {
+    split_arrow_batch_with_options(batch, byte_cap, VariantWireFormat::Json)
+}
+
+pub fn split_arrow_batch_with_options(
+    batch: RowVector,
+    byte_cap: usize,
+    variant_format: VariantWireFormat,
 ) -> exn::Result<VecDeque<RowVector>, IoError> {
     let batch = batch.into_compact();
     let variables: Vec<_> = batch
@@ -333,7 +386,7 @@ pub fn split_arrow_batch(
     for row in 0..batch.num_rows {
         let mut split = false;
         for (i, column) in variables.iter().enumerate() {
-            let bytes = arrow_utf8_cell_bytes(column, row)?;
+            let bytes = arrow_utf8_cell_bytes(column, row, variant_format)?;
             if bytes > byte_cap {
                 exn::bail!(IoError::overflow(
                     "One value exceeds Arrow stream UTF-8 offset limit"
@@ -434,6 +487,7 @@ fn export_flat_column(
     len: usize,
     total_bytes: usize,
     force_large_utf8: bool,
+    variant_format: VariantWireFormat,
 ) -> exn::Result<ArrowArray, IoError> {
     macro_rules! export_prim {
         ($values:expr, $nulls:expr) => {
@@ -507,21 +561,35 @@ fn export_flat_column(
             slices,
             arena,
             nulls,
-        } => {
-            return export_utf8_buffers(
-                total_bytes,
-                nulls.as_ref(),
-                len,
-                force_large_utf8,
-                |i, out| {
-                    goose_ir::variant::json::write_variant_json_to(
-                        slices[i].as_variant(arena.as_slice()),
-                        &mut JsonByteBuffer(out),
-                    )
-                    .map_err(|_| IoError::overflow("Could not write Arrow Variant JSON").into())
-                },
-            );
-        }
+        } => match variant_format {
+            VariantWireFormat::Binary => {
+                return export_utf8_buffers(
+                    total_bytes,
+                    nulls.as_ref(),
+                    len,
+                    force_large_utf8,
+                    |i, out| {
+                        out.extend_from_slice(slices[i].as_bytes(arena.as_slice()));
+                        Ok(())
+                    },
+                );
+            }
+            VariantWireFormat::Json => {
+                return export_utf8_buffers(
+                    total_bytes,
+                    nulls.as_ref(),
+                    len,
+                    force_large_utf8,
+                    |i, out| {
+                        goose_ir::variant::json::write_variant_json_to(
+                            slices[i].as_variant(arena.as_slice()),
+                            &mut JsonByteBuffer(out),
+                        )
+                        .map_err(|_| IoError::overflow("Could not write Arrow Variant JSON").into())
+                    },
+                );
+            }
+        },
     })
 }
 
@@ -545,6 +613,15 @@ fn validate_export(batch: &RowVector, schema: &Schema) -> exn::Result<(), IoErro
 
 /// Exports a Goose [`RowVector`] as an Apache Arrow C Data Interface struct [`ArrowArray`].
 pub fn export_arrow_array(batch: &RowVector) -> exn::Result<ArrowArray, IoError> {
+    export_arrow_array_with_options(batch, VariantWireFormat::Json)
+}
+
+/// Exports a Goose [`RowVector`] as an Apache Arrow C Data Interface struct [`ArrowArray`]
+/// using the given [`VariantWireFormat`].
+pub fn export_arrow_array_with_options(
+    batch: &RowVector,
+    variant_format: VariantWireFormat,
+) -> exn::Result<ArrowArray, IoError> {
     validate_export(batch, &batch.schema)?;
     let compact = batch.compact();
     let len = compact.num_rows;
@@ -554,8 +631,14 @@ pub fn export_arrow_array(batch: &RowVector) -> exn::Result<ArrowArray, IoError>
             children.push(empty_null_array(len));
         } else {
             let flat = col.to_flat();
-            let total = arrow_utf8_column_bytes(&flat, len)?;
-            children.push(export_flat_column(&flat, len, total, false)?);
+            let total = arrow_utf8_column_bytes(&flat, len, variant_format)?;
+            children.push(export_flat_column(
+                &flat,
+                len,
+                total,
+                false,
+                variant_format,
+            )?);
         }
     }
     // Struct array has 1 buffer (null validity bitmap, null when no struct-level nulls).
@@ -570,6 +653,15 @@ pub fn export_arrow_array(batch: &RowVector) -> exn::Result<ArrowArray, IoError>
 
 /// Exports both schema and batch into a paired `(ArrowSchema, ArrowArray)`.
 pub fn export_arrow_batch(batch: &RowVector) -> exn::Result<(ArrowSchema, ArrowArray), IoError> {
+    export_arrow_batch_with_options(batch, VariantWireFormat::Json)
+}
+
+/// Exports both schema and batch into a paired `(ArrowSchema, ArrowArray)` using the given
+/// [`VariantWireFormat`].
+pub fn export_arrow_batch_with_options(
+    batch: &RowVector,
+    variant_format: VariantWireFormat,
+) -> exn::Result<(ArrowSchema, ArrowArray), IoError> {
     validate_export(batch, &batch.schema)?;
     let compact = batch.compact();
     let len = compact.num_rows;
@@ -581,17 +673,22 @@ pub fn export_arrow_batch(batch: &RowVector) -> exn::Result<(ArrowSchema, ArrowA
             continue;
         }
         let flat = col.to_flat();
-        let total = arrow_utf8_column_bytes(&flat, len)?;
+        let total = arrow_utf8_column_bytes(&flat, len, variant_format)?;
         large_flags[idx] = total > i32::MAX as usize;
         flats.push(Some((flat, total)));
     }
-    let schema = export_arrow_schema_with_large_flags(&compact.schema, &large_flags)?;
+    let schema =
+        export_arrow_schema_with_large_flags(&compact.schema, &large_flags, variant_format)?;
     let mut children = Vec::with_capacity(flats.len());
     for (idx, flat_opt) in flats.iter().enumerate() {
         match flat_opt {
-            Some((flat, total)) => {
-                children.push(export_flat_column(flat, len, *total, large_flags[idx])?)
-            }
+            Some((flat, total)) => children.push(export_flat_column(
+                flat,
+                len,
+                *total,
+                large_flags[idx],
+                variant_format,
+            )?),
             None => children.push(empty_null_array(len)),
         }
     }
@@ -601,7 +698,17 @@ pub fn export_arrow_batch(batch: &RowVector) -> exn::Result<(ArrowSchema, ArrowA
 
 /// Exports a Goose [`Schema`] and sequence of [`RowVector`] batches as an [`ArrowArrayStream`].
 pub fn export_arrow_stream(schema: Schema, batches: Vec<RowVector>) -> ArrowArrayStream {
-    export_arrow_stream_from_iter(schema, batches.into_iter().map(Ok))
+    export_arrow_stream_with_options(schema, batches, VariantWireFormat::Json)
+}
+
+/// Exports a Goose [`Schema`] and sequence of [`RowVector`] batches as an [`ArrowArrayStream`]
+/// using the given [`VariantWireFormat`].
+pub fn export_arrow_stream_with_options(
+    schema: Schema,
+    batches: Vec<RowVector>,
+    variant_format: VariantWireFormat,
+) -> ArrowArrayStream {
+    export_arrow_stream_from_iter_with_options(schema, batches.into_iter().map(Ok), variant_format)
 }
 
 /// Exports a pull-based sequence of result batches. The iterator is released at the first
@@ -610,8 +717,18 @@ pub fn export_arrow_stream_from_iter(
     schema: Schema,
     batches: impl Iterator<Item = exn::Result<RowVector, IoError>> + Send + 'static,
 ) -> ArrowArrayStream {
+    export_arrow_stream_from_iter_with_options(schema, batches, VariantWireFormat::Json)
+}
+
+/// Exports a pull-based sequence of result batches using the given [`VariantWireFormat`].
+pub fn export_arrow_stream_from_iter_with_options(
+    schema: Schema,
+    batches: impl Iterator<Item = exn::Result<RowVector, IoError>> + Send + 'static,
+    variant_format: VariantWireFormat,
+) -> ArrowArrayStream {
     into_exported_stream(Box::new(StreamSource {
         schema,
+        variant_format,
         pending: VecDeque::new(),
         source: Some(Box::new(batches)),
     }))

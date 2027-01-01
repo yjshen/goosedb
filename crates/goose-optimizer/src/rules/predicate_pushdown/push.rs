@@ -242,11 +242,11 @@ pub(crate) fn push_filter_through(
     let scope_id = *scope_id;
     let env = *env;
     // A scan can recheck a predicate, and a join can multiply its input rows.
-    // Keep volatile calls and their short-circuit guards together at the filter.
-    if !predicate.is_deterministic_scalar()
-        || predicate.contains_external()
-        || matches!(&input, LogicalPlan::Project { exprs, .. } if exprs.iter().any(Expr::contains_external))
-    {
+    // Keep volatile calls, external predicates, and their short-circuit guards
+    // together at the filter. Volatile `Project` outputs are still blocked below
+    // via `project_exprs_non_volatile`, while deterministic `Project` nodes with
+    // unreferenced `ExternalScalar` outputs allow pushing independent conjuncts.
+    if !predicate.is_deterministic_scalar() || predicate.contains_external() {
         return Ok((
             Transformed::no(LogicalPlan::Filter {
                 input: Box::new(input),

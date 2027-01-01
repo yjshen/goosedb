@@ -44,7 +44,7 @@ async fn route_scope_allowlist() {
     let worker = &["worker"];
     let jobs = &[READ, MAINTAIN, WRITE, ADMIN];
     let select = r#"{"sql":"SELECT 1","wait_ms":5000}"#;
-    let plan_req = r#"{"plan":{"protocol_version":1,"root":0,"nodes":[{"op":"values","schema":[{"name":"x","data_type":{"type":"int64"},"nullable":false}],"rows":[[{"kind":"int64","value":1}]]}]},"wait_ms":5000}"#;
+    let plan_req = r#"{"plan":{"protocol_version":2,"root":0,"nodes":[{"op":"values","schema":[{"name":"x","data_type":{"type":"int64"},"nullable":false}],"rows":[[{"kind":"int64","value":"1"}]]}]},"wait_ms":5000}"#;
     let describe_req = r#"{"table":"absent_fixture"}"#;
     let drop_table = r#"{"sql":"DROP TABLE IF EXISTS absent_fixture","wait_ms":5000}"#;
     for read_only in [false, true] {
@@ -65,7 +65,13 @@ async fn route_scope_allowlist() {
             ("POST", "/api/v1/query", &[READ], 200, select),
             ("POST", "/api/v1/query", &write, 200, drop_table),
             ("POST", "/api/v1/plan", &[READ], 200, plan_req),
-            ("POST", "/api/v1/catalog/describe", &[READ], 404, describe_req),
+            (
+                "POST",
+                "/api/v1/catalog/describe",
+                &[READ],
+                404,
+                describe_req,
+            ),
             ("POST", "/api/v1/jobs", &[READ], 200, select),
             ("POST", "/api/v1/jobs", &write, 200, drop_table),
             ("GET", "/api/v1/jobs", jobs, 200, ""),

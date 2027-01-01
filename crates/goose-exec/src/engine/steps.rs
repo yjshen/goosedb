@@ -574,25 +574,24 @@ pub(crate) fn apply_steps_and_feed_with_fanout(
         // A limit before this step may have just accepted its final input.
         // It cannot withdraw the outputs owed for that input.
         let exhausted = || pipeline_limit_exhausted(tail) || branch_done.is_some_and(|done| done());
-        let forward =
-            |out: RowVector, scratches: &mut [StepScratch], sink: &mut DriverSink<'_>| {
-                ctx.check_cancelled()?;
-                let out_bytes = track_flow_bytes.then(|| {
-                    let b = out.decoded_bytes() as u64;
-                    step.profile_label().1.add_output_bytes(b);
-                    b
-                });
-                goose_ir::timeline::output(|| (out.active_rows(), None));
-                apply_steps_and_feed_with_fanout(
-                    out,
-                    out_bytes,
-                    tail,
-                    scratches,
-                    sink,
-                    ctx,
-                    cross_fanout,
-                )
-            };
+        let forward = |out: RowVector, scratches: &mut [StepScratch], sink: &mut DriverSink<'_>| {
+            ctx.check_cancelled()?;
+            let out_bytes = track_flow_bytes.then(|| {
+                let b = out.decoded_bytes() as u64;
+                step.profile_label().1.add_output_bytes(b);
+                b
+            });
+            goose_ir::timeline::output(|| (out.active_rows(), None));
+            apply_steps_and_feed_with_fanout(
+                out,
+                out_bytes,
+                tail,
+                scratches,
+                sink,
+                ctx,
+                cross_fanout,
+            )
+        };
         let emit = |out| {
             forward(out, &mut scratches[idx + 1..], sink)?;
             ctx.check_cancelled()?;

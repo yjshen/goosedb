@@ -28,7 +28,6 @@ use std::sync::atomic::Ordering;
 
 use fastant::Instant;
 use goose_ir::DataType;
-use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_vector::RowVector;
@@ -658,7 +657,7 @@ impl AggSpillCoordinator {
         };
         let (state, mut reservation) = match attempt() {
             Ok(ready) => ready,
-            Err(error) if error.code != ErrorCode::MemoryLimitExceeded => return Err(error),
+            Err(error) if !error.is_recoverable_memory_limit() => return Err(error),
             Err(_) if parallel => return Ok(Some(reader)),
             Err(_) if depth < MAX_SPILL_DEPTH => {
                 // No output has been published. Discard the failed table and its
@@ -908,7 +907,7 @@ impl DistinctAggregation<'_> {
                     out.extend(result)?;
                     return out.finish();
                 }
-                Err(e) if e.code == ErrorCode::MemoryLimitExceeded => {}
+                Err(e) if e.is_recoverable_memory_limit() => {}
                 Err(e) => return Err(e),
             }
         }
@@ -925,26 +924,44 @@ impl DistinctAggregation<'_> {
         drivers: usize,
     ) -> exn::Result<Vec<RowVector>, ExecError> {
         let count = drivers.min(batches.len());
-        let work = crate::pool::MorselThreadPool::current().map(count, count, |i| {
-            let mut state = self.exec.new_spill_partition_state();
-            let mut charge = MemoryReservation::new(self.resources.pool.clone(), "HashAggDistinct");
-            for batch in &batches[i * batches.len() / count..(i + 1) * batches.len() / count] {
-                check_cancelled(self.cancelled, self.parent_cancelled)?;
-                self.exec.ingest_batch_impl(
-                    &mut state,
-                    batch,
-                    false,
-                    false,
-                    true,
-                    Some(&mut charge),
-                )?;
-                state.charge_to(&mut charge)?;
+        let work: Vec<exn::Result<_, ExecError>> =
+            crate::pool::MorselThreadPool::current().map(count, count, |i| {
+                let mut state = self.exec.new_spill_partition_state();
+                let mut charge =
+                    MemoryReservation::new(self.resources.pool.clone(), "HashAggDistinct");
+                for batch in &batches[i * batches.len() / count..(i + 1) * batches.len() / count] {
+                    check_cancelled(self.cancelled, self.parent_cancelled)?;
+                    self.exec.ingest_batch_impl(
+                        &mut state,
+                        batch,
+                        false,
+                        false,
+                        true,
+                        Some(&mut charge),
+                    )?;
+                    state.charge_to(&mut charge)?;
+                }
+                Ok((state, charge))
+            });
+        let (mut pairs, mut recoverable, mut fatal): (
+            _,
+            Option<exn::Exn<ExecError>>,
+            Option<exn::Exn<ExecError>>,
+        ) = (Vec::with_capacity(work.len()), None, None);
+        for res in work {
+            match res {
+                Ok(pair) => pairs.push(pair),
+                Err(err) if !err.is_recoverable_memory_limit() => {
+                    if fatal.is_none() || err.udf_fatal {
+                        fatal = Some(err);
+                    }
+                }
+                Err(err) => recoverable = recoverable.or(Some(err)),
             }
-            Ok((state, charge))
-        });
-        let pairs = work
-            .into_iter()
-            .collect::<exn::Result<Vec<_>, ExecError>>()?;
+        }
+        if let Some(err) = fatal.or(recoverable) {
+            return Err(err);
+        }
         let (states, charges): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
         let mut merge = MemoryReservation::new(self.resources.pool.clone(), "HashAggDistinctMerge");
         // Merging driver-local keys and accumulators can temporarily duplicate them.
@@ -969,49 +986,55 @@ impl DistinctAggregation<'_> {
                 "DistinctAggSpillHeadroom",
             )
         });
-        let mut state = self.exec.new_spill_partition_state();
+        let mut state_opt = Some(self.exec.new_spill_partition_state());
         let mut charge = MemoryReservation::new(self.resources.pool.clone(), "HashAggDistinct");
-        let attempt = self.replay(&input, |batch| {
-            self.exec.ingest_batch_impl(
-                &mut state,
-                &batch,
-                false,
-                false,
-                false,
-                Some(&mut charge),
-            )?;
-            state.charge_to(&mut charge)
-        });
-        match attempt {
-            Ok(()) => {
+        let mut peak_state_bytes = 0usize;
+        let attempt = self
+            .replay(&input, |batch| {
+                let state = state_opt.as_mut().expect("active state");
+                self.exec.ingest_batch_impl(
+                    state,
+                    &batch,
+                    false,
+                    false,
+                    false,
+                    Some(&mut charge),
+                )?;
+                state.charge_to(&mut charge)
+            })
+            .and_then(|()| {
+                let state = state_opt.take().expect("active state");
+                peak_state_bytes = state.approx_memory_bytes();
                 match state {
                     DriverAggState::Global { accs, .. } => {
                         let columns = accs.emit_columns(0, 1, self.exec.mode.clone())?;
                         let row =
                             RowVector::new_with_rows(self.exec.output_schema.clone(), columns, 1)
                                 .map_err(ExecError::from_vector)?;
-                        out.push(row)?;
+                        Ok(vec![row])
                     }
                     DriverAggState::Radix(_) => {
-                        out.extend(
-                            self.exec
-                                .finalize_batches(vec![state], 1, self.batch_size)?,
-                        )?;
+                        self.exec.finalize_batches(vec![state], 1, self.batch_size)
                     }
-                    _ => out.extend(state.emit_final_batches(
+                    other => other.emit_final_batches(
                         &self.exec.output_schema,
                         &self.exec.mode,
                         self.batch_size,
-                    )?)?,
+                    ),
                 }
+            });
+        match attempt {
+            Ok(emitted) => {
+                out.extend(emitted)?;
                 return Ok(());
             }
-            Err(e) if e.code == ErrorCode::MemoryLimitExceeded => (),
+            Err(e) if e.is_recoverable_memory_limit() => (),
             Err(e) => return Err(e),
         }
         let pool_ref = self.resources.pool.as_deref();
-        let volume = state
-            .approx_memory_bytes()
+        let volume = state_opt
+            .as_ref()
+            .map_or(peak_state_bytes, DriverAggState::approx_memory_bytes)
             .max(pool_ref.map_or(0, MemoryPool::limit_bytes));
         let min_fan = if pool_ref.is_some_and(|p| p.is_bounded() && p.limit_bytes() >= 64 << 20) {
             16
@@ -1019,7 +1042,7 @@ impl DistinctAggregation<'_> {
             4
         };
         let fan = spill_partitions(volume, pool_ref).max(min_fan);
-        drop(state);
+        drop(state_opt);
         drop(charge);
         if let Some(guard) = headroom {
             guard.release();
@@ -1111,111 +1134,151 @@ impl DistinctAggregation<'_> {
             accs.push_group();
             let mut charge = MemoryReservation::new(self.resources.pool.clone(), "HashAggReplay");
             let distinct = if original.distinct {
-                // Deduplicate the argument tuple (value, extra argument, ORDER BY keys),
-                // then replay it through the ordinary accumulator.
-                if original.arg_expr.is_none() {
+                let is_external = original.is_external();
+                let include_extra = !is_external
+                    && original.extra_arg.is_some()
+                    && !original.capabilities().config_extra_arg;
+                if !is_external && original.arg_expr.is_none() {
                     exn::bail!(ExecError::internal("Missing distinct argument"));
                 }
-                let include_extra =
-                    original.extra_arg.is_some() && !original.capabilities().config_extra_arg;
-                let exprs = original
-                    .arg_expr
-                    .iter()
-                    .chain(
-                        include_extra
-                            .then_some(original.extra_arg.as_ref())
-                            .flatten(),
-                    )
-                    .chain(original.ordering().iter().map(|s| &s.expr))
-                    .collect::<Vec<_>>();
-                let tuple_schema = |types: Vec<DataType>| {
-                    Arc::new(Schema::new(
-                        types
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, dt)| goose_ir::Field::new(format!("__distinct{i}"), dt, true))
-                            .collect(),
-                    ))
-                };
-                let prepared_exprs: Vec<_> = exprs
-                    .iter()
-                    .map(|_| {
-                        crate::operators::exchange::PreparedValue::new(self.resources.pool.as_ref())
-                    })
-                    .collect();
-                let mut schema = None;
-                let mut values = self.resources.collector(1);
-                self.replay(raw, |b| {
-                    let b = select_input(b, original)?;
-                    if b.num_rows == 0 {
-                        return Ok(());
-                    }
-                    let columns = exprs
+                let exprs: Vec<&goose_ir::Expr> = if is_external {
+                    original.external_args.iter().collect()
+                } else {
+                    original
+                        .arg_expr
                         .iter()
-                        .zip(&prepared_exprs)
-                        .map(|(expr, prepared)| {
-                            let column = prepared.eval(expr, &b, b.selection.as_ref())?;
-                            Ok(match &column {
-                                Vector::Flat(_) => column,
-                                other => Vector::Flat(other.to_flat()),
-                            })
-                        })
-                        .collect::<exn::Result<Vec<_>, ExecError>>()?;
-                    let schema = schema.get_or_insert_with(|| {
-                        tuple_schema(columns.iter().map(|c| c.data_type()).collect())
-                    });
-                    values.push(
-                        RowVector::new_with_rows(schema.clone(), columns, b.num_rows)
-                            .map_err(ExecError::from_vector)?,
-                    )
-                })?;
-                let schema = schema.unwrap_or_else(|| {
-                    tuple_schema(
-                        std::iter::once(original.input_type.clone())
-                            .chain(include_extra.then(|| original.extra_type.clone()))
-                            .chain(original.ordering().iter().map(|s| s.expr.get_type()))
-                            .collect(),
-                    )
-                });
-                let fields = &schema.fields;
+                        .chain(
+                            include_extra
+                                .then_some(original.extra_arg.as_ref())
+                                .flatten(),
+                        )
+                        .chain(original.ordering().iter().map(|s| &s.expr))
+                        .collect()
+                };
                 let mut spec = original.after_dedup();
                 spec.filter_expr = None;
-                spec.arg_expr = Some(goose_ir::col_ref(&fields[0]));
-                let keys = if include_extra {
-                    spec.extra_arg = Some(goose_ir::col_ref(&fields[1]));
-                    2
+                if exprs.is_empty() {
+                    let mut saw_row = false;
+                    self.replay(raw, |b| {
+                        if !saw_row && select_input(b, original)?.num_rows > 0 {
+                            saw_row = true;
+                        }
+                        Ok(())
+                    })?;
+                    let mut values = self.resources.collector(1);
+                    if saw_row {
+                        values.push(
+                            RowVector::new_with_rows(Arc::new(Schema::new(Vec::new())), vec![], 1)
+                                .map_err(ExecError::from_vector)?,
+                        )?;
+                    }
+                    accs = crate::operators::hash_agg::ColumnarAccs::new(Arc::new(vec![spec]));
+                    accs.push_group();
+                    Some(values.finish()?)
                 } else {
-                    1
-                };
-                if !spec.ordering().is_empty() {
-                    spec.order_by = spec
-                        .order_by
+                    let tuple_schema = |types: Vec<DataType>| {
+                        Arc::new(Schema::new(
+                            types
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, dt)| {
+                                    goose_ir::Field::new(format!("__distinct{i}"), dt, true)
+                                })
+                                .collect(),
+                        ))
+                    };
+                    let prepared_exprs: Vec<_> = exprs
                         .iter()
-                        .zip(&fields[keys..])
-                        .map(|(sort, field)| {
-                            goose_ir::SortExpr::new(
-                                goose_ir::col_ref(field),
-                                sort.asc,
-                                sort.nulls_first,
+                        .map(|_| {
+                            crate::operators::exchange::PreparedValue::new(
+                                self.resources.pool.as_ref(),
                             )
                         })
                         .collect();
+                    let mut schema = None;
+                    let mut values = self.resources.collector(1);
+                    self.replay(raw, |b| {
+                        let b = select_input(b, original)?;
+                        if b.num_rows == 0 {
+                            return Ok(());
+                        }
+                        let columns = exprs
+                            .iter()
+                            .zip(&prepared_exprs)
+                            .map(|(expr, prepared)| {
+                                let column = prepared.eval(expr, &b, b.selection.as_ref())?;
+                                let flat = match &column {
+                                    Vector::Flat(_) => column,
+                                    other => Vector::Flat(other.to_flat()),
+                                };
+                                Ok(if is_external {
+                                    crate::operators::hash_agg::slot::external::canonicalize_distinct_float_vector(flat)
+                                } else {
+                                    flat
+                                })
+                            })
+                            .collect::<exn::Result<Vec<_>, ExecError>>()?;
+                        let schema = schema.get_or_insert_with(|| {
+                            tuple_schema(columns.iter().map(|c| c.data_type()).collect())
+                        });
+                        values.push(
+                            RowVector::new_with_rows(schema.clone(), columns, b.num_rows)
+                                .map_err(ExecError::from_vector)?,
+                        )
+                    })?;
+                    let schema = schema.unwrap_or_else(|| {
+                        let types = if is_external {
+                            original.external_call().argument_types.clone()
+                        } else {
+                            std::iter::once(original.input_type.clone())
+                                .chain(include_extra.then(|| original.extra_type.clone()))
+                                .chain(original.ordering().iter().map(|s| s.expr.get_type()))
+                                .collect()
+                        };
+                        tuple_schema(types)
+                    });
+                    let fields = &schema.fields;
+                    if is_external {
+                        spec.external_args = fields.iter().map(goose_ir::col_ref).collect();
+                    } else {
+                        spec.arg_expr = Some(goose_ir::col_ref(&fields[0]));
+                        let keys = if include_extra {
+                            spec.extra_arg = Some(goose_ir::col_ref(&fields[1]));
+                            2
+                        } else {
+                            1
+                        };
+                        if !spec.ordering().is_empty() {
+                            spec.order_by = spec
+                                .order_by
+                                .iter()
+                                .zip(&fields[keys..])
+                                .map(|(sort, field)| {
+                                    goose_ir::SortExpr::new(
+                                        goose_ir::col_ref(field),
+                                        sort.asc,
+                                        sort.nulls_first,
+                                    )
+                                })
+                                .collect();
+                        }
+                    }
+                    let dedup = SetOperation {
+                        cancelled: self.cancelled,
+                        parent_cancelled: self.parent_cancelled,
+                        resources: self.resources.clone(),
+                        schema,
+                        op: SetOp::Except,
+                        all: false,
+                        batch_size: self.batch_size,
+                    };
+                    let empty = self.resources.collector(1).finish()?;
+                    // Replay reserves no ranking scratch, so ARG_MIN / ARG_MAX
+                    // below compare borrowed keys row by row.
+                    accs = crate::operators::hash_agg::ColumnarAccs::new(Arc::new(vec![spec]));
+                    accs.push_group();
+                    Some(dedup.evaluate(values.finish()?, empty, 0)?)
                 }
-                let dedup = SetOperation {
-                    cancelled: self.cancelled,
-                    parent_cancelled: self.parent_cancelled,
-                    resources: self.resources.clone(),
-                    schema,
-                    op: SetOp::Except,
-                    all: false,
-                    batch_size: self.batch_size,
-                };
-                let empty = self.resources.collector(1).finish()?;
-                // Replay reserves no ranking scratch, so ARG_MIN / ARG_MAX
-                // below compare borrowed keys row by row.
-                accs = crate::operators::hash_agg::ColumnarAccs::new(Arc::new(vec![spec]));
-                accs.push_group();
-                Some(dedup.evaluate(values.finish()?, empty, 0)?)
             } else {
                 None
             };

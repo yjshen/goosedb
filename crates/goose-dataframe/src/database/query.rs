@@ -394,6 +394,12 @@ impl Session {
                 }
             }
         })?;
+        let variant_wire_format = match envelope.options.variant_wire_format {
+            Some(goose_plan::PlanVariantWireFormat::Binary) => goose_io::VariantWireFormat::Binary,
+            None | Some(goose_plan::PlanVariantWireFormat::Json) => {
+                goose_io::VariantWireFormat::Json
+            }
+        };
         let schema = stream.schema().clone();
         *state.stream.lock() = Some(stream);
         Ok(QueryStream {
@@ -409,6 +415,7 @@ impl Session {
             db: self.db.clone(),
             state: state.clone(),
             tracks_progress: true,
+            variant_wire_format,
         })
     }
 
@@ -541,6 +548,7 @@ impl Session {
             db: self.db.clone(),
             state: state.clone(),
             tracks_progress: !eager,
+            variant_wire_format: goose_io::VariantWireFormat::Json,
         })
     }
 }
@@ -709,6 +717,7 @@ pub struct QueryStream {
     pub(crate) explain: Option<String>,
     pub(crate) db: Arc<Database>,
     pub(crate) state: Arc<QueryState>,
+    pub(crate) variant_wire_format: goose_io::VariantWireFormat,
 }
 
 /// Cancels one query without keeping its stream alive.
@@ -795,8 +804,13 @@ impl QueryStream {
         Ok((batches, self.profile.take().unwrap_or_default()))
     }
 
+    pub fn variant_wire_format(&self) -> goose_io::VariantWireFormat {
+        self.variant_wire_format
+    }
+
     pub fn into_arrow_c_stream(self) -> exn::Result<ArrowArrayStream, DataFrameError> {
         let schema = self.schema.clone();
+        let variant_format = self.variant_wire_format;
         let batches = self.filter_map(|r| match r {
             Ok(batch) if batch.active_rows() == 0 => None,
             Ok(batch) => Some(Ok(batch)),
@@ -805,9 +819,13 @@ impl QueryStream {
                 Some(Err(e.raise(error)))
             }
         });
-        Ok(goose_io::arrow_ffi::export_arrow_stream_from_iter(
-            schema, batches,
-        ))
+        Ok(
+            goose_io::arrow_ffi::export_arrow_stream_from_iter_with_options(
+                schema,
+                batches,
+                variant_format,
+            ),
+        )
     }
 }
 

@@ -96,8 +96,7 @@ impl DecimalStagePlan {
             if !matches!(
                 spec.func,
                 goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum | AggFunc::Avg)
-            )
-                || !matches!(spec.input_type, DataType::Decimal(1..=38, _))
+            ) || !matches!(spec.input_type, DataType::Decimal(1..=38, _))
             {
                 return None;
             }

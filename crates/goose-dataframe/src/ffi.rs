@@ -498,12 +498,14 @@ fn export_session_arrow_stream(
     error_slot: Weak<SessionErrorSlot>,
 ) -> ArrowArrayStream {
     let schema = query_stream.schema().clone();
-    goose_io::arrow_ffi::export_arrow_stream_from_iter(
+    let variant_format = query_stream.variant_wire_format();
+    goose_io::arrow_ffi::export_arrow_stream_from_iter_with_options(
         schema,
         SessionExportIter {
             inner: query_stream,
             error_slot,
         },
+        variant_format,
     )
 }
 

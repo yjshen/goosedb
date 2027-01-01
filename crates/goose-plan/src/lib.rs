@@ -65,6 +65,7 @@ pub use wire::PlanRowFrameBound;
 pub use wire::PlanSortExpr;
 pub use wire::PlanType;
 pub use wire::PlanUnaryOp;
+pub use wire::PlanVariantWireFormat;
 pub use wire::PlanWindowExpr;
 pub use wire::PlanWindowFrame;
 pub use wire::ProjectItem;

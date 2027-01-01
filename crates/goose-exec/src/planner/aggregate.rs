@@ -209,11 +209,12 @@ impl PhysicalPlanner<'_> {
         .map_err(ExecError::from)?;
         let logical_group_exprs = group_exprs;
         // Expand evaluates keys in each branch, and hash aggregation shares equal
-        // filter masks. Give volatile keys and filters their own input columns.
+        // filter masks. Give volatile and external keys/filters their own input columns.
         let volatile =
             |expr: &Expr| !expr.is_deterministic_scalar() && !contains_sample_priority(expr);
-        let volatile_filter = |agg: &Expr| match agg {
-            Expr::Aggregate { filter, .. } => filter.as_deref().is_some_and(volatile),
+        let project_key_or_filter = |expr: &Expr| volatile(expr) || expr.contains_external();
+        let projected_filter = |agg: &Expr| match agg {
+            Expr::Aggregate { filter, .. } => filter.as_deref().is_some_and(project_key_or_filter),
             _ => false,
         };
         let project_arg = |e: &Expr| e.contains_external();
@@ -223,20 +224,25 @@ impl PhysicalPlanner<'_> {
         });
         let (mut groups, mut aggregates);
         let (group_exprs, aggr_exprs) = if external_args
-            || group_exprs.iter().any(volatile)
-            || aggr_exprs.iter().any(volatile_filter)
+            || group_exprs.iter().any(project_key_or_filter)
+            || aggr_exprs.iter().any(projected_filter)
         {
             groups = group_exprs.to_vec();
             aggregates = aggr_exprs.to_vec();
             // A CASE in the argument projection must read the already computed
-            // volatile filter, never a sibling expression or a second evaluation.
+            // filter column, never a sibling expression or a second evaluation.
             let filters = aggregates.iter_mut().filter_map(|agg| match agg {
-                Expr::Aggregate { filter, .. } => filter.as_deref_mut().filter(|e| volatile(e)),
+                Expr::Aggregate { filter, .. } => {
+                    filter.as_deref_mut().filter(|e| project_key_or_filter(e))
+                }
                 _ => None,
             });
             inp = project_aggregate_inputs(
                 inp,
-                groups.iter_mut().filter(|e| volatile(e)).chain(filters),
+                groups
+                    .iter_mut()
+                    .filter(|e| project_key_or_filter(e))
+                    .chain(filters),
             )?;
             if external_args {
                 let mut arguments = Vec::new();

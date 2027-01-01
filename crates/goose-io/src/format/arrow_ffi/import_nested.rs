@@ -22,11 +22,85 @@ use goose_vector::FlatVector;
 use goose_vector::VariantVectorBuilder;
 
 use crate::IoError;
+use crate::arrow_ffi::import::ScratchBudget;
+use crate::arrow_ffi::import::budget_exceeded;
+use crate::arrow_ffi::import::estimate_nested_child;
 use crate::arrow_ffi::import::import_arrow_column;
+use crate::arrow_ffi::import::reserved_effective_validity;
+use crate::arrow_ffi::import_bytes::vec_geometric_cap;
 use crate::arrow_ffi::import_schema::ImportedColKind;
 use crate::arrow_ffi::import_schema::column_kind;
 use crate::arrow_ffi::raw::ArrowArrayView;
 use crate::arrow_ffi::raw::ArrowSchemaView;
+
+/// Compact per-row encoded Variant payload sizes returned bottom-up so nested `Dictionary`
+/// columns compute exact `sum(count[code] * payload[code])` in a single O(nodes) pass without
+/// heap allocations for uniform, fixed-nullable, or all-null leaf columns.
+#[derive(Debug, Clone)]
+pub(crate) enum RowPayloads {
+    Zero,
+    Uniform(usize),
+    FixedNullable {
+        per_row: usize,
+        valid: Bitmap,
+        scratch_bytes: usize,
+    },
+    PerRow(Vec<usize>),
+}
+
+impl RowPayloads {
+    #[inline]
+    pub(crate) fn get(&self, idx: usize) -> usize {
+        match self {
+            Self::Zero => 0,
+            Self::Uniform(v) => *v,
+            Self::FixedNullable { per_row, valid, .. } => {
+                if valid.is_set(idx) {
+                    *per_row
+                } else {
+                    0
+                }
+            }
+            Self::PerRow(v) => v[idx],
+        }
+    }
+
+    pub(crate) fn scratch_bytes(&self) -> usize {
+        match self {
+            Self::PerRow(v) => v.len().saturating_mul(size_of::<usize>()),
+            Self::FixedNullable { scratch_bytes, .. } => *scratch_bytes,
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn sum(&self, len: usize) -> exn::Result<usize, IoError> {
+        let overflow = || IoError::overflow("Nested Arrow column exceeds memory capacity");
+        match self {
+            Self::Zero => Ok(0),
+            Self::Uniform(v) => Ok(len.checked_mul(*v).ok_or_else(overflow)?),
+            Self::FixedNullable { per_row, valid, .. } => Ok(valid
+                .count_ones()
+                .checked_mul(*per_row)
+                .ok_or_else(overflow)?),
+            Self::PerRow(v) => {
+                let mut total = 0usize;
+                for &x in v {
+                    total = total.checked_add(x).ok_or_else(overflow)?;
+                }
+                Ok(total)
+            }
+        }
+    }
+}
+
+/// Separates per-row encoded Variant payloads from retained output and transient peak bytes so
+/// deeply nested layouts and nested dictionaries stay exact and O(nodes) in a single pass.
+#[derive(Debug, Clone)]
+pub(crate) struct NestedEstimate {
+    pub(crate) row_payloads: RowPayloads,
+    pub(crate) retained_bytes: usize,
+    pub(crate) peak_bytes: usize,
+}
 
 #[derive(Debug, Clone)]
 pub(crate) enum Layout {
@@ -108,6 +182,309 @@ impl Layout {
             child: Box::new(item),
             offsets,
         }))
+    }
+
+    /// Recursively estimates the peak materialized bytes before allocating any buffers.
+    pub(crate) fn estimate_bytes(
+        &self,
+        array: ArrowArrayView<'_>,
+        parent_valid: Option<&Bitmap>,
+        scratch: &mut ScratchBudget,
+    ) -> exn::Result<usize, IoError> {
+        let est = self.estimate_nested(array, parent_valid, scratch)?;
+        let released = est.row_payloads.scratch_bytes();
+        drop(est.row_payloads);
+        scratch.release(released);
+        Ok(est.peak_bytes)
+    }
+
+    pub(crate) fn estimate_nested(
+        &self,
+        array: ArrowArrayView<'_>,
+        parent_valid: Option<&Bitmap>,
+        scratch: &mut ScratchBudget,
+    ) -> exn::Result<NestedEstimate, IoError> {
+        let limit = scratch.limit();
+        let len = array.len();
+        let own_desc =
+            goose_vector::MutableBuffer::<goose_vector::VariantSlice>::allocation_bytes_for_capacity(
+                len,
+            );
+        let own_nulls =
+            goose_vector::MutableBuffer::<u64>::allocation_bytes_for_capacity(len.div_ceil(64));
+        // `VariantVectorBuilder::with_capacity(len)` allocates descriptors, nulls bitmap, and
+        // `16 * len` initial arena bytes BEFORE recursing into child column imports.
+        let own_init_arena = len.saturating_mul(16);
+        let overflow = || IoError::overflow("Nested Arrow column exceeds memory capacity");
+        let own_live_builder = own_desc
+            .checked_add(own_nulls)
+            .and_then(|n| n.checked_add(own_init_arena))
+            .ok_or_else(overflow)?;
+        if own_live_builder > limit {
+            return Err(budget_exceeded(own_live_builder, limit));
+        }
+
+        let (effective, eff_bytes) = reserved_effective_validity(array, parent_valid, scratch)?;
+        let all_null = effective
+            .as_ref()
+            .is_some_and(|b| (0..len).all(|i| !b.is_set(i)));
+
+        let (row_payloads, children_retained, import_peak) = match self {
+            Self::Struct(fields) => {
+                let children = array.children();
+                if children.len() != fields.len() {
+                    exn::bail!(IoError::data_corruption("Invalid Arrow nested child count"));
+                }
+                let mut rows: Vec<usize> = if len == 0 || all_null {
+                    Vec::new()
+                } else {
+                    scratch.try_reserve(len.saturating_mul(size_of::<usize>()))?;
+                    (0..len)
+                        .map(|i| {
+                            if effective.as_ref().is_some_and(|b| !b.is_set(i)) {
+                                0
+                            } else {
+                                24
+                            }
+                        })
+                        .collect()
+                };
+                let mut prev_retained = 0usize;
+                let mut max_peak = own_live_builder;
+                for (child, (name, kind)) in children.zip(fields) {
+                    let sliced = child?.slice(array.offset(), len)?;
+                    let est =
+                        estimate_nested_child(sliced, kind, effective.as_ref(), false, scratch)?;
+                    let step_peak = own_live_builder
+                        .checked_add(prev_retained)
+                        .and_then(|n| n.checked_add(est.peak_bytes))
+                        .ok_or_else(overflow)?;
+                    if step_peak > limit {
+                        return Err(budget_exceeded(step_peak, limit));
+                    }
+                    max_peak = max_peak.max(step_peak);
+                    prev_retained = prev_retained
+                        .checked_add(est.retained_bytes)
+                        .ok_or_else(overflow)?;
+                    if !rows.is_empty() {
+                        // Each Variant::Object field writes 4-byte key length prefix + key bytes
+                        // + 16 bytes for key/value Entry pair.
+                        let key_overhead = name.len().saturating_add(20);
+                        for (i, slot) in rows.iter_mut().enumerate() {
+                            if effective.as_ref().is_some_and(|b| !b.is_set(i)) {
+                                continue;
+                            }
+                            *slot = slot
+                                .checked_add(key_overhead)
+                                .and_then(|n| n.checked_add(est.row_payloads.get(i)))
+                                .ok_or_else(overflow)?;
+                        }
+                    }
+                    let child_scratch = est.row_payloads.scratch_bytes();
+                    drop(est);
+                    scratch.release(child_scratch);
+                }
+                let payloads = if rows.is_empty() {
+                    RowPayloads::Zero
+                } else {
+                    RowPayloads::PerRow(rows)
+                };
+                (payloads, prev_retained, max_peak)
+            }
+            Self::List {
+                child: kind,
+                offsets,
+            } => {
+                let items = array.nested_child(0, 1)?;
+                let bounds_bytes = len.saturating_add(1).saturating_mul(size_of::<usize>());
+                let off_copy = if len == 0 {
+                    0
+                } else {
+                    match offsets {
+                        Offsets::I32 => array.unaligned_copy_bytes::<i32>(len.saturating_add(1))?,
+                        Offsets::I64 => array.unaligned_copy_bytes::<i64>(len.saturating_add(1))?,
+                        Offsets::Fixed(_) => 0,
+                    }
+                };
+                scratch.try_reserve(off_copy.saturating_add(bounds_bytes))?;
+                let bounds = offsets.bounds(array, items.len())?;
+                scratch.release(off_copy);
+                let item_len = bounds[len] - bounds[0];
+                let sliced = items.slice(bounds[0], item_len)?;
+                let valid_bytes = if effective.is_some() && item_len > 0 {
+                    goose_vector::MutableBuffer::<u64>::allocation_bytes_for_capacity(
+                        item_len.div_ceil(64),
+                    )
+                } else {
+                    0
+                };
+                scratch.try_reserve(valid_bytes)?;
+                let valid = child_visibility(&bounds, effective.as_ref());
+                let est = estimate_nested_child(sliced, kind, valid.as_ref(), false, scratch)?;
+                let import_peak = own_live_builder
+                    .checked_add(est.peak_bytes)
+                    .ok_or_else(overflow)?;
+                if import_peak > limit {
+                    return Err(budget_exceeded(import_peak, limit));
+                }
+                let payloads = if len == 0 || all_null {
+                    RowPayloads::Zero
+                } else {
+                    scratch.try_reserve(len.saturating_mul(size_of::<usize>()))?;
+                    let mut rows = Vec::with_capacity(len);
+                    for (i, r) in bounds.windows(2).enumerate() {
+                        if effective.as_ref().is_some_and(|b| !b.is_set(i)) {
+                            rows.push(0);
+                            continue;
+                        }
+                        let mut row_bytes = 16usize;
+                        for j in r[0]..r[1] {
+                            let child_idx = j - bounds[0];
+                            row_bytes = row_bytes
+                                .checked_add(8)
+                                .and_then(|n| n.checked_add(est.row_payloads.get(child_idx)))
+                                .ok_or_else(overflow)?;
+                        }
+                        rows.push(row_bytes);
+                    }
+                    RowPayloads::PerRow(rows)
+                };
+                let child_scratch = est.row_payloads.scratch_bytes();
+                let child_retained = est.retained_bytes;
+                // Drop `est` BEFORE `valid` so any `FixedNullable` clone of `valid` drops before
+                // releasing `valid_bytes`.
+                drop(est);
+                drop(valid);
+                drop(bounds);
+                scratch.release(
+                    child_scratch
+                        .saturating_add(valid_bytes)
+                        .saturating_add(bounds_bytes),
+                );
+                (payloads, child_retained, import_peak)
+            }
+            Self::Map { key, value } => {
+                let entries = array.nested_child(0, 1)?;
+                let bounds_bytes = len.saturating_add(1).saturating_mul(size_of::<usize>());
+                let off_copy = if len == 0 {
+                    0
+                } else {
+                    array.unaligned_copy_bytes::<i32>(len.saturating_add(1))?
+                };
+                scratch.try_reserve(off_copy.saturating_add(bounds_bytes))?;
+                let bounds = Offsets::I32.bounds(array, entries.len())?;
+                scratch.release(off_copy);
+                let items = bounds[len] - bounds[0];
+                let entries = entries.slice(bounds[0], items)?;
+                let start = entries.offset();
+                let valid_bytes = if effective.is_some() && items > 0 {
+                    goose_vector::MutableBuffer::<u64>::allocation_bytes_for_capacity(
+                        items.div_ceil(64),
+                    )
+                } else {
+                    0
+                };
+                scratch.try_reserve(valid_bytes)?;
+                let valid = child_visibility(&bounds, effective.as_ref());
+                let key_est = estimate_nested_child(
+                    entries.nested_child(0, 2)?.slice(start, items)?,
+                    key,
+                    valid.as_ref(),
+                    true,
+                    scratch,
+                )?;
+                let key_peak = own_live_builder
+                    .checked_add(key_est.peak_bytes)
+                    .ok_or_else(overflow)?;
+                if key_peak > limit {
+                    return Err(budget_exceeded(key_peak, limit));
+                }
+                let val_est = estimate_nested_child(
+                    entries.nested_child(1, 2)?.slice(start, items)?,
+                    value,
+                    valid.as_ref(),
+                    false,
+                    scratch,
+                )?;
+                let val_peak = own_live_builder
+                    .checked_add(key_est.retained_bytes)
+                    .and_then(|n| n.checked_add(val_est.peak_bytes))
+                    .ok_or_else(overflow)?;
+                let import_peak = key_peak.max(val_peak);
+                if import_peak > limit {
+                    return Err(budget_exceeded(import_peak, limit));
+                }
+                let both_retained = key_est
+                    .retained_bytes
+                    .checked_add(val_est.retained_bytes)
+                    .ok_or_else(overflow)?;
+                let payloads = if len == 0 || all_null {
+                    RowPayloads::Zero
+                } else {
+                    scratch.try_reserve(len.saturating_mul(size_of::<usize>()))?;
+                    let mut rows = Vec::with_capacity(len);
+                    for (i, r) in bounds.windows(2).enumerate() {
+                        if effective.as_ref().is_some_and(|b| !b.is_set(i)) {
+                            rows.push(0);
+                            continue;
+                        }
+                        let mut row_bytes = 24usize;
+                        for j in r[0]..r[1] {
+                            let idx = j - bounds[0];
+                            row_bytes = row_bytes
+                                .checked_add(16)
+                                .and_then(|n| n.checked_add(key_est.row_payloads.get(idx)))
+                                .and_then(|n| n.checked_add(val_est.row_payloads.get(idx)))
+                                .ok_or_else(overflow)?;
+                        }
+                        rows.push(row_bytes);
+                    }
+                    RowPayloads::PerRow(rows)
+                };
+                let kv_scratch = key_est
+                    .row_payloads
+                    .scratch_bytes()
+                    .saturating_add(val_est.row_payloads.scratch_bytes());
+                // Drop `key_est`/`val_est` BEFORE `valid` so any `FixedNullable` clone of `valid`
+                // drops before releasing `valid_bytes`.
+                drop(key_est);
+                drop(val_est);
+                drop(valid);
+                drop(bounds);
+                scratch.release(
+                    kv_scratch
+                        .saturating_add(valid_bytes)
+                        .saturating_add(bounds_bytes),
+                );
+                (payloads, both_retained, import_peak)
+            }
+        };
+        drop(effective);
+        scratch.release(eff_bytes);
+
+        let encoded_payload = row_payloads.sum(len)?;
+        let own_arena_aligned =
+            goose_vector::MutableBuffer::<u8>::allocation_bytes_for_capacity(encoded_payload);
+        let retained_bytes = own_desc
+            .checked_add(own_nulls)
+            .and_then(|n| n.checked_add(own_arena_aligned))
+            .ok_or_else(overflow)?;
+        let builder_arena = vec_geometric_cap(own_init_arena, encoded_payload)?;
+        let own_peak = retained_bytes
+            .checked_add(builder_arena)
+            .ok_or_else(overflow)?;
+        let build_peak = children_retained
+            .checked_add(own_peak)
+            .ok_or_else(overflow)?;
+        let peak_bytes = import_peak.max(build_peak);
+        if peak_bytes > limit {
+            return Err(budget_exceeded(peak_bytes, limit));
+        }
+        Ok(NestedEstimate {
+            row_payloads,
+            retained_bytes,
+            peak_bytes,
+        })
     }
 
     pub(crate) fn import(
@@ -282,7 +659,7 @@ impl Offsets {
                 }
             }
         }
-        let mut bounds = Vec::new();
+        let mut bounds = Vec::with_capacity(array.len().saturating_add(1));
         let mut push = |n: Option<usize>| -> exn::Result<(), IoError> {
             let n = n
                 .filter(|&n| n <= child_len && bounds.last().is_none_or(|last| *last <= n))

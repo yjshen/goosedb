@@ -464,9 +464,10 @@ impl JobManager {
         let preflight = budget.with_stage_limit(scan_limit);
         let publication = Arc::new(Mutex::new(()));
         let output = if streaming {
-            ActiveOutput::Stream(Arc::new(live::LiveArrow::new(
+            ActiveOutput::Stream(Arc::new(live::LiveArrow::new_with_variant_format(
                 self.global_context(),
                 flag.clone(),
+                job.effective_variant_wire_format(),
             )))
         } else {
             ActiveOutput::Buffered

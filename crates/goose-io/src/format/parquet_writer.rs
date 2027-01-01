@@ -417,6 +417,13 @@ impl StreamingParquetWriter {
         .map(Self)
     }
 
+    pub fn with_variant_wire_format(
+        self,
+        variant_format: crate::arrow_batch::VariantWireFormat,
+    ) -> exn::Result<Self, IoError> {
+        self.0.with_variant_wire_format(variant_format).map(Self)
+    }
+
     pub fn transform_arrow_schema(
         &mut self,
         transform: impl FnOnce(

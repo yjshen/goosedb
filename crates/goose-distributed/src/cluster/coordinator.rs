@@ -1315,11 +1315,13 @@ impl Coordinator {
                             code,
                             message,
                             report,
-                        }) => Err(DistributedError {
-                            code,
-                            message,
-                            report,
-                        }),
+                        }) => {
+                            let mut err = DistributedError::new(code, message);
+                            if let Some(report) = report {
+                                err = err.with_report(*report);
+                            }
+                            Err(err)
+                        }
                         Ok(_) => Err(DistributedError::transport(
                             "Unexpected shuffle coalescing response",
                         )),

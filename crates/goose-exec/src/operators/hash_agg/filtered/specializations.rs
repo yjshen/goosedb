@@ -54,8 +54,7 @@ pub fn decimal_pairs(specs: &[AggSpec]) -> Vec<(usize, usize)> {
         if !matches!(
             spec.func,
             goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum | AggFunc::Avg)
-        )
-            || !spec.input_type.is_narrow_decimal()
+        ) || !spec.input_type.is_narrow_decimal()
             || spec.distinct
             || spec.filter_expr.is_some()
             || !spec.order_by.is_empty()

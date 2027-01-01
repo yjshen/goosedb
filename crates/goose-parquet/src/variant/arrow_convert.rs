@@ -469,6 +469,59 @@ fn arrow_array_to_variant_selected(
     layout: Option<&Layout>,
 ) -> exn::Result<Vector, IoError> {
     let len = arr.len();
+    if matches!(uuid, Some(LogicalLayout::VariantBin)) {
+        let mut out = VariantVectorBuilder::with_capacity(len);
+        let push_raw = |out: &mut VariantVectorBuilder, bytes: &[u8]| -> exn::Result<(), IoError> {
+            let vref = goose_ir::variant::VariantRef::from_bytes(bytes).map_err(|e| {
+                IoError::data_corruption(format!(
+                    "Invalid goose.variant_bin payload in Parquet: {e}"
+                ))
+            })?;
+            vref.validate_deep().map_err(|e| {
+                IoError::data_corruption(format!(
+                    "Invalid goose.variant_bin payload in Parquet: {e}"
+                ))
+            })?;
+            out.try_append_variant_bytes(bytes)
+                .map_err(crate::from_vector)
+        };
+        match arr.data_type() {
+            ArrowDataType::Binary => {
+                let a = arr.as_binary::<i32>();
+                for row in 0..len {
+                    if a.is_null(row) {
+                        out.append_null();
+                    } else {
+                        push_raw(&mut out, a.value(row))?;
+                    }
+                }
+            }
+            ArrowDataType::LargeBinary => {
+                let a = arr.as_binary::<i64>();
+                for row in 0..len {
+                    if a.is_null(row) {
+                        out.append_null();
+                    } else {
+                        push_raw(&mut out, a.value(row))?;
+                    }
+                }
+            }
+            ArrowDataType::BinaryView => {
+                let a = arr.as_binary_view();
+                for row in 0..len {
+                    if a.is_null(row) {
+                        out.append_null();
+                    } else {
+                        push_raw(&mut out, a.value(row))?;
+                    }
+                }
+            }
+            other => exn::bail!(IoError::data_corruption(format!(
+                "goose.variant_bin requires Binary, LargeBinary, or BinaryView array, got {other}"
+            ))),
+        }
+        return Ok(Vector::Flat(out.finish()));
+    }
     let mut out = VariantVectorBuilder::with_capacity(len);
     let mut vb = VariantBuilder::new();
     for row in 0..len {
@@ -546,6 +599,7 @@ fn arrow_timestamp_micros(arr: &dyn Array, row: usize) -> exn::Result<i64, IoErr
 pub(crate) enum LogicalLayout {
     Uuid,
     Json,
+    VariantBin,
     VariantMetadata,
     Variant(Vec<Option<LogicalLayout>>),
     Struct(Vec<Option<LogicalLayout>>),

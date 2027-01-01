@@ -490,6 +490,40 @@ impl AdaptiveParquetWriter {
         self
     }
 
+    /// Configures `DataType::Variant` columns to encode using lossless `goose.variant_bin`
+    /// binary storage (`ARROW:extension:name = "goose.variant_bin"`, `{"version":1}`).
+    pub fn with_variant_wire_format(
+        mut self,
+        variant_format: crate::arrow_batch::VariantWireFormat,
+    ) -> exn::Result<Self, IoError> {
+        if variant_format != crate::arrow_batch::VariantWireFormat::Binary {
+            return Ok(self);
+        }
+        let logical = self.schema.clone();
+        self.transform_arrow_schema(|_, arrow_schema| {
+            let mut fields = Vec::with_capacity(arrow_schema.fields.len());
+            for (field, logical_field) in arrow_schema.fields.iter().zip(&logical.fields) {
+                if logical_field.data_type == DataType::Variant {
+                    let mut replacement = crate::arrow_batch::arrow_field_with_format(
+                        logical_field,
+                        crate::arrow_batch::VariantWireFormat::Binary,
+                    );
+                    if let Some(id) = field.metadata().get("PARQUET:field_id") {
+                        replacement
+                            .metadata_mut()
+                            .insert("PARQUET:field_id".to_owned(), id.clone());
+                    }
+                    fields.push(Arc::new(replacement));
+                } else {
+                    fields.push(Arc::clone(field));
+                }
+            }
+            *arrow_schema = ArrowSchema::new_with_metadata(fields, arrow_schema.metadata.clone());
+            Ok(())
+        })?;
+        Ok(self)
+    }
+
     /// Atomically reserve a new shard when the first row group is flushed.
     pub fn require_new_file(mut self) -> Self {
         if let WriterState::Buffering {
@@ -817,9 +851,14 @@ impl AdaptiveParquetWriter {
         target: AdaptiveTarget,
         props: WriterProperties,
     ) -> exn::Result<ActiveAdaptiveArrowWriter, IoError> {
+        let has_variant_bin = self.arrow_schema.fields.iter().any(|f| {
+            f.metadata()
+                .get(crate::arrow_ffi::ARROW_EXTENSION_NAME_KEY)
+                .is_some_and(|v| v == crate::arrow_ffi::VARIANT_BIN_EXTENSION_NAME)
+        });
         let mut options = ArrowWriterOptions::new()
             .with_properties(props)
-            .with_skip_arrow_metadata(true);
+            .with_skip_arrow_metadata(!has_variant_bin);
         if let Some(schema) = annotated_schema(&self.arrow_schema)? {
             options = options.with_parquet_schema(schema);
         }

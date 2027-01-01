@@ -76,6 +76,17 @@ pub struct PlanCteDef {
     pub materialized: bool,
 }
 
+/// Opt-in wire encoding for `DataType::Variant` columns in Arrow IPC / Arrow C Stream outputs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanVariantWireFormat {
+    /// UTF-8 JSON text (`ARROW:extension:name = "goose.variant_json"`). Default.
+    #[default]
+    Json,
+    /// Lossless Goose Variant binary (`ARROW:extension:name = "goose.variant_bin"`).
+    Binary,
+}
+
 /// Optional plan-level execution hints.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -88,6 +99,8 @@ pub struct PlanOptions {
     pub statement_timestamp_micros: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_timezone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant_wire_format: Option<PlanVariantWireFormat>,
 }
 
 /// Top-level versioned logical plan payload exchanged over embedded and HTTP boundaries.
@@ -424,7 +437,9 @@ impl TryFrom<PlanFloat32Wire> for PlanFloat32 {
                     return Err("PlanFloat32::Finite must contain a finite number");
                 }
                 if v == 0.0 && v.is_sign_negative() {
-                    return Err("PlanFloat32::Finite(-0.0) is non-canonical; use kind \"neg_zero\"");
+                    return Err(
+                        "PlanFloat32::Finite(-0.0) is non-canonical; use kind \"neg_zero\"",
+                    );
                 }
                 Ok(Self::Finite(v))
             }
@@ -511,7 +526,9 @@ impl TryFrom<PlanFloat64Wire> for PlanFloat64 {
                     return Err("PlanFloat64::Finite must contain a finite number");
                 }
                 if v == 0.0 && v.is_sign_negative() {
-                    return Err("PlanFloat64::Finite(-0.0) is non-canonical; use kind \"neg_zero\"");
+                    return Err(
+                        "PlanFloat64::Finite(-0.0) is non-canonical; use kind \"neg_zero\"",
+                    );
                 }
                 Ok(Self::Finite(v))
             }

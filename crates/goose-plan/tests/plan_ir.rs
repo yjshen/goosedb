@@ -1030,10 +1030,19 @@ fn aggregate_json_round_trip_rebind_and_rejections() {
             alias: "bad".into(),
         };
     }
-    assert_eq!(
-        bind_plan(&distinct_udaf, &mut ctx).unwrap_err().code,
-        ErrorCode::NotSupported
-    );
+    let bound_distinct_udaf = bind_plan(&distinct_udaf, &mut ctx).unwrap();
+    assert!(matches!(
+        &bound_distinct_udaf,
+        LogicalPlan::Aggregate { aggr_exprs, .. }
+            if matches!(
+                &aggr_exprs[1],
+                Expr::Aggregate {
+                    func: AggregateFunctionRef::External(_),
+                    distinct: true,
+                    ..
+                }
+            )
+    ));
 
     let mut unknown_builtin = global;
     if let PlanNode::Aggregate { aggr_exprs, .. } = &mut unknown_builtin.nodes[1] {
@@ -1479,6 +1488,7 @@ fn binds_row_number_variant_literal_statement_clock_and_distinct_aggs() {
         options: PlanOptions {
             statement_timestamp_micros: Some(ts_micros),
             session_timezone: tz.map(str::to_owned),
+            variant_wire_format: None,
         },
     };
     let utc_plan = bind_plan(&clock_env(Some("UTC")), &mut ctx).unwrap();
@@ -1495,8 +1505,14 @@ fn binds_row_number_variant_literal_statement_clock_and_distinct_aggs() {
     else {
         panic!("expected Project");
     };
-    assert_eq!(utc_exprs[0], goose_ir::Expr::Literal(ScalarValue::TimestampMicros(ts_micros)));
-    assert_eq!(la_exprs[0], goose_ir::Expr::Literal(ScalarValue::TimestampMicros(ts_micros)));
+    assert_eq!(
+        utc_exprs[0],
+        goose_ir::Expr::Literal(ScalarValue::TimestampMicros(ts_micros))
+    );
+    assert_eq!(
+        la_exprs[0],
+        goose_ir::Expr::Literal(ScalarValue::TimestampMicros(ts_micros))
+    );
     let goose_ir::Expr::Literal(ScalarValue::Date32(utc_day)) = utc_exprs[1] else {
         panic!("expected Date32 literal");
     };
@@ -2893,7 +2909,10 @@ fn cte_exponential_schema_width_and_total_bound_fields_budgets() {
     let body_id = NodeId(nodes.len() as u32);
     nodes.push(PlanNode::CteRef { id: PlanCteId(20) });
     let root_id = NodeId(nodes.len() as u32);
-    nodes.push(PlanNode::WithCtes { ctes, body: body_id });
+    nodes.push(PlanNode::WithCtes {
+        ctes,
+        body: body_id,
+    });
 
     let env = PlanEnvelope {
         protocol_version: PLAN_PROTOCOL_VERSION,
@@ -3385,4 +3404,118 @@ fn window_external_restrictions_and_error_expr_diagnostics() {
     assert_eq!(err.code, ErrorCode::InvalidRequest);
     assert_eq!(err.node, Some(NodeId(1)));
     assert_eq!(err.expr, Some(ExprId(1)));
+}
+
+#[test]
+fn external_aggregate_distinct_binds_and_variant_wire_format_options_round_trip() {
+    use goose_plan::PlanVariantWireFormat;
+
+    // 1. PlanOptions.variant_wire_format defaults to None when omitted and parses "binary"/"json".
+    let omitted: PlanOptions = serde_json::from_str("{}").unwrap();
+    assert_eq!(omitted.variant_wire_format, None);
+    let bin: PlanOptions = serde_json::from_str(r#"{"variant_wire_format":"binary"}"#).unwrap();
+    assert_eq!(bin.variant_wire_format, Some(PlanVariantWireFormat::Binary));
+    let json_opt: PlanOptions = serde_json::from_str(r#"{"variant_wire_format":"json"}"#).unwrap();
+    assert_eq!(
+        json_opt.variant_wire_format,
+        Some(PlanVariantWireFormat::Json)
+    );
+    assert!(serde_json::from_str::<PlanOptions>(r#"{"variant_wire_format":"unknown"}"#).is_err());
+
+    // 2. PlanAggExpr::External { distinct: true } binds to Expr::Aggregate { distinct: true }.
+    struct BindExtSum;
+    impl AggregateUdf for BindExtSum {
+        fn id(&self) -> FunctionId {
+            FunctionId::new("spark", "BIND_EXT_SUM", 1)
+        }
+        fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+            Ok(ResolvedSignature {
+                argument_types: req.argument_types.to_vec(),
+            })
+        }
+        fn bind(&self, _: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+            Ok(vec![])
+        }
+        fn restore(
+            &self,
+            _: &[DataType],
+            _: &[u8],
+        ) -> Result<(AggregateFacts, Arc<dyn BoundAggregate>), UdfError> {
+            struct EmptyBound;
+            impl BoundAggregate for EmptyBound {
+                fn create_accumulator(&self) -> Box<dyn GroupsAccumulator> {
+                    unimplemented!()
+                }
+            }
+            Ok((
+                AggregateFacts {
+                    return_type: DataType::Int64,
+                    nullable: true,
+                    state_fields: vec![StateField {
+                        name: "sum".into(),
+                        data_type: DataType::Int64,
+                        nullable: true,
+                    }],
+                    bytes_per_group: 16,
+                },
+                Arc::new(EmptyBound),
+            ))
+        }
+    }
+    let mut b = UdfRegistry::builder();
+    b.register_aggregate(Arc::new(BindExtSum)).unwrap();
+    let mut ctx = MockBindCtx {
+        registry: b.build(),
+        ..Default::default()
+    };
+    let env = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(1),
+        nodes: vec![
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "x".into(),
+                    data_type: PlanType::Int64,
+                    nullable: true,
+                }],
+                rows: vec![vec![PlanLiteral::Int64(1)], vec![PlanLiteral::Int64(1)]],
+            },
+            PlanNode::Aggregate {
+                input: NodeId(0),
+                group_exprs: vec![],
+                aggr_exprs: vec![PlanAggExpr::External {
+                    func: PlanExternalFunc {
+                        namespace: "spark".into(),
+                        name: "BIND_EXT_SUM".into(),
+                        version: 1,
+                        payload: vec![],
+                    },
+                    args: vec![ExprId(0)],
+                    distinct: true,
+                    filter: None,
+                    alias: "dsum".into(),
+                }],
+                grouping_sets: vec![],
+                default_groups: vec![],
+            },
+        ],
+        exprs: vec![ExprNode::Column { index: 0 }],
+        scans: vec![],
+        options: PlanOptions {
+            variant_wire_format: Some(PlanVariantWireFormat::Binary),
+            ..PlanOptions::default()
+        },
+    };
+    let bound = bind_plan(&env, &mut ctx).unwrap();
+    let LogicalPlan::Aggregate { aggr_exprs, .. } = &bound else {
+        panic!("expected LogicalPlan::Aggregate");
+    };
+    assert!(matches!(
+        &aggr_exprs[0],
+        Expr::Aggregate {
+            func: AggregateFunctionRef::External(_),
+            distinct: true,
+            ..
+        }
+    ));
 }

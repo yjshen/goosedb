@@ -147,8 +147,20 @@ impl<T: std::hash::Hash + Eq> SeenSet<T> {
         self.entries.contains(entry)
     }
 
-    fn iter(&self) -> impl Iterator<Item = &T> {
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.entries.capacity()
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
         self.entries.iter()
+    }
+
+    pub(crate) fn into_iter(self) -> impl Iterator<Item = T> {
+        self.entries.into_iter()
     }
 
     /// Table capacity at `slot` bytes per entry plus the entries' heap bytes.
@@ -169,7 +181,7 @@ impl SeenSet<ScalarValue> {
 }
 
 impl SeenSet<Box<[ScalarValue]>> {
-    fn insert_row(&mut self, row: Box<[ScalarValue]>) -> bool {
+    pub(crate) fn insert_row(&mut self, row: Box<[ScalarValue]>) -> bool {
         let heap = row.iter().fold(0usize, |acc, v| {
             acc.saturating_add(std::mem::size_of::<ScalarValue>())
                 .saturating_add(scalar_heap_bytes(v))

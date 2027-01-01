@@ -543,92 +543,88 @@ impl PhysicalSearchEngine<'_, '_> {
         );
         let workers = self.workers;
 
-        let (mut child_plan, mut child_del, mut child_cost, can_try_ordered) =
-            if !needs_preproject
-                && let Some((rollup_planned, rollup_cost)) =
-                    self.planner.try_plan_window_rollup_input(
-                        input,
-                        window_exprs,
-                        partition_limit,
-                        self,
-                        SearchCtx {
-                            workers,
-                            scope,
-                            cte_env,
-                            preferred: HashPreference::default(),
-                        },
-                    )?
-            {
-                let del = derive_delivered(&rollup_planned, self.workers, &cte_map, None);
-                (rollup_planned, del, rollup_cost, false)
-            } else if !has_preprojected_partition
-                && self.workers > 1
-                && let Some(limit_k) = partition_limit.filter(|&k| k > 0)
-                && goose_ir::WindowExpr::prefix_function(window_exprs).is_some()
-            {
-                // Keep unpartitioned inputs unexchanged so `push_local_window_prefix` can place
-                // `WindowExec (Partial)` before the shuffle. Price the soft preference benefit
-                // using the post-partial-window top-K row estimate so upstream broadcast joins
-                // never trade a tiny broadcast + tiny partial-window shuffle for a full-table
-                // repartition.
-                let est = self.demanded_size(input, scope);
-                let est_parts: f64 = if first.partition_by.is_empty() {
-                    1.0
-                } else {
-                    let mut prod = 1.0f64;
-                    let mut known = true;
-                    for e in &first.partition_by {
-                        if let Some(ndv) = self.sizes.ndv(input, e) {
-                            prod = (prod * (ndv.max(1) as f64)).min(est.est_rows.max(1.0));
-                        } else {
-                            known = false;
-                            break;
-                        }
-                    }
-                    if known {
-                        prod
-                    } else {
-                        est.est_rows.max(1.0).sqrt()
-                    }
-                };
-                let kept_rows = (est_parts * (limit_k as f64) * (self.workers as f64))
-                    .min(est.est_rows.max(1.0));
-                let partial_window_bytes =
-                    ((est.est_bytes as f64) * (kept_rows / est.est_rows.max(1.0))).ceil() as u64;
-                let winner = self.plan_soft_pref_winner(
-                    input,
+        let (mut child_plan, mut child_del, mut child_cost, can_try_ordered) = if !needs_preproject
+            && let Some((rollup_planned, rollup_cost)) = self.planner.try_plan_window_rollup_input(
+                input,
+                window_exprs,
+                partition_limit,
+                self,
+                SearchCtx {
+                    workers,
                     scope,
                     cte_env,
-                    HashPreference::capped(&first.partition_by, partial_window_bytes),
-                )?;
-                ((*winner.plan).clone(), winner.delivered, winner.cost, false)
+                    preferred: HashPreference::default(),
+                },
+            )? {
+            let del = derive_delivered(&rollup_planned, self.workers, &cte_map, None);
+            (rollup_planned, del, rollup_cost, false)
+        } else if !has_preprojected_partition
+            && self.workers > 1
+            && let Some(limit_k) = partition_limit.filter(|&k| k > 0)
+            && goose_ir::WindowExpr::prefix_function(window_exprs).is_some()
+        {
+            // Keep unpartitioned inputs unexchanged so `push_local_window_prefix` can place
+            // `WindowExec (Partial)` before the shuffle. Price the soft preference benefit
+            // using the post-partial-window top-K row estimate so upstream broadcast joins
+            // never trade a tiny broadcast + tiny partial-window shuffle for a full-table
+            // repartition.
+            let est = self.demanded_size(input, scope);
+            let est_parts: f64 = if first.partition_by.is_empty() {
+                1.0
             } else {
-                let part_req = if self.workers > 1 && !has_preprojected_partition {
-                    RequiredProps::grouped(&first.partition_by, &in_schema, self.workers)
-                } else if self.workers > 1 {
-                    RequiredProps::any(self.workers)
-                } else {
-                    RequiredProps::any(1)
+                let mut prod = 1.0f64;
+                let mut known = true;
+                for e in &first.partition_by {
+                    if let Some(ndv) = self.sizes.ndv(input, e) {
+                        prod = (prod * (ndv.max(1) as f64)).min(est.est_rows.max(1.0));
+                    } else {
+                        known = false;
+                        break;
+                    }
                 }
-                .with_local_only(req.local_only);
-                // Optimize child under partition preference; if child prefers natural + exchange,
-                // Stage 2 / Union coordination evaluates both inside `optimize`.
-                let Some(child) = self.optimize(input, scope, &part_req, cte_env, upper_bound)?
-                else {
-                    return Ok(None);
-                };
-                (
-                    (*child.plan).clone(),
-                    child.delivered,
-                    child.cost,
-                    !needs_preproject
-                        && !self.in_greedy_fallback
-                        && self.workers == 1
-                        && partition_limit.is_none()
-                        && first.partition_by.is_empty()
-                        && !first.order_by.is_empty(),
-                )
+                if known {
+                    prod
+                } else {
+                    est.est_rows.max(1.0).sqrt()
+                }
             };
+            let kept_rows =
+                (est_parts * (limit_k as f64) * (self.workers as f64)).min(est.est_rows.max(1.0));
+            let partial_window_bytes =
+                ((est.est_bytes as f64) * (kept_rows / est.est_rows.max(1.0))).ceil() as u64;
+            let winner = self.plan_soft_pref_winner(
+                input,
+                scope,
+                cte_env,
+                HashPreference::capped(&first.partition_by, partial_window_bytes),
+            )?;
+            ((*winner.plan).clone(), winner.delivered, winner.cost, false)
+        } else {
+            let part_req = if self.workers > 1 && !has_preprojected_partition {
+                RequiredProps::grouped(&first.partition_by, &in_schema, self.workers)
+            } else if self.workers > 1 {
+                RequiredProps::any(self.workers)
+            } else {
+                RequiredProps::any(1)
+            }
+            .with_local_only(req.local_only);
+            // Optimize child under partition preference; if child prefers natural + exchange,
+            // Stage 2 / Union coordination evaluates both inside `optimize`.
+            let Some(child) = self.optimize(input, scope, &part_req, cte_env, upper_bound)? else {
+                return Ok(None);
+            };
+            (
+                (*child.plan).clone(),
+                child.delivered,
+                child.cost,
+                !needs_preproject
+                    && !self.in_greedy_fallback
+                    && self.workers == 1
+                    && partition_limit.is_none()
+                    && first.partition_by.is_empty()
+                    && !first.order_by.is_empty(),
+            )
+        };
 
         let orig_child_len = child_plan.schema().len();
         let orig_win_start = schema.len().saturating_sub(window_exprs.len());

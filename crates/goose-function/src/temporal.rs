@@ -969,7 +969,11 @@ pub fn date32_in_time_zone(utc_micros: i64, tz: Option<&str>) -> exn::Result<i32
     let zone = parse_time_zone(tz)?;
     let ts = micros_to_jiff_timestamp(i128::from(utc_micros))?;
     let date = zone.to_datetime(ts).date();
-    let days = days_from_civil_wide(i32::from(date.year()), date.month() as u32, date.day() as u32);
+    let days = days_from_civil_wide(
+        i32::from(date.year()),
+        date.month() as u32,
+        date.day() as u32,
+    );
     i32::try_from(days).map_err(|_| date_overflow().into())
 }
 

@@ -539,6 +539,20 @@ impl<'a> ArrowArrayView<'a> {
         self.typed_buffer(count)
     }
 
+    /// Returns the heap bytes that `typed_buffer::<T>(count)` would allocate if the underlying
+    /// Arrow buffer is unaligned (`0` when aligned or empty).
+    pub(crate) fn unaligned_copy_bytes<T: FfiScalar>(
+        self,
+        count: usize,
+    ) -> exn::Result<usize, IoError> {
+        let bytes = self.fixed_range(size_of::<T>(), count)?;
+        if bytes.is_empty() || bytes.as_ptr().cast::<T>().is_aligned() {
+            Ok(0)
+        } else {
+            Ok(bytes.len())
+        }
+    }
+
     pub(crate) fn fixed_bytes(self, width: usize) -> exn::Result<&'a [u8], IoError> {
         self.fixed_range(width, self.len)
     }
@@ -578,6 +592,13 @@ impl<'a> ArrowArrayView<'a> {
 
     pub(crate) fn has_validity(self) -> exn::Result<bool, IoError> {
         Ok(!self.buffer(0)?.is_null())
+    }
+
+    /// Returns `true` iff `self.validity()` will allocate a validity bitmap buffer.
+    pub(crate) fn has_validity_buffer(self) -> bool {
+        self.len > 0
+            && self.null_count() != 0
+            && self.buffers.get(0).is_some_and(|ptr| !ptr.is_null())
     }
 
     pub(crate) fn bitmap(self, slot: usize) -> exn::Result<Option<Bitmap>, IoError> {

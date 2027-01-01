@@ -88,9 +88,10 @@ pub(crate) fn spawn_result_stream(
     format: Format,
     window: Window,
     schema_line: Option<Vec<crate::FieldDto>>,
+    variant_format: goose_io::VariantWireFormat,
 ) -> crate::jobs::live::Body {
     spawn_chunk_producer(global, move |writer| {
-        stream_results(source, format, window, schema_line, writer)
+        stream_results(source, format, window, schema_line, variant_format, writer)
     })
 }
 
@@ -127,9 +128,10 @@ fn stream_results(
     format: Format,
     window: Window,
     schema_line: Option<Vec<crate::FieldDto>>,
+    variant_format: goose_io::VariantWireFormat,
     writer: ChunkWriter,
 ) -> Result<(), PageError> {
-    let mut encoder = Encoder::new(
+    let mut encoder = Encoder::new_with_variant_format(
         writer,
         &data.schema,
         format,
@@ -139,6 +141,7 @@ fn stream_results(
             rows: window.rows,
             next: window.next,
         }),
+        variant_format,
     )?;
     if let Some(fields) = schema_line {
         encoder.schema_line(&fields)?;
@@ -320,6 +323,7 @@ async fn results(
     let schema_line =
         (first_line_schema && matches!(header, Some(None))).then(|| record.columns.clone());
     let manager = control.jobs.clone();
+    let variant_format = record.effective_variant_wire_format();
     let source = match spawn_checked(&control.global, "Result fetch failed", move || {
         manager.data(&record).map_err(|e| exn::Exn::new(e.into()))
     })
@@ -328,7 +332,14 @@ async fn results(
         Ok(s) => s,
         Err(e) => return HttpOut::error(&e),
     };
-    let body = spawn_result_stream(&control.global, source, format, window, schema_line);
+    let body = spawn_result_stream(
+        &control.global,
+        source,
+        format,
+        window,
+        schema_line,
+        variant_format,
+    );
     let out = HttpOut::streamed(format.media(), body, None);
     match header {
         Some(header) => with_schema(out, header, first_line_schema),

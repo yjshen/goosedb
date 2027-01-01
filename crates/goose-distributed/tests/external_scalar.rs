@@ -90,13 +90,24 @@ fn wire_limits_and_placement() {
             3 => udf.id.namespace.clear(),
             4 => udf.argument_types = vec![DataType::Int32; 17],
             5 => udf.argument_types = vec![DataType::Int64],
-            _ => udf.return_type = DataType::Variant,
+            _ => udf.return_type = DataType::Null,
         }
         assert_eq!(
             round_trip(&project(bad)).unwrap_err().code,
             ErrorCode::DataCorruption
         );
     }
+    // Variant arguments and return type are allowed on ExternalScalar.
+    let mut variant_scalar = valid.clone();
+    if let Expr::ExternalScalar { udf, .. } = &mut variant_scalar {
+        udf.return_type = DataType::Variant;
+    }
+    round_trip(&PhysicalPlan::Project {
+        input: Box::new(input()),
+        exprs: vec![variant_scalar],
+        schema: Schema::new(vec![Field::new("v", DataType::Variant, true)]),
+    })
+    .unwrap();
     let filter = |expr: Expr| PhysicalPlan::Filter {
         input: Box::new(input()),
         predicate: expr.gt(lit(0i64)),
@@ -533,8 +544,8 @@ fn deeply_nested_with_ctes_is_stack_safe_across_rkyv_codec_and_depth_limit() {
             // 250 nested CTE definitions fit within MAX_PLAN_DEPTH (512) and must round-trip
             // cleanly across serialize, bytecheck, deserialize, and validation on a 2 MiB stack.
             let ok_plan = nested_with_ctes_plan(250);
-            let decoded = round_trip(&ok_plan)
-                .expect("250 nested WithCtes should round-trip cleanly");
+            let decoded =
+                round_trip(&ok_plan).expect("250 nested WithCtes should round-trip cleanly");
             assert_eq!(decoded.schema(), ok_plan.schema());
 
             // 600 nested CTE definitions exceed MAX_PLAN_DEPTH (512): serialize, bytecheck, and
@@ -552,4 +563,516 @@ fn deeply_nested_with_ctes_is_stack_safe_across_rkyv_codec_and_depth_limit() {
     handle
         .join()
         .expect("small-stack thread must complete without stack overflow or panic");
+}
+
+#[test]
+fn distributed_two_worker_external_variant_scalar_and_distinct_external_aggregate() {
+    use goose_exec::operators::hash_agg::HashAggMode;
+    use goose_ir::variant::{VariantBuilder, VariantRef, VariantValue};
+    use goose_ir::{AggregateFunctionRef, ExternalAggregateRef, StateField};
+    use goose_vector::{MemoryTableSource, RowVector, TableSource, VariantVectorBuilder};
+
+    // 1. Register Variant ExternalScalars (Variant -> Variant, (Int64, Variant) -> Variant)
+    //    and a SUM ExternalAggregate for DISTINCT testing across 2 workers.
+    struct DistVariantScalar;
+    impl ScalarUdf for DistVariantScalar {
+        fn id(&self) -> FunctionId {
+            FunctionId::new("test", "DIST_TAG_VARIANT", 1)
+        }
+        fn signatures(&self) -> &[ResolvedSignature] {
+            static SIGS: std::sync::OnceLock<[ResolvedSignature; 2]> = std::sync::OnceLock::new();
+            SIGS.get_or_init(|| {
+                [
+                    ResolvedSignature {
+                        argument_types: vec![DataType::Variant],
+                    },
+                    ResolvedSignature {
+                        argument_types: vec![DataType::Int64, DataType::Variant],
+                    },
+                ]
+            })
+        }
+        fn bind(&self, _: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+            Ok(vec![])
+        }
+        fn restore(
+            &self,
+            arg_types: &[DataType],
+            _: &[u8],
+        ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+            Ok((
+                UdfFacts {
+                    return_type: DataType::Variant,
+                    volatility: Volatility::Immutable,
+                    fallibility: Fallibility::Infallible,
+                    nullable: true,
+                    null_handling: goose_ir::NullHandling::Strict,
+                },
+                Arc::new(DistVariantBound(arg_types.len())),
+            ))
+        }
+    }
+    struct DistVariantBound(usize);
+    impl BoundUdf for DistVariantBound {
+        fn create_state(&self, _: &DriverContext) -> Result<Box<dyn UdfState>, UdfError> {
+            Ok(Box::new(DistVariantState(self.0)))
+        }
+    }
+    struct DistVariantState(usize);
+    impl UdfState for DistVariantState {
+        fn invoke(
+            &mut self,
+            batch: &ScalarBatch<'_>,
+            _: &EvalContext<'_>,
+        ) -> Result<Vector, UdfError> {
+            let rows = batch.rows();
+            let mut out = VariantVectorBuilder::with_capacity(rows);
+            let mut vb = VariantBuilder::new();
+            for i in 0..rows {
+                vb.clear();
+                vb.begin_array();
+                if self.0 == 2 {
+                    let ScalarValue::Int64(id) = batch.args()[0].get_scalar(i) else {
+                        unreachable!()
+                    };
+                    let ScalarValue::Variant(v) = batch.args()[1].get_scalar(i) else {
+                        unreachable!()
+                    };
+                    vb.add_i64(id);
+                    vb.add_value(v.as_ref()).unwrap();
+                } else {
+                    let ScalarValue::Variant(v) = batch.args()[0].get_scalar(i) else {
+                        unreachable!()
+                    };
+                    vb.add_value(v.as_ref()).unwrap();
+                }
+                vb.end_array().unwrap();
+                out.try_append_builder(&mut vb).unwrap();
+            }
+            Ok(Vector::Flat(out.finish()))
+        }
+    }
+
+    struct DistExtSum;
+    impl AggregateUdf for DistExtSum {
+        fn id(&self) -> FunctionId {
+            FunctionId::new("test", "DIST_EXT_SUM", 1)
+        }
+        fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+            if req.argument_types == [DataType::Int64] {
+                Ok(ResolvedSignature {
+                    argument_types: vec![DataType::Int64],
+                })
+            } else {
+                Err(UdfValueError::InvalidCast("expected (Int64)".into()).into())
+            }
+        }
+        fn bind(&self, _: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+            Ok(vec![])
+        }
+        fn restore(
+            &self,
+            _: &[DataType],
+            _: &[u8],
+        ) -> Result<(AggregateFacts, Arc<dyn BoundAggregate>), UdfError> {
+            Ok((
+                AggregateFacts {
+                    return_type: DataType::Int64,
+                    nullable: true,
+                    state_fields: vec![StateField {
+                        name: "sum".into(),
+                        data_type: DataType::Int64,
+                        nullable: true,
+                    }],
+                    bytes_per_group: 16,
+                },
+                Arc::new(DistExtSumBound),
+            ))
+        }
+    }
+    struct DistExtSumBound;
+    impl BoundAggregate for DistExtSumBound {
+        fn create_accumulator(&self) -> Box<dyn GroupsAccumulator> {
+            Box::new(DistExtSumAcc { sums: Vec::new() })
+        }
+    }
+    struct DistExtSumAcc {
+        sums: Vec<Option<i64>>,
+    }
+    impl GroupsAccumulator for DistExtSumAcc {
+        fn resize(&mut self, total_groups: usize) {
+            self.sums.resize(total_groups, None);
+        }
+        fn update_batch(
+            &mut self,
+            args: &[&Vector],
+            group_ids: &[u32],
+            active: Option<&goose_vector::SelectivityVector>,
+            _: &EvalContext<'_>,
+        ) -> Result<(), UdfError> {
+            for (row, &gid) in group_ids.iter().enumerate() {
+                if active.is_some_and(|m| !m.is_selected(row)) {
+                    continue;
+                }
+                if let ScalarValue::Int64(v) = args[0].get_scalar(row) {
+                    let slot = &mut self.sums[gid as usize];
+                    *slot = Some(slot.unwrap_or(0) + v);
+                }
+            }
+            Ok(())
+        }
+        fn merge_batch(
+            &mut self,
+            states: &[&Vector],
+            group_ids: &[u32],
+            active: Option<&goose_vector::SelectivityVector>,
+            ctx: &EvalContext<'_>,
+        ) -> Result<(), UdfError> {
+            self.update_batch(states, group_ids, active, ctx)
+        }
+        fn emit_state(&self, _: &EvalContext<'_>) -> Result<Vec<Vector>, UdfError> {
+            let vals: Vec<ScalarValue> = self
+                .sums
+                .iter()
+                .map(|s| s.map_or(ScalarValue::Null(DataType::Int64), ScalarValue::Int64))
+                .collect();
+            Ok(vec![Vector::from_scalars(&DataType::Int64, &vals).unwrap()])
+        }
+        fn evaluate(&self, ctx: &EvalContext<'_>) -> Result<Vector, UdfError> {
+            Ok(self.emit_state(ctx)?.pop().unwrap())
+        }
+    }
+
+    let mut reg = UdfRegistry::builder();
+    reg.register_scalar(Arc::new(DistVariantScalar)).unwrap();
+    reg.register_aggregate(Arc::new(DistExtSum)).unwrap();
+    let registry = Arc::new(reg.build());
+
+    // Start 2 TCP workers sharing the registry.
+    let spawn_worker = |name: &str| {
+        let mut cfg = ExecutionConfig::default().with_num_drivers(2);
+        cfg.worker_id = Some(name.into());
+        cfg.udf_registry = registry.clone();
+        WorkerNode::start_with_storage(
+            "127.0.0.1:0",
+            cfg,
+            Arc::new(goose_lakehouse::IoStorageProvider::default()),
+        )
+        .unwrap()
+    };
+    let w1 = spawn_worker("worker-1");
+    let w2 = spawn_worker("worker-2");
+
+    let mut dist_cfg = ExecutionConfig::default()
+        .with_num_drivers(2)
+        .with_execution_mode(ExecutionMode::DistributedTcp {
+            worker_addrs: vec![w1.addr().to_string(), w2.addr().to_string()],
+        });
+    dist_cfg.udf_registry = registry.clone();
+
+    // Part A: 2-worker distributed ExternalAgg with `distinct: true` on [1, 1, 2, 2, NULL]
+    // split across 2 partitions -> MUST yield 3 (NOT 6)!
+    let agg_schema = Schema::new(vec![
+        Field::new("g", DataType::Int64, false).with_id(goose_ir::next_column_id()),
+        Field::new("x", DataType::Int64, true).with_id(goose_ir::next_column_id()),
+    ]);
+    let part0 = RowVector::new(
+        Arc::new(agg_schema.clone()),
+        vec![
+            Vector::from_scalars(
+                &DataType::Int64,
+                &[
+                    ScalarValue::Int64(1),
+                    ScalarValue::Int64(1),
+                    ScalarValue::Int64(1),
+                    ScalarValue::Int64(2),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &[
+                    ScalarValue::Int64(1),
+                    ScalarValue::Int64(2),
+                    ScalarValue::Null(DataType::Int64),
+                    ScalarValue::Null(DataType::Int64),
+                ],
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let part1 = RowVector::new(
+        Arc::new(agg_schema.clone()),
+        vec![
+            Vector::from_scalars(
+                &DataType::Int64,
+                &[
+                    ScalarValue::Int64(1),
+                    ScalarValue::Int64(1),
+                    ScalarValue::Int64(2),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &[
+                    ScalarValue::Int64(1),
+                    ScalarValue::Int64(2),
+                    ScalarValue::Null(DataType::Int64),
+                ],
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let agg_catalog = std::collections::HashMap::from([(
+        "nums".into(),
+        Arc::new(MemoryTableSource::new(
+            "nums",
+            agg_schema.clone(),
+            vec![part0, part1],
+        )) as Arc<dyn TableSource>,
+    )]);
+    let ext_sum_ref = ExternalAggregateRef {
+        id: FunctionId::new("test", "DIST_EXT_SUM", 1),
+        argument_types: vec![DataType::Int64],
+        payload: vec![],
+        return_type: DataType::Int64,
+        nullable: true,
+        state_fields: vec![StateField {
+            name: "sum".into(),
+            data_type: DataType::Int64,
+            nullable: true,
+        }],
+        bytes_per_group: 16,
+    };
+    let g_col = goose_ir::col_ref(agg_schema.field(0));
+    let x_col = goose_ir::col_ref(agg_schema.field(1));
+    let distinct_sum_expr = Expr::Aggregate {
+        func: AggregateFunctionRef::External(Box::new(ext_sum_ref.clone())),
+        args: vec![x_col.clone()],
+        order_by: Box::default(),
+        distinct: true,
+        ignore_nulls: false,
+        limit: None,
+        filter: None,
+        data_type: DataType::Int64,
+    };
+
+    // Verify plan_codec rejects Partial mode for DISTINCT external aggregate, but accepts Single.
+    let bad_partial = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
+        input: Box::new(PhysicalPlan::Scan {
+            spec: goose_ir::TableScanSpec::new("nums", agg_schema.clone()),
+        }),
+        group_exprs: vec![],
+        aggr_exprs: vec![distinct_sum_expr.clone()],
+        default_groups: vec![],
+        default_key_positions: vec![],
+        mode: HashAggMode::Partial,
+        schema: Schema::new(vec![Field::new("s", DataType::Int64, true)]),
+    };
+    assert_eq!(
+        round_trip(&bad_partial).unwrap_err().code,
+        ErrorCode::NotSupported
+    );
+
+    // Plan and execute global DISTINCT external aggregate across 2 workers.
+    let global_logical = goose_ir::LogicalPlan::Aggregate {
+        input: Box::new(goose_ir::LogicalPlan::TableScan(
+            goose_ir::TableScanSpec::new("nums", agg_schema.clone()),
+        )),
+        group_exprs: vec![],
+        grouping_sets: vec![],
+        default_groups: vec![],
+        aggr_exprs: vec![distinct_sum_expr.clone()],
+        schema: Schema::new(vec![Field::new("s", DataType::Int64, true)]),
+    };
+    let planner = goose_exec::PhysicalPlanner::new(&dist_cfg, &agg_catalog);
+    let global_phys = planner.plan(&global_logical).unwrap();
+    let (global_res, _) = Coordinator::execute(&global_phys, &dist_cfg, &agg_catalog).unwrap();
+    assert_eq!(global_res.len(), 1);
+    assert_eq!(
+        global_res[0].columns[0].get_scalar(0),
+        ScalarValue::Int64(3)
+    );
+
+    // Plan and execute grouped DISTINCT external aggregate across 2 workers.
+    let grouped_logical = goose_ir::LogicalPlan::Aggregate {
+        input: Box::new(goose_ir::LogicalPlan::TableScan(
+            goose_ir::TableScanSpec::new("nums", agg_schema.clone()),
+        )),
+        group_exprs: vec![g_col],
+        grouping_sets: vec![],
+        default_groups: vec![],
+        aggr_exprs: vec![distinct_sum_expr],
+        schema: Schema::new(vec![
+            Field::new("g", DataType::Int64, false),
+            Field::new("s", DataType::Int64, true),
+        ]),
+    };
+    let grouped_phys = planner.plan(&grouped_logical).unwrap();
+    let (grouped_res, _) = Coordinator::execute(&grouped_phys, &dist_cfg, &agg_catalog).unwrap();
+    let mut grouped_rows: Vec<(i64, ScalarValue)> = grouped_res
+        .into_iter()
+        .flat_map(|b| {
+            let b = b.into_compact();
+            (0..b.num_rows)
+                .map(|r| {
+                    let ScalarValue::Int64(g) = b.columns[0].get_scalar(r) else {
+                        unreachable!()
+                    };
+                    (g, b.columns[1].get_scalar(r))
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    grouped_rows.sort_by_key(|(g, _)| *g);
+    assert_eq!(
+        grouped_rows,
+        vec![
+            (1, ScalarValue::Int64(3)),
+            (2, ScalarValue::Null(DataType::Int64)),
+        ]
+    );
+
+    // Part B: 2-worker distributed Variant ExternalScalar (Variant -> Variant & (Int64, Variant) -> Variant)
+    let mut nested = VariantBuilder::new();
+    nested.begin_array();
+    nested.add_i64(42);
+    nested.end_array().unwrap();
+    let nested_val = nested.finish().unwrap();
+
+    let v_schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false).with_id(goose_ir::next_column_id()),
+        Field::new("v", DataType::Variant, true).with_id(goose_ir::next_column_id()),
+    ]);
+    let mk_vbatch = |pairs: &[(i64, ScalarValue)]| {
+        RowVector::new(
+            Arc::new(v_schema.clone()),
+            vec![
+                Vector::from_scalars(
+                    &DataType::Int64,
+                    &pairs
+                        .iter()
+                        .map(|(id, _)| ScalarValue::Int64(*id))
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap(),
+                Vector::from_scalars(
+                    &DataType::Variant,
+                    &pairs.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap()
+    };
+    let vp0 = mk_vbatch(&[
+        (0, ScalarValue::Variant(VariantValue::int(999))), // filtered out
+        (1, ScalarValue::Variant(VariantValue::float(f64::NAN))),
+        (2, ScalarValue::Variant(VariantValue::float(f64::INFINITY))),
+        (3, ScalarValue::Variant(VariantValue::json_null())),
+    ]);
+    let vp1 = mk_vbatch(&[
+        (
+            4,
+            ScalarValue::Variant(VariantValue::float(f64::NEG_INFINITY)),
+        ),
+        (5, ScalarValue::Null(DataType::Variant)),
+        (6, ScalarValue::Variant(nested_val.clone())),
+    ]);
+    let v_catalog = std::collections::HashMap::from([(
+        "vtab".into(),
+        Arc::new(MemoryTableSource::new(
+            "vtab",
+            v_schema.clone(),
+            vec![vp0, vp1],
+        )) as Arc<dyn TableSource>,
+    )]);
+    let id_col = goose_ir::col_ref(v_schema.field(0));
+    let v_col = goose_ir::col_ref(v_schema.field(1));
+    let unary_var = Expr::ExternalScalar {
+        udf: Box::new(ExternalScalarRef {
+            id: FunctionId::new("test", "DIST_TAG_VARIANT", 1),
+            payload: vec![],
+            argument_types: vec![DataType::Variant],
+            return_type: DataType::Variant,
+            volatility: Volatility::Immutable,
+            fallibility: Fallibility::Infallible,
+            nullable: true,
+            null_handling: goose_ir::NullHandling::Strict,
+        }),
+        args: vec![v_col.clone()],
+    };
+    let binary_var = Expr::ExternalScalar {
+        udf: Box::new(ExternalScalarRef {
+            id: FunctionId::new("test", "DIST_TAG_VARIANT", 1),
+            payload: vec![],
+            argument_types: vec![DataType::Int64, DataType::Variant],
+            return_type: DataType::Variant,
+            volatility: Volatility::Immutable,
+            fallibility: Fallibility::Infallible,
+            nullable: true,
+            null_handling: goose_ir::NullHandling::Strict,
+        }),
+        args: vec![id_col.clone(), v_col],
+    };
+    let v_out_schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("u", DataType::Variant, true),
+        Field::new("b", DataType::Variant, true),
+    ]);
+    let v_plan = PhysicalPlan::Project {
+        input: Box::new(PhysicalPlan::Filter {
+            input: Box::new(PhysicalPlan::Scan {
+                spec: goose_ir::TableScanSpec::new("vtab", v_schema),
+            }),
+            predicate: id_col.clone().gt(lit(0i64)),
+        }),
+        exprs: vec![id_col, unary_var, binary_var],
+        schema: v_out_schema,
+    };
+    let (v_res, _) = Coordinator::execute(&v_plan, &dist_cfg, &v_catalog).unwrap();
+    let mut v_rows: Vec<(i64, ScalarValue, ScalarValue)> = v_res
+        .into_iter()
+        .flat_map(|b| {
+            let b = b.into_compact();
+            (0..b.num_rows)
+                .map(|r| {
+                    let ScalarValue::Int64(id) = b.columns[0].get_scalar(r) else {
+                        unreachable!()
+                    };
+                    (id, b.columns[1].get_scalar(r), b.columns[2].get_scalar(r))
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    v_rows.sort_by_key(|(id, _, _)| *id);
+    assert_eq!(v_rows.len(), 6);
+    assert!(matches!(
+        &v_rows[0].2,
+        ScalarValue::Variant(v) if matches!(v.as_ref().as_array().unwrap().get(1), Some(VariantRef::Float(x)) if x.is_nan())
+    ));
+    assert!(matches!(
+        &v_rows[1].2,
+        ScalarValue::Variant(v) if matches!(v.as_ref().as_array().unwrap().get(1), Some(VariantRef::Float(x)) if x.is_infinite() && x.is_sign_positive())
+    ));
+    assert!(matches!(
+        &v_rows[2].2,
+        ScalarValue::Variant(v) if matches!(v.as_ref().as_array().unwrap().get(1), Some(VariantRef::JsonNull))
+    ));
+    assert!(matches!(
+        &v_rows[3].2,
+        ScalarValue::Variant(v) if matches!(v.as_ref().as_array().unwrap().get(1), Some(VariantRef::Float(x)) if x.is_infinite() && x.is_sign_negative())
+    ));
+    assert!(v_rows[4].1.is_null() && v_rows[4].2.is_null());
+    assert!(matches!(
+        &v_rows[5].2,
+        ScalarValue::Variant(v) if v.as_ref().as_array().unwrap().get(1).unwrap().to_owned() == nested_val
+    ));
+
+    drop(w1);
+    drop(w2);
 }

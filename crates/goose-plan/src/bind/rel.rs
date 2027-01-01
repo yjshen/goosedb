@@ -305,8 +305,8 @@ pub(super) fn bind_union(
         .iter()
         .enumerate()
         .map(|(idx, f)| {
-            let out_nullable = inputs.iter().any(|p| p.schema().field(idx).nullable)
-                || nullable[idx];
+            let out_nullable =
+                inputs.iter().any(|p| p.schema().field(idx).nullable) || nullable[idx];
             Field::new(&f.name, common_types[idx].clone(), out_nullable).with_id(next_column_id())
         })
         .collect();
@@ -474,11 +474,13 @@ pub(super) fn bind_aggregate(
                 ignore_nulls,
                 ..
             } => {
-                let desc = FuncRegistry::get().lookup_sql_aggregate(func).ok_or_else(|| {
-                    PlanBindError::invalid_request(format!(
-                        "Unknown builtin aggregate function '{func}'"
-                    ))
-                })?;
+                let desc = FuncRegistry::get()
+                    .lookup_sql_aggregate(func)
+                    .ok_or_else(|| {
+                        PlanBindError::invalid_request(format!(
+                            "Unknown builtin aggregate function '{func}'"
+                        ))
+                    })?;
                 let mut bound_args = Vec::with_capacity(args.len());
                 for &arg_id in args {
                     let arg = bind_expr(
@@ -527,11 +529,6 @@ pub(super) fn bind_aggregate(
                 filter,
                 ..
             } => {
-                if *distinct {
-                    return Err(PlanBindError::not_supported(
-                        "DISTINCT is not supported for external aggregates",
-                    ));
-                }
                 let id = FunctionId::new(&func.namespace, &func.name, func.version);
                 let mut typed_args = Vec::with_capacity(args.len());
                 for &arg_id in args {
@@ -568,7 +565,7 @@ pub(super) fn bind_aggregate(
                     func: AggregateFunctionRef::External(Box::new(call)),
                     args: typed_args.into_iter().map(UntypedExpr::from).collect(),
                     order_by: Vec::new(),
-                    distinct: false,
+                    distinct: *distinct,
                     ignore_nulls: false,
                     limit: None,
                     filter: bound_filter,
@@ -715,9 +712,7 @@ fn range_offset_to_ir(offset: &PlanRangeOffset) -> Result<RangeOffset, PlanBindE
     let ir = match offset {
         PlanRangeOffset::Exact { value, scale } => {
             let unscaled = value.parse::<i128>().map_err(|e| {
-                PlanBindError::invalid_request(format!(
-                    "Invalid RANGE exact offset '{value}': {e}"
-                ))
+                PlanBindError::invalid_request(format!("Invalid RANGE exact offset '{value}': {e}"))
             })?;
             RangeOffset::Exact(unscaled, *scale)
         }

@@ -66,7 +66,9 @@ impl SessionPlanBindContext<'_, '_> {
 
     fn alias_collides(&self, candidate: &str) -> Result<bool, PlanBindError> {
         if self.reserved_names.contains(candidate)
-            || self.reserved_names.contains(&candidate.to_ascii_lowercase())
+            || self
+                .reserved_names
+                .contains(&candidate.to_ascii_lowercase())
             || self.allocated_aliases.contains(candidate)
         {
             return Ok(true);
@@ -167,9 +169,7 @@ impl PlanBindContext for SessionPlanBindContext<'_, '_> {
             }
             ScanBinding::Range { start, end, step } => {
                 if *step == 0 {
-                    return Err(PlanBindError::invalid_request(
-                        "Range step must be nonzero",
-                    ));
+                    return Err(PlanBindError::invalid_request("Range step must be nonzero"));
                 }
                 let key = format!("goose_scan://range?start={start}&stop={end}&step={step}");
                 let source = self
@@ -198,15 +198,12 @@ impl PlanBindContext for SessionPlanBindContext<'_, '_> {
                 self.session
                     .register_parquet_locations(&alias, locations.clone(), creds)
                     .map_err(|e| PlanBindError::new(e.code, e.message.clone()))?;
-                let schema = self
-                    .session
-                    .table_schema(&alias)
-                    .ok_or_else(|| {
-                        PlanBindError::new(
-                            ErrorCode::Internal,
-                            format!("Registered Parquet scan '{alias}' has no schema"),
-                        )
-                    })?;
+                let schema = self.session.table_schema(&alias).ok_or_else(|| {
+                    PlanBindError::new(
+                        ErrorCode::Internal,
+                        format!("Registered Parquet scan '{alias}' has no schema"),
+                    )
+                })?;
                 Ok((alias, schema))
             }
             ScanBinding::IcebergTable {
@@ -222,24 +219,26 @@ impl PlanBindContext for SessionPlanBindContext<'_, '_> {
                 self.session
                     .register_iceberg_location(&alias, location, *snapshot_id, creds)
                     .map_err(|e| PlanBindError::new(e.code, e.message.clone()))?;
-                let schema = self
-                    .session
-                    .table_schema(&alias)
-                    .ok_or_else(|| {
-                        PlanBindError::new(
-                            ErrorCode::Internal,
-                            format!("Registered Iceberg scan '{alias}' has no schema"),
-                        )
-                    })?;
+                let schema = self.session.table_schema(&alias).ok_or_else(|| {
+                    PlanBindError::new(
+                        ErrorCode::Internal,
+                        format!("Registered Iceberg scan '{alias}' has no schema"),
+                    )
+                })?;
                 Ok((alias, schema))
             }
             ScanBinding::InlineArrow { arrow_ipc } => {
                 let alias = self.allocate_internal_alias("__plan_inline", scan_id)?;
-                let (schema, batches) =
-                    goose_io::arrow_ipc::decode_batches_from_arrow_ipc(std::io::Cursor::new(
-                        arrow_ipc,
-                    ))
-                    .map_err(|e| PlanBindError::new(e.code, e.message.clone()))?;
+                let (schema, batches) = match self.session.remaining_table_bytes() {
+                    Some(limit) => goose_io::arrow_ipc::decode_batches_from_arrow_ipc_with_limit(
+                        std::io::Cursor::new(arrow_ipc),
+                        limit,
+                    ),
+                    None => goose_io::arrow_ipc::decode_batches_from_arrow_ipc(
+                        std::io::Cursor::new(arrow_ipc),
+                    ),
+                }
+                .map_err(|e| PlanBindError::new(e.code, e.message.clone()))?;
                 self.session
                     .check_memory_table_size(&alias, &batches)
                     .map_err(|e| PlanBindError::new(e.code, e.message.clone()))?;
@@ -290,8 +289,7 @@ impl SessionContext {
     /// as SQL binding, without synthesizing `LIMIT 0` queries.
     pub fn describe_table_schema(&self, name: &str) -> exn::Result<Option<Schema>, DataFrameError> {
         let _context = self.enter_context();
-        <Self as SchemaProvider>::table_schema_checked(self, name)
-            .map_err(DataFrameError::from_sql)
+        <Self as SchemaProvider>::table_schema_checked(self, name).map_err(DataFrameError::from_sql)
     }
 
     /// Resolves a [`ScanBinding`]'s authoritative schema using the same location policy and

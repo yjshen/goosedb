@@ -177,11 +177,27 @@ fn recheck_retains_payload_and_restoration_checks_every_fact() {
 
 #[test]
 fn invalid_signatures_and_bind_outputs_are_rejected() {
-    for types in [vec![DataType::Int64; 17], vec![DataType::Variant]] {
+    for types in [vec![DataType::Int64; 17], vec![DataType::Null]] {
         let mut f = function("TEST_SIG");
         Arc::get_mut(&mut f).unwrap().signatures[0].argument_types = types;
         assert!(UdfRegistry::builder().register_scalar(f).is_err());
     }
+    // Variant is allowed on ExternalScalar signatures, but remains disallowed on ExternalAggregate.
+    let mut variant_scalar = function("TEST_VARIANT_SIG");
+    Arc::get_mut(&mut variant_scalar).unwrap().signatures[0].argument_types =
+        vec![DataType::Variant];
+    assert!(
+        UdfRegistry::builder()
+            .register_scalar(variant_scalar)
+            .is_ok()
+    );
+    assert!(goose_ir::ExternalScalarRef::valid_scalar_type(
+        &DataType::Variant
+    ));
+    assert!(!goose_ir::ExternalAggregateRef::valid_signature(&[
+        DataType::Variant
+    ]));
+
     let f = function("TEST_OVERSIZE");
     let mut builder = UdfRegistry::builder();
     builder.register_scalar(f.clone()).unwrap();

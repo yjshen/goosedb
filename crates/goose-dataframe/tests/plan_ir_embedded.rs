@@ -275,7 +275,12 @@ fn embedded_plan_streaming_range_values_inline_arrow_and_describe() {
     assert_eq!(described.len(), 2);
     assert_eq!(described.field(0).name, "k");
     assert_eq!(described.field(0).data_type, DataType::Int64);
-    assert!(session.describe_table_schema("missing_tbl").unwrap().is_none());
+    assert!(
+        session
+            .describe_table_schema("missing_tbl")
+            .unwrap()
+            .is_none()
+    );
 
     // Execute Range -> Filter -> Project -> Sort -> Limit plan.
     let plan = PlanEnvelope {
@@ -342,7 +347,10 @@ fn embedded_plan_streaming_range_values_inline_arrow_and_describe() {
     };
     let mut stream = session.execute_plan(&plan).unwrap();
     // Range 0..10 -> >= 5 gives [5,6,7,8,9] -> *2 gives [10,12,14,16,18] -> desc skip 1 fetch 3 => [16,14,12]
-    assert_eq!(collect_i64_col(&mut stream), vec![Some(16), Some(14), Some(12)]);
+    assert_eq!(
+        collect_i64_col(&mut stream),
+        vec![Some(16), Some(14), Some(12)]
+    );
 
     // Execute InlineArrow scan bound from Arrow IPC bytes.
     let ipc = encode_batches_to_arrow_ipc(&schema, &[batch]).unwrap();
@@ -407,7 +415,9 @@ fn embedded_structured_user_error_try_and_guard_dominance() {
     let err = stream.next_batch().unwrap_err();
     assert_eq!(err.code, ErrorCode::UserError);
     let report = err.error_report();
-    let detail = report.user_error.expect("user_error detail must be present");
+    let detail = report
+        .user_error
+        .expect("user_error detail must be present");
     assert_eq!(detail.error_class, "USER_RAISED_EXCEPTION");
     assert_eq!(detail.sqlstate.as_deref(), Some("P0001"));
     assert_eq!(
@@ -469,7 +479,10 @@ fn embedded_structured_user_error_try_and_guard_dominance() {
             data_type: PlanType::Int64,
             nullable: false,
         }],
-        rows: vec![vec![PlanLiteral::Int64(5)], vec![PlanLiteral::Int64(i64::MAX)]],
+        rows: vec![
+            vec![PlanLiteral::Int64(5)],
+            vec![PlanLiteral::Int64(i64::MAX)],
+        ],
     };
     let try_overflow = PlanEnvelope {
         protocol_version: PLAN_PROTOCOL_VERSION,
@@ -1331,17 +1344,28 @@ fn embedded_aggregate_udaf_filter_empty_spill_parquet_iceberg_and_deep_plan() {
             vec![
                 Vector::from_scalars(
                     &DataType::Int64,
-                    &ids.iter().copied().map(ScalarValue::Int64).collect::<Vec<_>>(),
+                    &ids.iter()
+                        .copied()
+                        .map(ScalarValue::Int64)
+                        .collect::<Vec<_>>(),
                 )
                 .unwrap(),
                 Vector::from_scalars(
                     &DataType::Int64,
-                    &grps.iter().copied().map(ScalarValue::Int64).collect::<Vec<_>>(),
+                    &grps
+                        .iter()
+                        .copied()
+                        .map(ScalarValue::Int64)
+                        .collect::<Vec<_>>(),
                 )
                 .unwrap(),
                 Vector::from_scalars(
                     &DataType::Int64,
-                    &amts.iter().copied().map(ScalarValue::Int64).collect::<Vec<_>>(),
+                    &amts
+                        .iter()
+                        .copied()
+                        .map(ScalarValue::Int64)
+                        .collect::<Vec<_>>(),
                 )
                 .unwrap(),
             ],
@@ -1597,7 +1621,10 @@ impl UdfState for CheckedAddState {
                         error_class: "ARITHMETIC_OVERFLOW".into(),
                         sqlstate: Some("22003".into()),
                         exception_kind: Some("SparkArithmeticException".into()),
-                        parameters: vec![("lhs".into(), a.to_string()), ("rhs".into(), b.to_string())],
+                        parameters: vec![
+                            ("lhs".into(), a.to_string()),
+                            ("rhs".into(), b.to_string()),
+                        ],
                     },
                 }
                 .into());
@@ -1873,7 +1900,11 @@ fn embedded_plan_joins_nullability_and_external_residual() {
         exprs.push(ExprNode::Column { index: 0 });
         let sort_exprs = if matches!(
             kind,
-            PlanJoinKind::Inner | PlanJoinKind::Left | PlanJoinKind::Right | PlanJoinKind::Full | PlanJoinKind::Cross
+            PlanJoinKind::Inner
+                | PlanJoinKind::Left
+                | PlanJoinKind::Right
+                | PlanJoinKind::Full
+                | PlanJoinKind::Cross
         ) {
             let sort_col2 = ExprId(exprs.len() as u32);
             exprs.push(ExprNode::Column { index: 2 });
@@ -1949,7 +1980,12 @@ fn embedded_plan_joins_nullability_and_external_residual() {
         ]
     );
     assert_eq!(
-        run_join(PlanJoinKind::Right, pq_scan.clone(), inline_scan.clone(), true),
+        run_join(
+            PlanJoinKind::Right,
+            pq_scan.clone(),
+            inline_scan.clone(),
+            true
+        ),
         vec![
             vec![i64v(2), i64v(20), i64v(2), i64v(5)],
             vec![i64v(3), i64v(30), i64v(3), i64v(15)],
@@ -1957,7 +1993,12 @@ fn embedded_plan_joins_nullability_and_external_residual() {
         ]
     );
     assert_eq!(
-        run_join(PlanJoinKind::Full, pq_scan.clone(), inline_scan.clone(), true),
+        run_join(
+            PlanJoinKind::Full,
+            pq_scan.clone(),
+            inline_scan.clone(),
+            true
+        ),
         vec![
             vec![i64v(1), i64v(10), null64.clone(), null64.clone()],
             vec![i64v(2), i64v(20), i64v(2), i64v(5)],
@@ -1966,19 +2007,40 @@ fn embedded_plan_joins_nullability_and_external_residual() {
         ]
     );
     assert_eq!(
-        run_join(PlanJoinKind::LeftSemi, pq_scan.clone(), ice_scan.clone(), true),
+        run_join(
+            PlanJoinKind::LeftSemi,
+            pq_scan.clone(),
+            ice_scan.clone(),
+            true
+        ),
         vec![vec![i64v(2), i64v(20)], vec![i64v(3), i64v(30)]]
     );
     assert_eq!(
-        run_join(PlanJoinKind::LeftAnti, pq_scan.clone(), ice_scan.clone(), true),
+        run_join(
+            PlanJoinKind::LeftAnti,
+            pq_scan.clone(),
+            ice_scan.clone(),
+            true
+        ),
         vec![vec![i64v(1), i64v(10)]]
     );
     assert_eq!(
-        run_join(PlanJoinKind::RightSemi, pq_scan.clone(), inline_scan.clone(), true),
+        run_join(
+            PlanJoinKind::RightSemi,
+            pq_scan.clone(),
+            inline_scan.clone(),
+            true
+        ),
         vec![vec![i64v(2), i64v(5)], vec![i64v(3), i64v(15)]]
     );
     assert_eq!(
-        run_join(PlanJoinKind::Cross, pq_scan.clone(), inline_scan.clone(), false).len(),
+        run_join(
+            PlanJoinKind::Cross,
+            pq_scan.clone(),
+            inline_scan.clone(),
+            false
+        )
+        .len(),
         9
     );
 
@@ -2301,9 +2363,8 @@ fn embedded_plan_joins_nullability_and_external_residual() {
     );
 
     // Matched pair with rb == 0 triggers structured UserErrorDetail propagation.
-    let failing_left_div = make_left_div_plan(vec![
-        vec![PlanLiteral::Int64(2), PlanLiteral::Int64(0)],
-    ]);
+    let failing_left_div =
+        make_left_div_plan(vec![vec![PlanLiteral::Int64(2), PlanLiteral::Int64(0)]]);
     let mut fail_stream = session.execute_plan(&failing_left_div).unwrap();
     let err = loop {
         match fail_stream.next_batch() {
@@ -2397,8 +2458,11 @@ fn embedded_plan_joins_nullability_and_external_residual() {
 #[test]
 fn embedded_plan_inline_arrow_list_row_number_distinct_clock_upload_ref_and_iceberg_snapshot() {
     let dir = tempfile::tempdir().unwrap();
-    let db =
-        Database::open(":memory:", DatabaseOptions::new().with_allow_local_paths(true)).unwrap();
+    let db = Database::open(
+        ":memory:",
+        DatabaseOptions::new().with_allow_local_paths(true),
+    )
+    .unwrap();
     let session = db.session(Default::default()).unwrap();
     let exec_rows = |plan: &PlanEnvelope| {
         let mut stream = session.execute_plan(plan).unwrap();
@@ -2413,11 +2477,7 @@ fn embedded_plan_inline_arrow_list_row_number_distinct_clock_upload_ref_and_iceb
     ));
     let arrow_schema = Arc::new(arrow_schema::Schema::new(vec![
         arrow_schema::Field::new("id", arrow_schema::DataType::Int64, false),
-        arrow_schema::Field::new(
-            "tags",
-            arrow_schema::DataType::List(list_field),
-            true,
-        ),
+        arrow_schema::Field::new("tags", arrow_schema::DataType::List(list_field), true),
     ]));
     let mut list_builder =
         arrow_array::builder::ListBuilder::new(arrow_array::builder::Int64Builder::new());
@@ -2435,8 +2495,8 @@ fn embedded_plan_inline_arrow_list_row_number_distinct_clock_upload_ref_and_iceb
     .unwrap();
     let mut ipc_buf = Vec::new();
     {
-        let mut writer = arrow_ipc::writer::StreamWriter::try_new(&mut ipc_buf, &arrow_schema)
-            .unwrap();
+        let mut writer =
+            arrow_ipc::writer::StreamWriter::try_new(&mut ipc_buf, &arrow_schema).unwrap();
         writer.write(&rb).unwrap();
         writer.finish().unwrap();
     }
@@ -2690,7 +2750,9 @@ fn embedded_external_udaf_multi_driver_small_int_and_dict_utf8_group_by() {
             .with_udf_registry(registry),
     )
     .unwrap();
-    let session = db.session(SessionOptions::new().with_num_threads(4)).unwrap();
+    let session = db
+        .session(SessionOptions::new().with_num_threads(4))
+        .unwrap();
 
     // Create a multi-batch Parquet file with small-int (0..16 x 0..4) and low-cardinality UTF-8
     // columns so both static-bounds and dictionary perfect-hash paths would be eligible on 4 drivers.
@@ -2783,7 +2845,11 @@ fn embedded_external_udaf_multi_driver_small_int_and_dict_utf8_group_by() {
         else {
             panic!("unexpected row: {row:?}");
         };
-        assert!(actual_int.insert((i64::from(*k1), i64::from(*k2)), *sum).is_none());
+        assert!(
+            actual_int
+                .insert((i64::from(*k1), i64::from(*k2)), *sum)
+                .is_none()
+        );
     }
     assert_eq!(actual_int, expected_int);
 
@@ -2984,10 +3050,26 @@ fn embedded_plan_window_frames_and_external_scalar_guarded_filter() {
                     },
                 ],
                 rows: vec![
-                    vec![PlanLiteral::Int64(1), PlanLiteral::Int64(10), PlanLiteral::Int64(5)],
-                    vec![PlanLiteral::Int64(1), PlanLiteral::Int64(20), PlanLiteral::Int64(15)],
-                    vec![PlanLiteral::Int64(1), PlanLiteral::Int64(25), PlanLiteral::Int64(30)],
-                    vec![PlanLiteral::Int64(2), PlanLiteral::Int64(10), PlanLiteral::Int64(7)],
+                    vec![
+                        PlanLiteral::Int64(1),
+                        PlanLiteral::Int64(10),
+                        PlanLiteral::Int64(5),
+                    ],
+                    vec![
+                        PlanLiteral::Int64(1),
+                        PlanLiteral::Int64(20),
+                        PlanLiteral::Int64(15),
+                    ],
+                    vec![
+                        PlanLiteral::Int64(1),
+                        PlanLiteral::Int64(25),
+                        PlanLiteral::Int64(30),
+                    ],
+                    vec![
+                        PlanLiteral::Int64(2),
+                        PlanLiteral::Int64(10),
+                        PlanLiteral::Int64(7),
+                    ],
                 ],
             },
             PlanNode::Window {
@@ -3098,10 +3180,26 @@ fn embedded_plan_window_frames_and_external_scalar_guarded_filter() {
                     },
                 ],
                 rows: vec![
-                    vec![PlanLiteral::Int64(1), PlanLiteral::Int64(1), PlanLiteral::Int64(2)],
-                    vec![PlanLiteral::Int64(1), PlanLiteral::Int64(2), PlanLiteral::Int64(0)],
-                    vec![PlanLiteral::Int64(1), PlanLiteral::Int64(3), PlanLiteral::Int64(5)],
-                    vec![PlanLiteral::Int64(2), PlanLiteral::Int64(1), PlanLiteral::Int64(4)],
+                    vec![
+                        PlanLiteral::Int64(1),
+                        PlanLiteral::Int64(1),
+                        PlanLiteral::Int64(2),
+                    ],
+                    vec![
+                        PlanLiteral::Int64(1),
+                        PlanLiteral::Int64(2),
+                        PlanLiteral::Int64(0),
+                    ],
+                    vec![
+                        PlanLiteral::Int64(1),
+                        PlanLiteral::Int64(3),
+                        PlanLiteral::Int64(5),
+                    ],
+                    vec![
+                        PlanLiteral::Int64(2),
+                        PlanLiteral::Int64(1),
+                        PlanLiteral::Int64(4),
+                    ],
                 ],
             },
             PlanNode::Window {
@@ -3851,4 +3949,1625 @@ fn embedded_plan_window_alias_collision_and_external_lead_default_rejection() {
         Err(e) => e,
     };
     assert_eq!(err.code, ErrorCode::NotSupported);
+}
+
+#[test]
+fn embedded_plan_ir_external_aggregate_distinct() {
+    let mut b = UdfRegistry::builder();
+    b.register_aggregate(Arc::new(LatchSumUdaf)).unwrap();
+    let reg = Arc::new(b.build());
+    let db = Database::open(
+        ":memory:",
+        DatabaseOptions::new()
+            .with_num_threads(2)
+            .with_udf_registry(reg),
+    )
+    .unwrap();
+    let session = db.session(SessionOptions::new()).unwrap();
+
+    // Global DISTINCT over [1, 1, 2, 2, NULL] -> 3 (NOT 6!).
+    let global_plan = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(1),
+        nodes: vec![
+            PlanNode::Values {
+                schema: vec![PlanField {
+                    name: "v".into(),
+                    data_type: PlanType::Int64,
+                    nullable: true,
+                }],
+                rows: vec![
+                    vec![PlanLiteral::Int64(1)],
+                    vec![PlanLiteral::Int64(1)],
+                    vec![PlanLiteral::Int64(2)],
+                    vec![PlanLiteral::Int64(2)],
+                    vec![PlanLiteral::Null(PlanType::Int64)],
+                ],
+            },
+            PlanNode::Aggregate {
+                input: NodeId(0),
+                group_exprs: vec![],
+                aggr_exprs: vec![PlanAggExpr::External {
+                    func: PlanExternalFunc {
+                        namespace: "spark".into(),
+                        name: "LATCH_SUM".into(),
+                        version: 1,
+                        payload: vec![1],
+                    },
+                    args: vec![ExprId(0)],
+                    distinct: true,
+                    filter: None,
+                    alias: "dsum".into(),
+                }],
+                grouping_sets: vec![],
+                default_groups: vec![],
+            },
+        ],
+        exprs: vec![ExprNode::Column { index: 0 }],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    let mut stream = session.execute_plan(&global_plan).unwrap();
+    assert_eq!(
+        collect_all_rows(&mut stream),
+        vec![vec![ScalarValue::Int64(3)]]
+    );
+
+    // Grouped + filtered DISTINCT over multiple groups including all-NULL group.
+    let grouped_plan = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(2),
+        nodes: vec![
+            PlanNode::Values {
+                schema: vec![
+                    PlanField {
+                        name: "g".into(),
+                        data_type: PlanType::Int64,
+                        nullable: false,
+                    },
+                    PlanField {
+                        name: "v".into(),
+                        data_type: PlanType::Int64,
+                        nullable: true,
+                    },
+                    PlanField {
+                        name: "keep".into(),
+                        data_type: PlanType::Boolean,
+                        nullable: false,
+                    },
+                ],
+                rows: vec![
+                    vec![
+                        PlanLiteral::Int64(1),
+                        PlanLiteral::Int64(1),
+                        PlanLiteral::Boolean(true),
+                    ],
+                    vec![
+                        PlanLiteral::Int64(1),
+                        PlanLiteral::Int64(1),
+                        PlanLiteral::Boolean(true),
+                    ],
+                    vec![
+                        PlanLiteral::Int64(1),
+                        PlanLiteral::Int64(2),
+                        PlanLiteral::Boolean(true),
+                    ],
+                    vec![
+                        PlanLiteral::Int64(1),
+                        PlanLiteral::Int64(2),
+                        PlanLiteral::Boolean(true),
+                    ],
+                    vec![
+                        PlanLiteral::Int64(1),
+                        PlanLiteral::Int64(100),
+                        PlanLiteral::Boolean(false),
+                    ],
+                    vec![
+                        PlanLiteral::Int64(1),
+                        PlanLiteral::Null(PlanType::Int64),
+                        PlanLiteral::Boolean(true),
+                    ],
+                    vec![
+                        PlanLiteral::Int64(2),
+                        PlanLiteral::Int64(5),
+                        PlanLiteral::Boolean(true),
+                    ],
+                    vec![
+                        PlanLiteral::Int64(2),
+                        PlanLiteral::Int64(5),
+                        PlanLiteral::Boolean(true),
+                    ],
+                    vec![
+                        PlanLiteral::Int64(3),
+                        PlanLiteral::Null(PlanType::Int64),
+                        PlanLiteral::Boolean(true),
+                    ],
+                    vec![
+                        PlanLiteral::Int64(3),
+                        PlanLiteral::Null(PlanType::Int64),
+                        PlanLiteral::Boolean(true),
+                    ],
+                ],
+            },
+            PlanNode::Aggregate {
+                input: NodeId(0),
+                group_exprs: vec![PlanGroupExpr {
+                    expr: ExprId(0),
+                    alias: "g".into(),
+                }],
+                aggr_exprs: vec![PlanAggExpr::External {
+                    func: PlanExternalFunc {
+                        namespace: "spark".into(),
+                        name: "LATCH_SUM".into(),
+                        version: 1,
+                        payload: vec![1],
+                    },
+                    args: vec![ExprId(1)],
+                    distinct: true,
+                    filter: Some(ExprId(2)),
+                    alias: "dsum".into(),
+                }],
+                grouping_sets: vec![],
+                default_groups: vec![],
+            },
+            PlanNode::Sort {
+                input: NodeId(1),
+                exprs: vec![PlanSortExpr {
+                    expr: ExprId(0),
+                    asc: true,
+                    nulls_first: false,
+                }],
+            },
+        ],
+        exprs: vec![
+            ExprNode::Column { index: 0 },
+            ExprNode::Column { index: 1 },
+            ExprNode::Column { index: 2 },
+        ],
+        scans: vec![],
+        options: PlanOptions::default(),
+    };
+    let mut gstream = session.execute_plan(&grouped_plan).unwrap();
+    assert_eq!(
+        collect_all_rows(&mut gstream),
+        vec![
+            vec![ScalarValue::Int64(1), ScalarValue::Int64(3)],
+            vec![ScalarValue::Int64(2), ScalarValue::Int64(5)],
+            vec![ScalarValue::Int64(3), ScalarValue::Null(DataType::Int64)],
+        ]
+    );
+}
+
+#[test]
+fn embedded_plan_ir_variant_wire_format_binary_round_trips_losslessly_over_arrow_c_stream() {
+    use goose_io::arrow_ffi::import_arrow_stream;
+    use goose_ir::variant::{VariantBuilder, VariantValue};
+    use goose_plan::PlanVariantWireFormat;
+
+    let mut nested = VariantBuilder::new();
+    nested.begin_array();
+    nested.add_f64(f64::NAN);
+    nested.add_f64(f64::INFINITY);
+    nested.add_f64(f64::NEG_INFINITY);
+    nested.add_decimal128(12345678901234567890123456789012345678_i128, 10);
+    nested.add_date32(19_800);
+    nested.add_timestamp_micros(1_700_000_000_123_456);
+    nested.add_binary(&[0x00, 0xde, 0xad, 0xbe, 0xef]).unwrap();
+    nested.add_json_null();
+    nested.end_array().unwrap();
+    let nested_val = nested.finish().unwrap();
+
+    let rows: Vec<Option<VariantValue>> = vec![
+        Some(VariantValue::float(f64::NAN)),
+        Some(VariantValue::float(f64::INFINITY)),
+        Some(VariantValue::float(f64::NEG_INFINITY)),
+        Some(VariantValue::decimal128(
+            12345678901234567890123456789012345678_i128,
+            10,
+        )),
+        Some(VariantValue::date32(19_800)),
+        Some(VariantValue::timestamp_micros(1_700_000_000_123_456)),
+        Some(VariantValue::binary(&[0x00, 0x01, 0xfe, 0xff]).unwrap()),
+        Some(nested_val),
+        Some(VariantValue::json_null()),
+        None,
+    ];
+    let expected_bytes: Vec<Option<Vec<u8>>> = rows
+        .iter()
+        .map(|opt| opt.as_ref().map(|v| v.as_bytes().to_vec()))
+        .collect();
+
+    let in_schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("v", DataType::Variant, true),
+    ]);
+    let in_batch = RowVector::new(
+        Arc::new(in_schema.clone()),
+        vec![
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(0..rows.len() as i64)
+                    .map(ScalarValue::Int64)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Variant,
+                &rows
+                    .into_iter()
+                    .map(|opt| match opt {
+                        Some(v) => ScalarValue::Variant(v),
+                        None => ScalarValue::Null(DataType::Variant),
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let inline_ipc = goose_io::arrow_ipc::encode_batches_to_arrow_ipc_with_options(
+        &in_schema,
+        &[in_batch],
+        goose_io::VariantWireFormat::Binary,
+    )
+    .unwrap();
+
+    let db = Database::open(":memory:", DatabaseOptions::new()).unwrap();
+    let session = db.session(SessionOptions::new()).unwrap();
+    let plan = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(0),
+        nodes: vec![PlanNode::TableScan {
+            scan_id: 0,
+            projection: None,
+            expected_schema: None,
+        }],
+        exprs: vec![],
+        scans: vec![ScanBinding::InlineArrow {
+            arrow_ipc: inline_ipc,
+        }],
+        options: PlanOptions {
+            variant_wire_format: Some(PlanVariantWireFormat::Binary),
+            ..PlanOptions::default()
+        },
+    };
+    let qstream = session.execute_plan(&plan).unwrap();
+    assert_eq!(
+        qstream.variant_wire_format(),
+        goose_io::VariantWireFormat::Binary
+    );
+    let mut c_stream = qstream.into_arrow_c_stream().unwrap();
+    // SAFETY: `c_stream` was just created by `QueryStream::into_arrow_c_stream`.
+    let (out_schema, out_batches) = unsafe { import_arrow_stream(&mut c_stream) }.unwrap();
+    assert_eq!(out_schema.field(1).data_type, DataType::Variant);
+    let mut actual: Vec<Option<Vec<u8>>> = Vec::new();
+    for b in out_batches {
+        let b = b.into_compact();
+        for r in 0..b.num_rows {
+            if b.columns[1].is_null(r) {
+                actual.push(None);
+            } else if let ScalarValue::Variant(v) = b.columns[1].get_scalar(r) {
+                actual.push(Some(v.as_bytes().to_vec()));
+            } else {
+                panic!("expected Variant");
+            }
+        }
+    }
+    assert_eq!(actual, expected_bytes);
+}
+
+#[test]
+fn embedded_plan_ir_external_distinct_real_disk_spill_global_hot_and_multi_group() {
+    // Multi-arg external aggregate: sums `(a * 1000 + b)` across distinct `(a, b)` pairs.
+    struct PairSumUdaf;
+    struct PairSumBound;
+    #[derive(Default)]
+    struct PairSumAcc {
+        sums: Vec<i64>,
+        has: Vec<bool>,
+    }
+    impl AggregateUdf for PairSumUdaf {
+        fn id(&self) -> FunctionId {
+            FunctionId::new("spark", "PAIR_SUM", 1)
+        }
+        fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+            if req.argument_types == [DataType::Int64, DataType::Int64] {
+                Ok(ResolvedSignature {
+                    argument_types: vec![DataType::Int64, DataType::Int64],
+                })
+            } else {
+                Err(UdfValueError::InvalidArgument("expected (Int64, Int64)".into()).into())
+            }
+        }
+        fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+            Ok(vec![])
+        }
+        fn restore(
+            &self,
+            _arg_types: &[DataType],
+            _payload: &[u8],
+        ) -> Result<(AggregateFacts, Arc<dyn BoundAggregate>), UdfError> {
+            Ok((
+                AggregateFacts {
+                    return_type: DataType::Int64,
+                    nullable: true,
+                    state_fields: vec![
+                        StateField {
+                            name: "sum".into(),
+                            data_type: DataType::Int64,
+                            nullable: false,
+                        },
+                        StateField {
+                            name: "has".into(),
+                            data_type: DataType::Boolean,
+                            nullable: false,
+                        },
+                    ],
+                    bytes_per_group: 16,
+                },
+                Arc::new(PairSumBound),
+            ))
+        }
+    }
+    impl BoundAggregate for PairSumBound {
+        fn create_accumulator(&self) -> Box<dyn GroupsAccumulator> {
+            Box::new(PairSumAcc::default())
+        }
+    }
+    impl GroupsAccumulator for PairSumAcc {
+        fn resize(&mut self, total_groups: usize) {
+            self.sums.resize(total_groups, 0);
+            self.has.resize(total_groups, false);
+        }
+        fn update_batch(
+            &mut self,
+            args: &[&Vector],
+            group_ids: &[u32],
+            active: Option<&SelectivityVector>,
+            _ctx: &EvalContext<'_>,
+        ) -> Result<(), UdfError> {
+            for (row, &gid) in group_ids.iter().enumerate() {
+                if active.is_some_and(|a| !a.is_selected(row)) {
+                    continue;
+                }
+                if let (ScalarValue::Int64(a), ScalarValue::Int64(b)) =
+                    (args[0].get_scalar(row), args[1].get_scalar(row))
+                {
+                    let g = gid as usize;
+                    self.sums[g] += a * 1000 + b;
+                    self.has[g] = true;
+                }
+            }
+            Ok(())
+        }
+        fn merge_batch(
+            &mut self,
+            states: &[&Vector],
+            group_ids: &[u32],
+            active: Option<&SelectivityVector>,
+            _ctx: &EvalContext<'_>,
+        ) -> Result<(), UdfError> {
+            for (row, &gid) in group_ids.iter().enumerate() {
+                if active.is_some_and(|a| !a.is_selected(row)) {
+                    continue;
+                }
+                if let (ScalarValue::Int64(s), ScalarValue::Boolean(h)) =
+                    (states[0].get_scalar(row), states[1].get_scalar(row))
+                    && h
+                {
+                    let g = gid as usize;
+                    self.sums[g] += s;
+                    self.has[g] = true;
+                }
+            }
+            Ok(())
+        }
+        fn emit_state(&self, _ctx: &EvalContext<'_>) -> Result<Vec<Vector>, UdfError> {
+            let s: Vec<_> = self.sums.iter().copied().map(ScalarValue::Int64).collect();
+            let h: Vec<_> = self.has.iter().copied().map(ScalarValue::Boolean).collect();
+            Ok(vec![
+                Vector::from_scalars(&DataType::Int64, &s).unwrap(),
+                Vector::from_scalars(&DataType::Boolean, &h).unwrap(),
+            ])
+        }
+        fn evaluate(&self, _ctx: &EvalContext<'_>) -> Result<Vector, UdfError> {
+            let vals: Vec<_> = self
+                .sums
+                .iter()
+                .zip(&self.has)
+                .map(|(&s, &h)| {
+                    if h {
+                        ScalarValue::Int64(s)
+                    } else {
+                        ScalarValue::Null(DataType::Int64)
+                    }
+                })
+                .collect();
+            Ok(Vector::from_scalars(&DataType::Int64, &vals).unwrap())
+        }
+    }
+
+    let mut reg_b = UdfRegistry::builder();
+    reg_b.register_aggregate(Arc::new(LatchSumUdaf)).unwrap();
+    reg_b.register_aggregate(Arc::new(PairSumUdaf)).unwrap();
+    let registry = Arc::new(reg_b.build());
+
+    // Write a Parquet dataset so the table doesn't consume memory_limit_bytes before HashAgg.
+    let dir = tempfile::tempdir().unwrap();
+    let parquet_path = dir.path().join("distinct_spill.parquet");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("g", DataType::Int64, false),
+        Field::new("a", DataType::Int64, true),
+        Field::new("b", DataType::Int64, true),
+        Field::new("keep", DataType::Boolean, false),
+    ]));
+    // 6000 rows: group 0 is a hot group with 2000 distinct pairs (each repeated twice = 4000 rows)
+    // plus 500 filtered-out rows; groups 1..=50 each have 20 distinct pairs (each repeated twice).
+    let mut g_vals = Vec::new();
+    let mut a_vals = Vec::new();
+    let mut b_vals = Vec::new();
+    let mut k_vals = Vec::new();
+    for i in 0..2000_i64 {
+        for _ in 0..2 {
+            g_vals.push(ScalarValue::Int64(0));
+            a_vals.push(ScalarValue::Int64(i));
+            b_vals.push(ScalarValue::Int64(i % 7));
+            k_vals.push(ScalarValue::Boolean(true));
+        }
+    }
+    for i in 0..500_i64 {
+        g_vals.push(ScalarValue::Int64(0));
+        a_vals.push(ScalarValue::Int64(100_000 + i));
+        b_vals.push(ScalarValue::Int64(9));
+        k_vals.push(ScalarValue::Boolean(false));
+    }
+    for grp in 1..=50_i64 {
+        for j in 0..20_i64 {
+            for _ in 0..2 {
+                g_vals.push(ScalarValue::Int64(grp));
+                a_vals.push(ScalarValue::Int64(grp * 100 + j));
+                b_vals.push(ScalarValue::Int64(j));
+                k_vals.push(ScalarValue::Boolean(true));
+            }
+        }
+    }
+    let batch = RowVector::new(
+        schema.clone(),
+        vec![
+            Vector::from_scalars(&DataType::Int64, &g_vals).unwrap(),
+            Vector::from_scalars(&DataType::Int64, &a_vals).unwrap(),
+            Vector::from_scalars(&DataType::Int64, &b_vals).unwrap(),
+            Vector::from_scalars(&DataType::Boolean, &k_vals).unwrap(),
+        ],
+    )
+    .unwrap();
+    goose_io::write_parquet_file(&parquet_path, &schema, &[batch], 1024).unwrap();
+    let loc = parquet_path.to_string_lossy().into_owned();
+
+    let unbounded_db = Database::open(
+        ":memory:",
+        DatabaseOptions::new()
+            .with_num_threads(2)
+            .with_udf_registry(Arc::clone(&registry)),
+    )
+    .unwrap();
+    let unbounded_session = unbounded_db.session(SessionOptions::new()).unwrap();
+
+    // Very tight 128 KiB memory limit with scratch dir forces real disk spill into `finish_group()`!
+    let spill_dir = tempfile::tempdir().unwrap();
+    let spill_db = Database::open(
+        ":memory:",
+        DatabaseOptions::new()
+            .with_num_threads(2)
+            .with_scratch_dir(spill_dir.path())
+            .with_memory_limit_bytes(128 * 1024)
+            .with_udf_registry(Arc::clone(&registry)),
+    )
+    .unwrap();
+    let spill_session = spill_db
+        .session(
+            SessionOptions::new()
+                .with_memory_limit_bytes(128 * 1024)
+                .with_num_threads(2),
+        )
+        .unwrap();
+
+    // 1. Global (no group keys) single-arg DISTINCT external aggregate under forced disk spill!
+    let global_plan = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(1),
+        nodes: vec![
+            PlanNode::TableScan {
+                scan_id: 0,
+                projection: None,
+                expected_schema: None,
+            },
+            PlanNode::Aggregate {
+                input: NodeId(0),
+                group_exprs: vec![],
+                aggr_exprs: vec![PlanAggExpr::External {
+                    func: PlanExternalFunc {
+                        namespace: "spark".into(),
+                        name: "LATCH_SUM".into(),
+                        version: 1,
+                        payload: vec![1],
+                    },
+                    args: vec![ExprId(0)],
+                    distinct: true,
+                    filter: Some(ExprId(1)),
+                    alias: "dsum".into(),
+                }],
+                grouping_sets: vec![],
+                default_groups: vec![],
+            },
+        ],
+        exprs: vec![ExprNode::Column { index: 1 }, ExprNode::Column { index: 3 }],
+        scans: vec![ScanBinding::ParquetFiles {
+            locations: vec![loc.clone()],
+        }],
+        options: PlanOptions::default(),
+    };
+    let expected_global =
+        collect_all_rows(&mut unbounded_session.execute_plan(&global_plan).unwrap());
+    let spilled_global = collect_all_rows(&mut spill_session.execute_plan(&global_plan).unwrap());
+    assert_eq!(
+        spilled_global, expected_global,
+        "global DISTINCT external agg under forced spill must match unbounded in-memory"
+    );
+
+    // 2. Single hot group + multi-group multi-arg DISTINCT external agg with FILTER under forced spill!
+    let grouped_multi_arg_plan = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(2),
+        nodes: vec![
+            PlanNode::TableScan {
+                scan_id: 0,
+                projection: None,
+                expected_schema: None,
+            },
+            PlanNode::Aggregate {
+                input: NodeId(0),
+                group_exprs: vec![PlanGroupExpr {
+                    expr: ExprId(0),
+                    alias: "g".into(),
+                }],
+                aggr_exprs: vec![PlanAggExpr::External {
+                    func: PlanExternalFunc {
+                        namespace: "spark".into(),
+                        name: "PAIR_SUM".into(),
+                        version: 1,
+                        payload: vec![],
+                    },
+                    args: vec![ExprId(1), ExprId(2)],
+                    distinct: true,
+                    filter: Some(ExprId(3)),
+                    alias: "psum".into(),
+                }],
+                grouping_sets: vec![],
+                default_groups: vec![],
+            },
+            PlanNode::Sort {
+                input: NodeId(1),
+                exprs: vec![PlanSortExpr {
+                    expr: ExprId(0),
+                    asc: true,
+                    nulls_first: false,
+                }],
+            },
+        ],
+        exprs: vec![
+            ExprNode::Column { index: 0 },
+            ExprNode::Column { index: 1 },
+            ExprNode::Column { index: 2 },
+            ExprNode::Column { index: 3 },
+        ],
+        scans: vec![ScanBinding::ParquetFiles {
+            locations: vec![loc],
+        }],
+        options: PlanOptions::default(),
+    };
+    let expected_grouped = collect_all_rows(
+        &mut unbounded_session
+            .execute_plan(&grouped_multi_arg_plan)
+            .unwrap(),
+    );
+    let spilled_grouped =
+        collect_all_rows(&mut spill_session.execute_plan(&grouped_multi_arg_plan).unwrap());
+    assert_eq!(spilled_grouped.len(), 51);
+    assert_eq!(
+        spilled_grouped, expected_grouped,
+        "hot + multi-group multi-arg DISTINCT external agg under forced spill must match unbounded"
+    );
+}
+
+#[test]
+fn embedded_plan_ir_external_distinct_fatal_error_cancel_filter_and_float_canon() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    // Configurable UDAF for testing P2-1 (one-shot fatal ResourceExhausted), P2-2 (4095/4096/4097
+    // cancellation & update/evaluate failures), and Minor 1 (-0.0 -> +0.0 canonicalization).
+    #[derive(Clone)]
+    struct ProbeConfig {
+        fail_update_on_call: Option<usize>,
+        fail_update_fatal_resource: bool,
+        fail_evaluate: bool,
+        cancel_on_update_call: Option<(usize, Arc<dyn Fn() + Send + Sync>)>,
+        acc_created: Arc<AtomicUsize>,
+        update_calls: Arc<AtomicUsize>,
+        eval_calls: Arc<AtomicUsize>,
+        saw_neg_zero: Arc<AtomicBool>,
+        saw_non_canonical_nan: Arc<AtomicBool>,
+    }
+    struct ProbeUdaf {
+        name: &'static str,
+        arg_ty: DataType,
+        cfg: ProbeConfig,
+    }
+    struct ProbeBound(ProbeConfig);
+    struct ProbeAcc {
+        cfg: ProbeConfig,
+        count: Vec<i64>,
+    }
+    impl AggregateUdf for ProbeUdaf {
+        fn id(&self) -> FunctionId {
+            FunctionId::new("spark", self.name, 1)
+        }
+        fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+            if req.argument_types == [self.arg_ty.clone()] {
+                Ok(ResolvedSignature {
+                    argument_types: vec![self.arg_ty.clone()],
+                })
+            } else {
+                Err(UdfValueError::InvalidArgument("type mismatch".into()).into())
+            }
+        }
+        fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+            Ok(vec![])
+        }
+        fn restore(
+            &self,
+            _arg_types: &[DataType],
+            _payload: &[u8],
+        ) -> Result<(AggregateFacts, Arc<dyn BoundAggregate>), UdfError> {
+            Ok((
+                AggregateFacts {
+                    return_type: DataType::Int64,
+                    nullable: false,
+                    state_fields: vec![StateField {
+                        name: "cnt".into(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    }],
+                    bytes_per_group: 8,
+                },
+                Arc::new(ProbeBound(self.cfg.clone())),
+            ))
+        }
+    }
+    impl BoundAggregate for ProbeBound {
+        fn create_accumulator(&self) -> Box<dyn GroupsAccumulator> {
+            self.0.acc_created.fetch_add(1, Ordering::SeqCst);
+            Box::new(ProbeAcc {
+                cfg: self.0.clone(),
+                count: Vec::new(),
+            })
+        }
+    }
+    impl GroupsAccumulator for ProbeAcc {
+        fn resize(&mut self, total_groups: usize) {
+            self.count.resize(total_groups, 0);
+        }
+        fn update_batch(
+            &mut self,
+            args: &[&Vector],
+            group_ids: &[u32],
+            active: Option<&SelectivityVector>,
+            _ctx: &EvalContext<'_>,
+        ) -> Result<(), UdfError> {
+            let call_num = self.cfg.update_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Some((target, ref cancel_fn)) = self.cfg.cancel_on_update_call
+                && call_num == target
+            {
+                cancel_fn();
+            }
+            if self.cfg.fail_update_on_call == Some(call_num) {
+                if self.cfg.fail_update_fatal_resource {
+                    return Err(UdfError::Fatal(UdfFatalError::ResourceExhausted(
+                        "one-shot fatal UDF resource error".into(),
+                    )));
+                }
+                return Err(UdfValueError::InvalidArgument("update failed".into()).into());
+            }
+            for (row, &gid) in group_ids.iter().enumerate() {
+                if active.is_some_and(|a| !a.is_selected(row)) {
+                    continue;
+                }
+                if let ScalarValue::Float64(x) = args[0].get_scalar(row) {
+                    if x == 0.0 && x.is_sign_negative() {
+                        self.cfg.saw_neg_zero.store(true, Ordering::SeqCst);
+                    }
+                    if x.is_nan() && x.to_bits() != f64::NAN.to_bits() {
+                        self.cfg.saw_non_canonical_nan.store(true, Ordering::SeqCst);
+                    }
+                }
+                self.count[gid as usize] += 1;
+            }
+            Ok(())
+        }
+        fn merge_batch(
+            &mut self,
+            states: &[&Vector],
+            group_ids: &[u32],
+            _active: Option<&SelectivityVector>,
+            _ctx: &EvalContext<'_>,
+        ) -> Result<(), UdfError> {
+            for (row, &gid) in group_ids.iter().enumerate() {
+                if let ScalarValue::Int64(c) = states[0].get_scalar(row) {
+                    self.count[gid as usize] += c;
+                }
+            }
+            Ok(())
+        }
+        fn emit_state(&self, _ctx: &EvalContext<'_>) -> Result<Vec<Vector>, UdfError> {
+            let v: Vec<_> = self.count.iter().copied().map(ScalarValue::Int64).collect();
+            Ok(vec![Vector::from_scalars(&DataType::Int64, &v).unwrap()])
+        }
+        fn evaluate(&self, _ctx: &EvalContext<'_>) -> Result<Vector, UdfError> {
+            self.cfg.eval_calls.fetch_add(1, Ordering::SeqCst);
+            if self.cfg.fail_evaluate {
+                return Err(UdfValueError::InvalidArgument("evaluate failed".into()).into());
+            }
+            let v: Vec<_> = self.count.iter().copied().map(ScalarValue::Int64).collect();
+            Ok(Vector::from_scalars(&DataType::Int64, &v).unwrap())
+        }
+    }
+
+    // Helper: deterministic ExternalScalar over Variant (for P2-4 FILTER pre-projection).
+    struct VariantIsValidUdf;
+    struct VariantIsValidBound;
+    struct VariantIsValidState;
+    impl ScalarUdf for VariantIsValidUdf {
+        fn id(&self) -> FunctionId {
+            FunctionId::new("spark", "EXT_IS_VALID", 1)
+        }
+        fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+            if req.argument_types == [DataType::Variant] {
+                Ok(ResolvedSignature {
+                    argument_types: vec![DataType::Variant],
+                })
+            } else {
+                Err(UdfValueError::InvalidArgument("expected (Variant)".into()).into())
+            }
+        }
+        fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+            Ok(vec![])
+        }
+        fn restore(
+            &self,
+            _arg_types: &[DataType],
+            _payload: &[u8],
+        ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+            Ok((
+                UdfFacts {
+                    return_type: DataType::Boolean,
+                    volatility: Volatility::Immutable,
+                    fallibility: Fallibility::Infallible,
+                    nullable: false,
+                    null_handling: NullHandling::CalledOnNullInput,
+                },
+                Arc::new(VariantIsValidBound),
+            ))
+        }
+    }
+    impl BoundUdf for VariantIsValidBound {
+        fn create_state(&self, _ctx: &DriverContext) -> Result<Box<dyn UdfState>, UdfError> {
+            Ok(Box::new(VariantIsValidState))
+        }
+    }
+    impl UdfState for VariantIsValidState {
+        fn invoke(
+            &mut self,
+            batch: &ScalarBatch<'_>,
+            _ctx: &EvalContext<'_>,
+        ) -> Result<Vector, UdfError> {
+            let vals: Vec<_> = (0..batch.rows())
+                .map(|i| match batch.args()[0].get_scalar(i) {
+                    ScalarValue::Variant(v) => ScalarValue::Boolean(!matches!(
+                        v.as_ref(),
+                        goose_ir::variant::VariantRef::JsonNull
+                    )),
+                    _ => ScalarValue::Boolean(false),
+                })
+                .collect();
+            Ok(Vector::from_scalars(&DataType::Boolean, &vals).unwrap())
+        }
+    }
+
+    // 1. P2-1: Multi-driver, multi-batch, 4097 unique tuples: one-shot fatal ResourceExhausted
+    //    on the 2nd update_batch chunk MUST abort immediately without serial retry!
+    {
+        let cfg = ProbeConfig {
+            fail_update_on_call: Some(2),
+            fail_update_fatal_resource: true,
+            fail_evaluate: false,
+            cancel_on_update_call: None,
+            acc_created: Arc::new(AtomicUsize::new(0)),
+            update_calls: Arc::new(AtomicUsize::new(0)),
+            eval_calls: Arc::new(AtomicUsize::new(0)),
+            saw_neg_zero: Arc::new(AtomicBool::new(false)),
+            saw_non_canonical_nan: Arc::new(AtomicBool::new(false)),
+        };
+        let mut rb = UdfRegistry::builder();
+        rb.register_aggregate(Arc::new(ProbeUdaf {
+            name: "PROBE_FATAL",
+            arg_ty: DataType::Int64,
+            cfg: cfg.clone(),
+        }))
+        .unwrap();
+        let db = Database::open(
+            ":memory:",
+            DatabaseOptions::new()
+                .with_num_threads(2)
+                .with_memory_limit_bytes(64 * 1024 * 1024)
+                .with_udf_registry(Arc::new(rb.build())),
+        )
+        .unwrap();
+        let session = db
+            .session(
+                SessionOptions::new()
+                    .with_num_threads(2)
+                    .with_memory_limit_bytes(64 * 1024 * 1024),
+            )
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+        // Split 4097 unique values across 4 memory batches so aggregate_parallel runs with 2 drivers!
+        let mut batches = Vec::new();
+        for chunk in (0..4097_i64).collect::<Vec<_>>().chunks(1025) {
+            let vals: Vec<_> = chunk.iter().copied().map(ScalarValue::Int64).collect();
+            batches.push(
+                RowVector::new(
+                    schema.clone(),
+                    vec![Vector::from_scalars(&DataType::Int64, &vals).unwrap()],
+                )
+                .unwrap(),
+            );
+        }
+        session.register("t_fatal", batches).unwrap();
+        let plan = PlanEnvelope {
+            protocol_version: PLAN_PROTOCOL_VERSION,
+            root: NodeId(1),
+            nodes: vec![
+                PlanNode::TableScan {
+                    scan_id: 0,
+                    projection: None,
+                    expected_schema: None,
+                },
+                PlanNode::Aggregate {
+                    input: NodeId(0),
+                    group_exprs: vec![],
+                    aggr_exprs: vec![PlanAggExpr::External {
+                        func: PlanExternalFunc {
+                            namespace: "spark".into(),
+                            name: "PROBE_FATAL".into(),
+                            version: 1,
+                            payload: vec![],
+                        },
+                        args: vec![ExprId(0)],
+                        distinct: true,
+                        filter: None,
+                        alias: "c".into(),
+                    }],
+                    grouping_sets: vec![],
+                    default_groups: vec![],
+                },
+            ],
+            exprs: vec![ExprNode::Column { index: 0 }],
+            scans: vec![ScanBinding::CatalogTable {
+                name: "t_fatal".into(),
+                snapshot_id: None,
+            }],
+            options: PlanOptions::default(),
+        };
+        let err = match session.execute_plan(&plan) {
+            Ok(mut s) => {
+                let mut e = None;
+                while let Err(err) = s.next_batch() {
+                    e = Some(err);
+                    break;
+                }
+                e.expect("expected fatal ResourceExhausted error")
+            }
+            Err(e) => e,
+        };
+        assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);
+        assert_eq!(
+            cfg.update_calls.load(Ordering::SeqCst),
+            2,
+            "fatal UDF ResourceExhausted MUST NOT trigger serial retry or extra update_batch calls"
+        );
+        assert_eq!(cfg.eval_calls.load(Ordering::SeqCst), 0);
+    }
+
+    // 2. P2-2: 4095 / 4096 / 4097 unique tuples:
+    //    - 4096 with cancellation during the single (last) update_batch -> MUST NOT call evaluate()!
+    //    - 4095 / 4096 / 4097 normal, update failure, and evaluate failure!
+    for n in [4095_i64, 4096, 4097] {
+        let cancel_slot: Arc<std::sync::OnceLock<Arc<goose_dataframe::Session>>> =
+            Arc::new(std::sync::OnceLock::new());
+        let cancel_slot_cb = Arc::clone(&cancel_slot);
+        let last_chunk_call = usize::from(n > 4096) + 1;
+        let cfg = ProbeConfig {
+            fail_update_on_call: None,
+            fail_update_fatal_resource: false,
+            fail_evaluate: false,
+            cancel_on_update_call: Some((
+                last_chunk_call,
+                Arc::new(move || {
+                    if let Some(s) = cancel_slot_cb.get() {
+                        s.cancel();
+                    }
+                }),
+            )),
+            acc_created: Arc::new(AtomicUsize::new(0)),
+            update_calls: Arc::new(AtomicUsize::new(0)),
+            eval_calls: Arc::new(AtomicUsize::new(0)),
+            saw_neg_zero: Arc::new(AtomicBool::new(false)),
+            saw_non_canonical_nan: Arc::new(AtomicBool::new(false)),
+        };
+        let mut rb = UdfRegistry::builder();
+        rb.register_aggregate(Arc::new(ProbeUdaf {
+            name: "PROBE_CANCEL",
+            arg_ty: DataType::Int64,
+            cfg: cfg.clone(),
+        }))
+        .unwrap();
+        let db = Database::open(
+            ":memory:",
+            DatabaseOptions::new()
+                .with_num_threads(1)
+                .with_udf_registry(Arc::new(rb.build())),
+        )
+        .unwrap();
+        let session = Arc::new(db.session(SessionOptions::new()).unwrap());
+        let _ = cancel_slot.set(Arc::clone(&session));
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+        let vals: Vec<_> = (0..n).map(ScalarValue::Int64).collect();
+        session
+            .register(
+                "t_cancel",
+                vec![
+                    RowVector::new(
+                        schema,
+                        vec![Vector::from_scalars(&DataType::Int64, &vals).unwrap()],
+                    )
+                    .unwrap(),
+                ],
+            )
+            .unwrap();
+        let plan = PlanEnvelope {
+            protocol_version: PLAN_PROTOCOL_VERSION,
+            root: NodeId(1),
+            nodes: vec![
+                PlanNode::TableScan {
+                    scan_id: 0,
+                    projection: None,
+                    expected_schema: None,
+                },
+                PlanNode::Aggregate {
+                    input: NodeId(0),
+                    group_exprs: vec![],
+                    aggr_exprs: vec![PlanAggExpr::External {
+                        func: PlanExternalFunc {
+                            namespace: "spark".into(),
+                            name: "PROBE_CANCEL".into(),
+                            version: 1,
+                            payload: vec![],
+                        },
+                        args: vec![ExprId(0)],
+                        distinct: true,
+                        filter: None,
+                        alias: "c".into(),
+                    }],
+                    grouping_sets: vec![],
+                    default_groups: vec![],
+                },
+            ],
+            exprs: vec![ExprNode::Column { index: 0 }],
+            scans: vec![ScanBinding::CatalogTable {
+                name: "t_cancel".into(),
+                snapshot_id: None,
+            }],
+            options: PlanOptions::default(),
+        };
+        let err = match session.execute_plan(&plan) {
+            Ok(mut s) => s.next_batch().unwrap_err(),
+            Err(e) => e,
+        };
+        assert_eq!(
+            err.code,
+            ErrorCode::Cancelled,
+            "expected Cancelled for n={n}"
+        );
+        assert_eq!(
+            cfg.eval_calls.load(Ordering::SeqCst),
+            0,
+            "evaluate() MUST NOT be called after cancellation on n={n}"
+        );
+    }
+
+    // 2b. Evaluate failure on 4096 unique tuples & update failure on 4097 unique tuples.
+    for (n, fail_update, fail_eval) in [(4096_i64, None, true), (4097_i64, Some(2), false)] {
+        let cfg = ProbeConfig {
+            fail_update_on_call: fail_update,
+            fail_update_fatal_resource: false,
+            fail_evaluate: fail_eval,
+            cancel_on_update_call: None,
+            acc_created: Arc::new(AtomicUsize::new(0)),
+            update_calls: Arc::new(AtomicUsize::new(0)),
+            eval_calls: Arc::new(AtomicUsize::new(0)),
+            saw_neg_zero: Arc::new(AtomicBool::new(false)),
+            saw_non_canonical_nan: Arc::new(AtomicBool::new(false)),
+        };
+        let mut rb = UdfRegistry::builder();
+        rb.register_aggregate(Arc::new(ProbeUdaf {
+            name: "PROBE_FAIL",
+            arg_ty: DataType::Int64,
+            cfg,
+        }))
+        .unwrap();
+        let db = Database::open(
+            ":memory:",
+            DatabaseOptions::new()
+                .with_num_threads(1)
+                .with_udf_registry(Arc::new(rb.build())),
+        )
+        .unwrap();
+        let session = db.session(SessionOptions::new()).unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+        let vals: Vec<_> = (0..n).map(ScalarValue::Int64).collect();
+        session
+            .register(
+                "t_fail",
+                vec![
+                    RowVector::new(
+                        schema,
+                        vec![Vector::from_scalars(&DataType::Int64, &vals).unwrap()],
+                    )
+                    .unwrap(),
+                ],
+            )
+            .unwrap();
+        let plan = PlanEnvelope {
+            protocol_version: PLAN_PROTOCOL_VERSION,
+            root: NodeId(1),
+            nodes: vec![
+                PlanNode::TableScan {
+                    scan_id: 0,
+                    projection: None,
+                    expected_schema: None,
+                },
+                PlanNode::Aggregate {
+                    input: NodeId(0),
+                    group_exprs: vec![],
+                    aggr_exprs: vec![PlanAggExpr::External {
+                        func: PlanExternalFunc {
+                            namespace: "spark".into(),
+                            name: "PROBE_FAIL".into(),
+                            version: 1,
+                            payload: vec![],
+                        },
+                        args: vec![ExprId(0)],
+                        distinct: true,
+                        filter: None,
+                        alias: "c".into(),
+                    }],
+                    grouping_sets: vec![],
+                    default_groups: vec![],
+                },
+            ],
+            exprs: vec![ExprNode::Column { index: 0 }],
+            scans: vec![ScanBinding::CatalogTable {
+                name: "t_fail".into(),
+                snapshot_id: None,
+            }],
+            options: PlanOptions::default(),
+        };
+        let err = match session.execute_plan(&plan) {
+            Ok(mut s) => s.next_batch().unwrap_err(),
+            Err(e) => e,
+        };
+        assert_eq!(err.code, ErrorCode::InvalidSql);
+    }
+
+    // 3. P2-4 & Minor 1:
+    //    - EXT_SUM(DISTINCT x) FILTER (WHERE EXT_IS_VALID(v)) compiles and executes cleanly!
+    //    - Float64 `-0.0` inserted first into DISTINCT set is canonicalized to `+0.0`!
+    {
+        let f_cfg = ProbeConfig {
+            fail_update_on_call: None,
+            fail_update_fatal_resource: false,
+            fail_evaluate: false,
+            cancel_on_update_call: None,
+            acc_created: Arc::new(AtomicUsize::new(0)),
+            update_calls: Arc::new(AtomicUsize::new(0)),
+            eval_calls: Arc::new(AtomicUsize::new(0)),
+            saw_neg_zero: Arc::new(AtomicBool::new(false)),
+            saw_non_canonical_nan: Arc::new(AtomicBool::new(false)),
+        };
+        let mut rb = UdfRegistry::builder();
+        rb.register_scalar(Arc::new(VariantIsValidUdf)).unwrap();
+        rb.register_aggregate(Arc::new(LatchSumUdaf)).unwrap();
+        rb.register_aggregate(Arc::new(ProbeUdaf {
+            name: "PROBE_F64",
+            arg_ty: DataType::Float64,
+            cfg: f_cfg.clone(),
+        }))
+        .unwrap();
+        let db = Database::open(
+            ":memory:",
+            DatabaseOptions::new()
+                .with_num_threads(2)
+                .with_udf_registry(Arc::new(rb.build())),
+        )
+        .unwrap();
+        let session = db.session(SessionOptions::new()).unwrap();
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("x", DataType::Int64, false),
+            Field::new("v", DataType::Variant, true),
+            Field::new("f", DataType::Float64, false),
+        ]));
+        let batch = RowVector::new(
+            schema,
+            vec![
+                Vector::from_scalars(
+                    &DataType::Int64,
+                    &[
+                        ScalarValue::Int64(10),
+                        ScalarValue::Int64(10),
+                        ScalarValue::Int64(20),
+                        ScalarValue::Int64(999),
+                    ],
+                )
+                .unwrap(),
+                Vector::from_scalars(
+                    &DataType::Variant,
+                    &[
+                        ScalarValue::Variant(goose_ir::variant::VariantValue::int(1)),
+                        ScalarValue::Variant(goose_ir::variant::VariantValue::int(2)),
+                        ScalarValue::Variant(goose_ir::variant::VariantValue::int(3)),
+                        ScalarValue::Variant(goose_ir::variant::VariantValue::json_null()),
+                    ],
+                )
+                .unwrap(),
+                Vector::from_scalars(
+                    &DataType::Float64,
+                    &[
+                        ScalarValue::Float64(-0.0),
+                        ScalarValue::Float64(0.0),
+                        ScalarValue::Float64(f64::NAN),
+                        ScalarValue::Float64(f64::from_bits(0x7ff8_0000_0000_0001)),
+                    ],
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        session.register("t_filter_float", vec![batch]).unwrap();
+
+        let plan = PlanEnvelope {
+            protocol_version: PLAN_PROTOCOL_VERSION,
+            root: NodeId(1),
+            nodes: vec![
+                PlanNode::TableScan {
+                    scan_id: 0,
+                    projection: None,
+                    expected_schema: None,
+                },
+                PlanNode::Aggregate {
+                    input: NodeId(0),
+                    group_exprs: vec![],
+                    aggr_exprs: vec![
+                        PlanAggExpr::External {
+                            func: PlanExternalFunc {
+                                namespace: "spark".into(),
+                                name: "LATCH_SUM".into(),
+                                version: 1,
+                                payload: vec![1],
+                            },
+                            args: vec![ExprId(0)],
+                            distinct: true,
+                            filter: Some(ExprId(2)),
+                            alias: "filtered_dsum".into(),
+                        },
+                        PlanAggExpr::External {
+                            func: PlanExternalFunc {
+                                namespace: "spark".into(),
+                                name: "PROBE_F64".into(),
+                                version: 1,
+                                payload: vec![],
+                            },
+                            args: vec![ExprId(3)],
+                            distinct: true,
+                            filter: None,
+                            alias: "distinct_f64_cnt".into(),
+                        },
+                    ],
+                    grouping_sets: vec![],
+                    default_groups: vec![],
+                },
+            ],
+            exprs: vec![
+                ExprNode::Column { index: 0 },
+                ExprNode::Column { index: 1 },
+                ExprNode::ExternalScalar {
+                    func: PlanExternalFunc {
+                        namespace: "spark".into(),
+                        name: "EXT_IS_VALID".into(),
+                        version: 1,
+                        payload: vec![],
+                    },
+                    args: vec![ExprId(1)],
+                },
+                ExprNode::Column { index: 2 },
+            ],
+            scans: vec![ScanBinding::CatalogTable {
+                name: "t_filter_float".into(),
+                snapshot_id: None,
+            }],
+            options: PlanOptions::default(),
+        };
+        let mut s = session.execute_plan(&plan).unwrap();
+        let rows = collect_all_rows(&mut s);
+        // 10 (deduped) + 20 = 30 (999 filtered out because Variant::Null -> EXT_IS_VALID=false);
+        // distinct_f64_cnt = 2 ({+0.0, NaN}), and UDAF MUST NOT observe `-0.0`!
+        assert_eq!(
+            rows,
+            vec![vec![ScalarValue::Int64(30), ScalarValue::Int64(2)]]
+        );
+        assert!(
+            !f_cfg.saw_neg_zero.load(Ordering::SeqCst),
+            "DISTINCT SeenSet must canonicalize -0.0 to +0.0 before passing to UDAF"
+        );
+    }
+
+    // 4. Round 2 P1-2: Forced disk spill of Float64 DISTINCT external aggregate MUST also
+    //    canonicalize `-0.0 -> +0.0` and NaN identically to in-memory execution!
+    {
+        let mem_cfg = ProbeConfig {
+            fail_update_on_call: None,
+            fail_update_fatal_resource: false,
+            fail_evaluate: false,
+            cancel_on_update_call: None,
+            acc_created: Arc::new(AtomicUsize::new(0)),
+            update_calls: Arc::new(AtomicUsize::new(0)),
+            eval_calls: Arc::new(AtomicUsize::new(0)),
+            saw_neg_zero: Arc::new(AtomicBool::new(false)),
+            saw_non_canonical_nan: Arc::new(AtomicBool::new(false)),
+        };
+        let spill_cfg = ProbeConfig {
+            fail_update_on_call: None,
+            fail_update_fatal_resource: false,
+            fail_evaluate: false,
+            cancel_on_update_call: None,
+            acc_created: Arc::new(AtomicUsize::new(0)),
+            update_calls: Arc::new(AtomicUsize::new(0)),
+            eval_calls: Arc::new(AtomicUsize::new(0)),
+            saw_neg_zero: Arc::new(AtomicBool::new(false)),
+            saw_non_canonical_nan: Arc::new(AtomicBool::new(false)),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let pq_path = dir.path().join("float_distinct_spill.parquet");
+        let schema = Arc::new(Schema::new(vec![Field::new("f", DataType::Float64, false)]));
+        // 6000 rows: start with `-0.0` (so a non-canonicalizing SetOperation would pick `-0.0`
+        // as representative!), followed by `+0.0`, NaN variants, and 3000 distinct floats to
+        // force spill under a 128 KiB pool.
+        let mut f_vals = Vec::with_capacity(6004);
+        f_vals.push(ScalarValue::Float64(-0.0));
+        f_vals.push(ScalarValue::Float64(0.0));
+        f_vals.push(ScalarValue::Float64(f64::from_bits(0x7ff8_0000_0000_0001)));
+        f_vals.push(ScalarValue::Float64(f64::NAN));
+        for i in 1..=3000_i64 {
+            f_vals.push(ScalarValue::Float64(i as f64));
+            f_vals.push(ScalarValue::Float64(i as f64));
+        }
+        let batch = RowVector::new(
+            schema.clone(),
+            vec![Vector::from_scalars(&DataType::Float64, &f_vals).unwrap()],
+        )
+        .unwrap();
+        goose_io::write_parquet_file(&pq_path, &schema, &[batch], 1024).unwrap();
+        let loc = pq_path.to_string_lossy().into_owned();
+
+        let run_float_distinct =
+            |cfg: ProbeConfig, mem_limit: Option<usize>, scratch: Option<&std::path::Path>| {
+                let mut rb = UdfRegistry::builder();
+                rb.register_aggregate(Arc::new(ProbeUdaf {
+                    name: "PROBE_F64_SPILL",
+                    arg_ty: DataType::Float64,
+                    cfg,
+                }))
+                .unwrap();
+                let mut db_opts = DatabaseOptions::new()
+                    .with_num_threads(2)
+                    .with_udf_registry(Arc::new(rb.build()));
+                let mut sess_opts = SessionOptions::new().with_num_threads(2);
+                if let Some(lim) = mem_limit {
+                    db_opts = db_opts.with_memory_limit_bytes(lim);
+                    sess_opts = sess_opts.with_memory_limit_bytes(lim);
+                }
+                if let Some(dir) = scratch {
+                    db_opts = db_opts.with_scratch_dir(dir);
+                }
+                let db = Database::open(":memory:", db_opts).unwrap();
+                let session = db.session(sess_opts).unwrap();
+                let plan = PlanEnvelope {
+                    protocol_version: PLAN_PROTOCOL_VERSION,
+                    root: NodeId(1),
+                    nodes: vec![
+                        PlanNode::TableScan {
+                            scan_id: 0,
+                            projection: None,
+                            expected_schema: None,
+                        },
+                        PlanNode::Aggregate {
+                            input: NodeId(0),
+                            group_exprs: vec![],
+                            aggr_exprs: vec![PlanAggExpr::External {
+                                func: PlanExternalFunc {
+                                    namespace: "spark".into(),
+                                    name: "PROBE_F64_SPILL".into(),
+                                    version: 1,
+                                    payload: vec![],
+                                },
+                                args: vec![ExprId(0)],
+                                distinct: true,
+                                filter: None,
+                                alias: "cnt".into(),
+                            }],
+                            grouping_sets: vec![],
+                            default_groups: vec![],
+                        },
+                    ],
+                    exprs: vec![ExprNode::Column { index: 0 }],
+                    scans: vec![ScanBinding::ParquetFiles {
+                        locations: vec![loc.clone()],
+                    }],
+                    options: PlanOptions::default(),
+                };
+                collect_all_rows(&mut session.execute_plan(&plan).unwrap())
+            };
+
+        let scratch_dir = tempfile::tempdir().unwrap();
+        let mem_rows = run_float_distinct(mem_cfg.clone(), None, None);
+        let spill_rows = run_float_distinct(
+            spill_cfg.clone(),
+            Some(128 * 1024),
+            Some(scratch_dir.path()),
+        );
+        // 3000 positive floats + 1 canonical zero + 1 canonical NaN = 3002.
+        assert_eq!(mem_rows, vec![vec![ScalarValue::Int64(3002)]]);
+        assert_eq!(
+            spill_rows, mem_rows,
+            "forced-spill float DISTINCT count must match in-memory"
+        );
+        assert!(
+            !mem_cfg.saw_neg_zero.load(Ordering::SeqCst),
+            "in-memory DISTINCT must canonicalize -0.0"
+        );
+        assert!(
+            !spill_cfg.saw_neg_zero.load(Ordering::SeqCst),
+            "forced-spill DISTINCT must canonicalize -0.0 identically to in-memory"
+        );
+        assert!(
+            !mem_cfg.saw_non_canonical_nan.load(Ordering::SeqCst),
+            "in-memory DISTINCT must canonicalize NaN bit patterns"
+        );
+        assert!(
+            !spill_cfg.saw_non_canonical_nan.load(Ordering::SeqCst),
+            "forced-spill DISTINCT must canonicalize NaN bit patterns identically to in-memory"
+        );
+    }
+
+    // 5. Round 3 P2-2: Oversized (> 4 MiB) single DISTINCT tuple must reserve 2R (NOT 3R!) during
+    //    replay. A 5 MiB Binary tuple retains ~5 MiB in SeenSet + 2R = 10 MiB replay peak (~15 MiB
+    //    total), whereas 3R would peak at ~20 MiB -> MUST succeed cleanly under an 18 MiB pool!
+    {
+        let big_cfg = ProbeConfig {
+            fail_update_on_call: None,
+            fail_update_fatal_resource: false,
+            fail_evaluate: false,
+            cancel_on_update_call: None,
+            acc_created: Arc::new(AtomicUsize::new(0)),
+            update_calls: Arc::new(AtomicUsize::new(0)),
+            eval_calls: Arc::new(AtomicUsize::new(0)),
+            saw_neg_zero: Arc::new(AtomicBool::new(false)),
+            saw_non_canonical_nan: Arc::new(AtomicBool::new(false)),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let pq_path = dir.path().join("oversized_distinct_tuple.parquet");
+        let schema = Arc::new(Schema::new(vec![Field::new("b", DataType::Binary, false)]));
+        let blob = vec![0x42_u8; 5 * 1024 * 1024];
+        let batch = RowVector::new(
+            schema.clone(),
+            vec![
+                Vector::from_scalars(
+                    &DataType::Binary,
+                    &[ScalarValue::Binary(blob.clone()), ScalarValue::Binary(blob)],
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        goose_io::write_parquet_file(&pq_path, &schema, &[batch], 1024).unwrap();
+        let loc = pq_path.to_string_lossy().into_owned();
+
+        let mut rb = UdfRegistry::builder();
+        rb.register_aggregate(Arc::new(ProbeUdaf {
+            name: "PROBE_BIG_BIN",
+            arg_ty: DataType::Binary,
+            cfg: big_cfg,
+        }))
+        .unwrap();
+        let pool_limit = 18 * 1024 * 1024;
+        let db = Database::open(
+            ":memory:",
+            DatabaseOptions::new()
+                .with_num_threads(1)
+                .with_memory_limit_bytes(pool_limit)
+                .with_udf_registry(Arc::new(rb.build())),
+        )
+        .unwrap();
+        let session = db
+            .session(
+                SessionOptions::new()
+                    .with_num_threads(1)
+                    .with_memory_limit_bytes(pool_limit),
+            )
+            .unwrap();
+        let plan = PlanEnvelope {
+            protocol_version: PLAN_PROTOCOL_VERSION,
+            root: NodeId(1),
+            nodes: vec![
+                PlanNode::TableScan {
+                    scan_id: 0,
+                    projection: None,
+                    expected_schema: None,
+                },
+                PlanNode::Aggregate {
+                    input: NodeId(0),
+                    group_exprs: vec![],
+                    aggr_exprs: vec![PlanAggExpr::External {
+                        func: PlanExternalFunc {
+                            namespace: "spark".into(),
+                            name: "PROBE_BIG_BIN".into(),
+                            version: 1,
+                            payload: vec![],
+                        },
+                        args: vec![ExprId(0)],
+                        distinct: true,
+                        filter: None,
+                        alias: "cnt".into(),
+                    }],
+                    grouping_sets: vec![],
+                    default_groups: vec![],
+                },
+            ],
+            exprs: vec![ExprNode::Column { index: 0 }],
+            scans: vec![ScanBinding::ParquetFiles {
+                locations: vec![loc],
+            }],
+            options: PlanOptions::default(),
+        };
+        let rows = collect_all_rows(&mut session.execute_plan(&plan).unwrap());
+        assert_eq!(
+            rows,
+            vec![vec![ScalarValue::Int64(1)]],
+            "5 MiB oversized DISTINCT tuple must succeed under 18 MiB pool (2R, not 3R)"
+        );
+    }
+}
+
+#[test]
+fn embedded_plan_ir_inline_arrow_enforces_session_memory_limit_before_allocation() {
+    use arrow_array::RecordBatch;
+    use arrow_array::builder::BinaryViewBuilder as ArrowBinaryViewBuilder;
+    use arrow_ipc::writer::StreamWriter;
+    use arrow_schema::{DataType as A, Field as ArrowField, Schema as ArrowSchema};
+    use goose_io::arrow_ffi::{
+        ARROW_EXTENSION_METADATA_KEY, ARROW_EXTENSION_NAME_KEY, VARIANT_BIN_EXTENSION_METADATA_V1,
+        VARIANT_BIN_EXTENSION_NAME,
+    };
+    use goose_ir::variant::VariantValue;
+    use std::collections::HashMap;
+
+    // 64 BinaryView entries sharing one 1 KiB Variant payload -> ~2 KiB on wire, ~64 KiB expanded.
+    let payload = VariantValue::binary(&vec![0xcd; 1024]).unwrap();
+    let payload_bytes = payload.as_bytes();
+    let mut bv = ArrowBinaryViewBuilder::with_capacity(64);
+    let block = bv.append_block(payload_bytes.to_vec().into());
+    for _ in 0..64 {
+        bv.try_append_view(block, 0, payload_bytes.len() as u32)
+            .unwrap();
+    }
+    let arr: Arc<dyn arrow_array::Array> = Arc::new(bv.finish());
+    let meta = HashMap::from([
+        (
+            ARROW_EXTENSION_NAME_KEY.to_owned(),
+            VARIANT_BIN_EXTENSION_NAME.to_owned(),
+        ),
+        (
+            ARROW_EXTENSION_METADATA_KEY.to_owned(),
+            VARIANT_BIN_EXTENSION_METADATA_V1.to_owned(),
+        ),
+    ]);
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("v", A::BinaryView, true).with_metadata(meta),
+    ]));
+    let rb = RecordBatch::try_new(schema.clone(), vec![arr]).unwrap();
+    let mut ipc_bytes = Vec::new();
+    let mut w = StreamWriter::try_new(&mut ipc_bytes, &schema).unwrap();
+    w.write(&rb).unwrap();
+    w.finish().unwrap();
+    assert!(ipc_bytes.len() < 8 * 1024);
+
+    let db = Database::open(":memory:", DatabaseOptions::new()).unwrap();
+    let session = db
+        .session(SessionOptions::new().with_memory_limit_bytes(16 * 1024))
+        .unwrap();
+    let plan = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(0),
+        nodes: vec![PlanNode::TableScan {
+            scan_id: 0,
+            projection: None,
+            expected_schema: None,
+        }],
+        exprs: vec![],
+        scans: vec![ScanBinding::InlineArrow {
+            arrow_ipc: ipc_bytes,
+        }],
+        options: PlanOptions::default(),
+    };
+    let err = match session.execute_plan(&plan) {
+        Ok(_) => panic!("InlineArrow exceeding session memory limit must fail before allocating"),
+        Err(e) => e,
+    };
+    assert!(
+        err.message
+            .contains("materialized batch exceeds byte limit")
+            || err.message.contains("exceeds"),
+        "expected pre-allocation byte budget error, got {err:?}"
+    );
+
+    // Also verify public `session.import_arrow_stream` (C Stream, outside any eval_memory scope)
+    // rejects a 64 KiB Variant batch under a 16 KiB session memory limit BEFORE allocating!
+    let big_v = VariantValue::binary(&vec![0xef; 1024]).unwrap();
+    let v_schema = Schema::new(vec![Field::new("v", DataType::Variant, true)]);
+    let v_batch = RowVector::new(
+        Arc::new(v_schema.clone()),
+        vec![
+            Vector::from_scalars(&DataType::Variant, &vec![ScalarValue::Variant(big_v); 64])
+                .unwrap(),
+        ],
+    )
+    .unwrap();
+    let c_stream = goose_io::arrow_ffi::export_arrow_stream_with_options(
+        v_schema,
+        vec![v_batch],
+        goose_io::VariantWireFormat::Binary,
+    );
+    // SAFETY: `c_stream` was just exported by `export_arrow_stream_with_options`.
+    let c_err = unsafe { session.import_arrow_stream("too_big", c_stream) }.unwrap_err();
+    assert_eq!(
+        c_err.code,
+        ErrorCode::MemoryLimitExceeded,
+        "public import_arrow_stream must fail with MemoryLimitExceeded before allocating, got {c_err:?}"
+    );
+    assert!(
+        c_err
+            .message
+            .contains("Arrow C Stream batch requires at least"),
+        "expected pre-allocation budget error message, got {c_err:?}"
+    );
 }

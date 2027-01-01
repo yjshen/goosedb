@@ -62,6 +62,7 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReader;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::arrow_reader::RowSelection;
 use parquet::arrow::arrow_reader::RowSelector;
+use parquet::basic::ConvertedType;
 use parquet::basic::LogicalType;
 use parquet::basic::Repetition;
 use parquet::basic::Type as PhysicalType;
@@ -219,16 +220,257 @@ pub fn native_scalar_layout(
     Some((Schema::new(fields), native_projection))
 }
 
+pub const ARROW_EXTENSION_NAME_KEY: &str = "ARROW:extension:name";
+pub const ARROW_EXTENSION_METADATA_KEY: &str = "ARROW:extension:metadata";
+pub const VARIANT_BIN_EXTENSION_NAME: &str = "goose.variant_bin";
+pub const VARIANT_BIN_EXTENSION_METADATA_V1: &str = r#"{"version":1}"#;
+
+/// Validates `ARROW:extension:metadata` for `goose.variant_bin` (must be `{"version":1}` with no
+/// unknown or duplicate keys).
+pub fn validate_variant_bin_metadata(metadata: Option<&str>) -> exn::Result<(), IoError> {
+    let raw = metadata.ok_or_else(|| {
+        IoError::data_corruption("Missing ARROW:extension:metadata for goose.variant_bin column")
+    })?;
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let skip_ws = |i: &mut usize| {
+        while *i < bytes.len() && matches!(bytes[*i], b' ' | b'\t' | b'\r' | b'\n') {
+            *i += 1;
+        }
+    };
+    let parse_string = |i: &mut usize| -> exn::Result<String, IoError> {
+        if bytes.get(*i) != Some(&b'"') {
+            exn::bail!(IoError::data_corruption(
+                "Invalid JSON in goose.variant_bin extension metadata"
+            ));
+        }
+        *i += 1;
+        let mut out = String::new();
+        while *i < bytes.len() {
+            let b = bytes[*i];
+            *i += 1;
+            match b {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    let esc = *bytes.get(*i).ok_or_else(|| {
+                        IoError::data_corruption(
+                            "Invalid JSON escape in goose.variant_bin extension metadata",
+                        )
+                    })?;
+                    *i += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let hex = bytes
+                                .get(*i..*i + 4)
+                                .and_then(|s| std::str::from_utf8(s).ok())
+                                .and_then(|s| u16::from_str_radix(s, 16).ok())
+                                .ok_or_else(|| {
+                                    IoError::data_corruption(
+                                        "Invalid JSON unicode escape in goose.variant_bin extension metadata",
+                                    )
+                                })?;
+                            *i += 4;
+                            let ch = char::from_u32(u32::from(hex)).ok_or_else(|| {
+                                IoError::data_corruption(
+                                    "Invalid JSON unicode scalar in goose.variant_bin extension metadata",
+                                )
+                            })?;
+                            out.push(ch);
+                        }
+                        _ => exn::bail!(IoError::data_corruption(
+                            "Invalid JSON escape in goose.variant_bin extension metadata"
+                        )),
+                    }
+                }
+                0x00..=0x1f => exn::bail!(IoError::data_corruption(
+                    "Invalid JSON control character in goose.variant_bin extension metadata"
+                )),
+                _ => {
+                    let start = *i - 1;
+                    while *i < bytes.len()
+                        && bytes[*i] >= 0x20
+                        && bytes[*i] != b'"'
+                        && bytes[*i] != b'\\'
+                    {
+                        *i += 1;
+                    }
+                    let s = std::str::from_utf8(&bytes[start..*i]).map_err(|_| {
+                        IoError::data_corruption(
+                            "Invalid UTF-8 in goose.variant_bin extension metadata",
+                        )
+                    })?;
+                    out.push_str(s);
+                }
+            }
+        }
+        exn::bail!(IoError::data_corruption(
+            "Unterminated JSON string in goose.variant_bin extension metadata"
+        ))
+    };
+
+    // First verify the whole string is valid JSON so non-object or malformed values produce a
+    // clean DataCorruption error before walking top-level members without last-wins collapsing.
+    let parsed = goose_ir::variant::parse_json(raw).map_err(|e| {
+        IoError::data_corruption(format!(
+            "Invalid JSON in goose.variant_bin extension metadata: {e}"
+        ))
+    })?;
+    if !matches!(parsed.as_ref(), goose_ir::variant::VariantRef::Object(_)) {
+        exn::bail!(IoError::data_corruption(
+            "goose.variant_bin extension metadata must be a JSON object"
+        ));
+    }
+
+    skip_ws(&mut i);
+    if bytes.get(i) != Some(&b'{') {
+        exn::bail!(IoError::data_corruption(
+            "goose.variant_bin extension metadata must be a JSON object"
+        ));
+    }
+    i += 1;
+    skip_ws(&mut i);
+    if bytes.get(i) == Some(&b'}') {
+        exn::bail!(IoError::data_corruption(
+            "Missing integer `version` in goose.variant_bin extension metadata"
+        ));
+    }
+
+    let mut version_token: Option<&str> = None;
+    loop {
+        let key = parse_string(&mut i)?;
+        if key != "version" {
+            exn::bail!(IoError::data_corruption(format!(
+                "Unknown key `{key}` in goose.variant_bin extension metadata"
+            )));
+        }
+        if version_token.is_some() {
+            exn::bail!(IoError::data_corruption(
+                "Duplicate `version` key in goose.variant_bin extension metadata"
+            ));
+        }
+        skip_ws(&mut i);
+        if bytes.get(i) != Some(&b':') {
+            exn::bail!(IoError::data_corruption(
+                "Invalid JSON in goose.variant_bin extension metadata"
+            ));
+        }
+        i += 1;
+        skip_ws(&mut i);
+        let val_start = i;
+        // Scan one JSON number token; any non-number value fails the integer check below.
+        if bytes.get(i) == Some(&b'-') {
+            i += 1;
+        }
+        while i < bytes.len() && matches!(bytes[i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
+        {
+            i += 1;
+        }
+        let val_slice = &raw[val_start..i];
+        if val_slice.is_empty() {
+            exn::bail!(IoError::data_corruption(
+                "Missing integer `version` in goose.variant_bin extension metadata"
+            ));
+        }
+        version_token = Some(val_slice);
+        skip_ws(&mut i);
+        match bytes.get(i) {
+            Some(b',') => {
+                i += 1;
+                skip_ws(&mut i);
+            }
+            Some(b'}') => {
+                i += 1;
+                break;
+            }
+            _ => exn::bail!(IoError::data_corruption(
+                "Invalid JSON in goose.variant_bin extension metadata"
+            )),
+        }
+    }
+    skip_ws(&mut i);
+    if i != bytes.len() {
+        exn::bail!(IoError::data_corruption(
+            "Trailing characters in goose.variant_bin extension metadata"
+        ));
+    }
+    let token = version_token.ok_or_else(|| {
+        IoError::data_corruption(
+            "Missing integer `version` in goose.variant_bin extension metadata",
+        )
+    })?;
+    if token.contains(['.', 'e', 'E']) {
+        exn::bail!(IoError::data_corruption(
+            "Missing integer `version` in goose.variant_bin extension metadata"
+        ));
+    }
+    if token == "1" {
+        return Ok(());
+    }
+    if let Ok(v) = token.parse::<i128>() {
+        exn::bail!(IoError::new(
+            goose_ir::ErrorCode::NotSupported,
+            format!("Unsupported goose.variant_bin version {v} (expected 1)"),
+        ));
+    }
+    exn::bail!(IoError::data_corruption(
+        "Missing integer `version` in goose.variant_bin extension metadata"
+    ))
+}
+
 fn is_arrow_variant_extension(field: &arrow_schema::Field) -> bool {
     field
         .metadata()
-        .get("ARROW:extension:name")
+        .get(ARROW_EXTENSION_NAME_KEY)
         .is_some_and(|ext| {
             matches!(
                 ext.as_str(),
                 "arrow.json" | "parquet.variant" | "goose.variant"
             )
         })
+}
+
+fn is_arrow_variant_bin_extension(field: &arrow_schema::Field) -> bool {
+    field
+        .metadata()
+        .get(ARROW_EXTENSION_NAME_KEY)
+        .is_some_and(|ext| ext == VARIANT_BIN_EXTENSION_NAME)
+}
+
+/// Returns a per-leaf bitmap indicating which physical Parquet leaves carry `goose.variant_bin`
+/// lossless binary Variant payloads.
+pub fn variant_bin_leaves(meta: &ParquetMetaData) -> Vec<bool> {
+    let parquet_schema = meta.file_metadata().schema_descr();
+    let root_fields = parquet_schema.root_schema().get_fields();
+    let mut flags = vec![false; parquet_schema.num_columns()];
+    let Ok(arrow_schema) = parquet::arrow::parquet_to_arrow_schema(
+        parquet_schema,
+        meta.file_metadata().key_value_metadata(),
+    ) else {
+        return flags;
+    };
+    let mut leaf_cursor = 0usize;
+    for (root_idx, pq_field) in root_fields.iter().enumerate() {
+        let is_nested =
+            pq_field.is_group() || pq_field.get_basic_info().repetition() == Repetition::REPEATED;
+        let leaf_count = count_parquet_leaves(pq_field);
+        if !is_nested
+            && let Some(af) = arrow_schema.fields().get(root_idx)
+            && is_arrow_variant_bin_extension(af)
+            && leaf_cursor < flags.len()
+        {
+            flags[leaf_cursor] = true;
+        }
+        leaf_cursor += leaf_count;
+    }
+    flags
 }
 
 /// Maps top-level Parquet fields (both flat primitives and nested `STRUCT`/`LIST`/`MAP`/`JSON`)
@@ -254,14 +496,24 @@ pub fn top_level_parquet_schema_lenient(
         let is_nested =
             pq_field.is_group() || pq_field.get_basic_info().repetition() == Repetition::REPEATED;
         let leaf_count = count_parquet_leaves(pq_field);
+        let arrow_field = arrow_schema_opt
+            .as_ref()
+            .and_then(|s| s.fields().get(root_idx));
         if is_nested {
+            let ext_err = arrow_field
+                .filter(|af| is_arrow_variant_bin_extension(af))
+                .map(|_| {
+                    IoError::data_corruption(
+                        "goose.variant_bin requires binary Parquet column, got nested group",
+                    )
+                });
             // The structural decoder works on complete Arrow roots, but a projected
             // structure may not contain an unsupported scalar leaf.
-            errors.push(
+            errors.push(ext_err.or_else(|| {
                 leaves[leaf_cursor..leaf_cursor + leaf_count]
                     .iter()
-                    .find_map(|leaf| map_parquet_type(leaf).err().map(|error| (*error).clone())),
-            );
+                    .find_map(|leaf| map_parquet_type(leaf).err().map(|error| (*error).clone()))
+            }));
             fields.push(Field::new(
                 pq_field.name().to_string(),
                 DataType::Variant,
@@ -271,11 +523,37 @@ pub fn top_level_parquet_schema_lenient(
             let col_descr = leaves.get(leaf_cursor).ok_or_else(|| {
                 IoError::data_corruption("Parquet leaf descriptor index out of bounds")
             })?;
-            let arrow_ext_variant = arrow_schema_opt
-                .as_ref()
-                .and_then(|s| s.fields().get(root_idx))
-                .is_some_and(|af| is_arrow_variant_extension(af));
-            let (dt, error) = if arrow_ext_variant {
+            let (dt, error) = if let Some(af) = arrow_field
+                && is_arrow_variant_bin_extension(af)
+            {
+                let valid_storage = col_descr.physical_type() == PhysicalType::BYTE_ARRAY
+                    && col_descr.logical_type_ref().is_none()
+                    && col_descr.converted_type() == ConvertedType::NONE
+                    && matches!(
+                        af.data_type(),
+                        arrow_schema::DataType::Binary
+                            | arrow_schema::DataType::LargeBinary
+                            | arrow_schema::DataType::BinaryView
+                    );
+                if !valid_storage {
+                    (
+                        DataType::Null,
+                        Some(IoError::data_corruption(format!(
+                            "goose.variant_bin requires binary Parquet column, got {}",
+                            af.data_type()
+                        ))),
+                    )
+                } else {
+                    match validate_variant_bin_metadata(
+                        af.metadata()
+                            .get(ARROW_EXTENSION_METADATA_KEY)
+                            .map(String::as_str),
+                    ) {
+                        Ok(()) => (DataType::Variant, None),
+                        Err(err) => (DataType::Null, Some((*err).clone())),
+                    }
+                }
+            } else if arrow_field.is_some_and(|af| is_arrow_variant_extension(af)) {
                 (DataType::Variant, None)
             } else {
                 match map_parquet_type(col_descr) {
@@ -718,6 +996,7 @@ impl<'a> ArrowScan<'a> {
                 }
             })
             .collect();
+        let file_meta_for_ext = builder.metadata().clone();
         let reader = builder
             .with_row_groups(vec![morsel.row_group_idx])
             .with_row_selection(RowSelection::from(selectors))
@@ -726,7 +1005,33 @@ impl<'a> ArrowScan<'a> {
             .build()
             .map_err(crate::parquet_error_to_io)?;
 
-        let logical_roots = LogicalLayout::project(reader.schema().fields(), &logical_leaves)?;
+        let mut logical_roots = LogicalLayout::project(reader.schema().fields(), &logical_leaves)?;
+        let ext_arrow_schema = parquet::arrow::parquet_to_arrow_schema(
+            &parquet_schema,
+            file_meta_for_ext.file_metadata().key_value_metadata(),
+        )
+        .ok();
+        if let Some(ext_schema) = ext_arrow_schema.as_ref() {
+            let mut arrow_pos = 0usize;
+            for (&root_idx, legacy_leaf) in decoded_indices.iter().zip(&legacy_leaves) {
+                if legacy_leaf.is_some() {
+                    continue;
+                }
+                if ext_schema
+                    .fields()
+                    .get(root_idx)
+                    .is_some_and(|af| is_arrow_variant_bin_extension(af))
+                {
+                    if logical_roots.is_empty() {
+                        logical_roots = (0..reader.schema().fields().len()).map(|_| None).collect();
+                    }
+                    if let Some(slot) = logical_roots.get_mut(arrow_pos) {
+                        *slot = Some(LogicalLayout::VariantBin);
+                    }
+                }
+                arrow_pos += 1;
+            }
+        }
         Ok(ArrowDecoder {
             reader,
             decoded_schema,

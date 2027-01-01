@@ -117,6 +117,15 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
         self.approx_memory_bytes_dedup(&mut SharedSlabs::default())
     }
 
+    pub fn self_reserved_bytes(&self) -> usize {
+        match self {
+            Self::Local { table, .. } => table.self_reserved_bytes(),
+            Self::Partitioned { partitions, .. } => partitions
+                .iter()
+                .fold(0usize, |acc, t| acc.saturating_add(t.self_reserved_bytes())),
+        }
+    }
+
     pub fn approx_memory_bytes_dedup(&self, slabs: &mut SharedSlabs) -> usize {
         match self {
             Self::Local {
@@ -526,9 +535,7 @@ fn merge_or_spill<K: GroupKeyStore>(
     match base.try_merge_from(&mut donor, charge)? {
         super::Ingest::Applied => Ok(false),
         super::Ingest::Denied(error) => {
-            let Some(spill) =
-                spill.filter(|_| error.code == goose_ir::ErrorCode::MemoryLimitExceeded)
-            else {
+            let Some(spill) = spill.filter(|_| error.is_recoverable_memory_limit()) else {
                 return Err(error);
             };
             spill.spill_table(donor)?;
@@ -607,7 +614,7 @@ macro_rules! on_adaptive {
 impl DriverAggState {
     pub fn charge_to(&self, reservation: &mut MemoryReservation) -> exn::Result<(), ExecError> {
         let (private, slabs) = self.memory_breakdown();
-        reservation.resize_state(private, slabs)
+        reservation.resize_state(private.saturating_sub(self.self_reserved_bytes()), slabs)
     }
 
     pub fn finish_ingest(&mut self, driver: &mut MemoryReservation) -> exn::Result<(), ExecError> {
@@ -619,9 +626,17 @@ impl DriverAggState {
         }
         if driver.pool().is_some() {
             let (private, slabs) = self.memory_breakdown();
-            driver.shrink_to(private, slabs);
+            driver.shrink_to(private.saturating_sub(self.self_reserved_bytes()), slabs);
         }
         Ok(())
+    }
+
+    pub fn self_reserved_bytes(&self) -> usize {
+        match self {
+            Self::Global { accs, .. } => accs.self_reserved_bytes(),
+            Self::Perfect(_) | Self::Radix(_) => 0,
+            _ => on_adaptive!(self, s => s.self_reserved_bytes()),
+        }
     }
 
     pub fn memory_breakdown(&self) -> (usize, SharedSlabs) {

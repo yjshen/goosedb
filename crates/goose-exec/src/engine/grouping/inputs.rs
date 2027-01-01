@@ -128,8 +128,7 @@ pub(super) fn bind(
         if matches!(
             spec.func,
             goose_ir::AggregateFunctionRef::Builtin(AggFunc::Mode | AggFunc::PercentileDisc)
-        )
-            && spec.order_by.len() == 1
+        ) && spec.order_by.len() == 1
             && let Some(arg) = &spec.arg_expr
         {
             Arc::make_mut(&mut spec.order_by)[0].expr = arg.clone();

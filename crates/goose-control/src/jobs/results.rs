@@ -402,6 +402,7 @@ impl ResultWriter {
                 )
             }
         }
+        .and_then(|w| w.with_variant_wire_format(goose_io::VariantWireFormat::Binary))
         .map_err(ControlError::from_io)?;
         let mut spill = SpillWriter {
             parquet,

@@ -187,18 +187,39 @@ pub struct DecodeScratch {
 }
 
 pub fn decode_fallback_payload_column(
-    mut reader: ColumnReader,
+    reader: ColumnReader,
     descr: &ColumnDescriptor,
     dt: &DataType,
     start_row: usize,
     num_rows: usize,
     active: Option<&[u32]>,
 ) -> exn::Result<Vector, IoError> {
+    decode_fallback_payload_column_with_variant_bin(
+        reader, descr, dt, start_row, num_rows, active, false,
+    )
+}
+
+pub fn decode_fallback_payload_column_with_variant_bin(
+    mut reader: ColumnReader,
+    descr: &ColumnDescriptor,
+    dt: &DataType,
+    start_row: usize,
+    num_rows: usize,
+    active: Option<&[u32]>,
+    variant_bin: bool,
+) -> exn::Result<Vector, IoError> {
     if start_row > 0 {
         skip_column_records(&mut reader, start_row)?;
     }
     let mut scratch = DecodeScratch::default();
-    let vec = decode_column_chunk(&mut reader, descr, dt, num_rows, &mut scratch)?;
+    let vec = decode_column_chunk_with_variant_bin(
+        &mut reader,
+        descr,
+        dt,
+        num_rows,
+        &mut scratch,
+        variant_bin,
+    )?;
     Ok(match active {
         Some(indices) => vec.take(indices),
         None => vec,
@@ -938,12 +959,74 @@ fn decode_json_variant_chunk(
     Ok(Vector::Flat(builder.finish()))
 }
 
+fn decode_variant_bin_chunk(
+    reader: &mut parquet::column::reader::ColumnReaderImpl<parquet::data_type::ByteArrayType>,
+    byte_array_values: &mut Vec<ByteArray>,
+    def_levels: &mut Vec<i16>,
+    max_def: i16,
+    chunk: usize,
+) -> exn::Result<Vector, IoError> {
+    let (read, _) = read_exact_records(
+        reader,
+        byte_array_values,
+        def_levels,
+        max_def,
+        chunk,
+        "variant_bin",
+    )?;
+    let total_bytes: usize = byte_array_values.iter().map(|b| b.len()).sum();
+    let mut builder =
+        goose_vector::VariantVectorBuilder::with_capacity_and_bytes(read, total_bytes);
+    let push_bin = |data: &[u8],
+                    builder: &mut goose_vector::VariantVectorBuilder|
+     -> exn::Result<(), IoError> {
+        let vref = goose_ir::variant::VariantRef::from_bytes(data).map_err(|e| {
+            IoError::data_corruption(format!("Invalid goose.variant_bin payload in Parquet: {e}"))
+        })?;
+        vref.validate_deep().map_err(|e| {
+            IoError::data_corruption(format!("Invalid goose.variant_bin payload in Parquet: {e}"))
+        })?;
+        builder
+            .try_append_variant_bytes(data)
+            .map_err(crate::from_vector)?;
+        Ok(())
+    };
+    if max_def == 0 || byte_array_values.len() == read {
+        for byte_array in byte_array_values.iter() {
+            push_bin(byte_array.data(), &mut builder)?;
+        }
+    } else {
+        let mut v_idx = 0usize;
+        for &d in def_levels.iter() {
+            if d == max_def {
+                push_bin(byte_array_values[v_idx].data(), &mut builder)?;
+                v_idx += 1;
+            } else {
+                builder.append_null();
+            }
+        }
+    }
+    byte_array_values.clear();
+    Ok(Vector::Flat(builder.finish()))
+}
+
 pub fn decode_column_chunk(
     reader: &mut ColumnReader,
     descr: &ColumnDescriptor,
     dt: &DataType,
     chunk: usize,
     scratch: &mut DecodeScratch,
+) -> exn::Result<Vector, IoError> {
+    decode_column_chunk_with_variant_bin(reader, descr, dt, chunk, scratch, false)
+}
+
+pub fn decode_column_chunk_with_variant_bin(
+    reader: &mut ColumnReader,
+    descr: &ColumnDescriptor,
+    dt: &DataType,
+    chunk: usize,
+    scratch: &mut DecodeScratch,
+    variant_bin: bool,
 ) -> exn::Result<Vector, IoError> {
     let max_def = descr.max_def_level();
     scratch.def_levels.clear();
@@ -1026,13 +1109,25 @@ pub fn decode_column_chunk(
                 max_def,
             )
         }
-        (ColumnReader::ByteArrayColumnReader(r), DataType::Variant) => decode_json_variant_chunk(
-            r,
-            &mut scratch.byte_array_values,
-            def_levels,
-            max_def,
-            chunk,
-        ),
+        (ColumnReader::ByteArrayColumnReader(r), DataType::Variant) => {
+            if variant_bin {
+                decode_variant_bin_chunk(
+                    r,
+                    &mut scratch.byte_array_values,
+                    def_levels,
+                    max_def,
+                    chunk,
+                )
+            } else {
+                decode_json_variant_chunk(
+                    r,
+                    &mut scratch.byte_array_values,
+                    def_levels,
+                    max_def,
+                    chunk,
+                )
+            }
+        }
         (ColumnReader::FixedLenByteArrayColumnReader(r), DataType::Utf8 | DataType::Binary) => {
             read_and_build_bytes(
                 r,

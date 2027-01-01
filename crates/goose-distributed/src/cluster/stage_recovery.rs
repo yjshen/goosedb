@@ -498,13 +498,12 @@ impl<'a> StageRoster<'a> {
                 !self.required_udfs.is_empty() && !m.instances.contains_key(&addr);
             if replacement || unverified_instance || !m.opened.contains(&addr) {
                 let previous = m.instances.get(&addr).copied();
-                let open =
-                    crate::cluster::scan_credit::CreditJob::open_with_requirements(
-                        job,
-                        credit_job,
-                        &addr,
-                        &self.required_udfs,
-                    )?;
+                let open = crate::cluster::scan_credit::CreditJob::open_with_requirements(
+                    job,
+                    credit_job,
+                    &addr,
+                    &self.required_udfs,
+                )?;
                 let reply = parking_lot::MutexGuard::unlocked(&mut m, || {
                     send_rpc_with_auth(&addr, &open, self.auth)
                 });

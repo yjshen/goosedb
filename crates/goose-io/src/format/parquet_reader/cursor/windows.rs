@@ -43,8 +43,8 @@ use crate::parquet_reader::morsel::PayloadColumn;
 use crate::parquet_reader::morsel::WindowBudget;
 use crate::parquet_reader::morsel::WindowColumnSpec;
 use crate::parquet_reader::morsel::build_delete_selectivity;
-use crate::parquet_reader::morsel::decode_column_chunk;
-use crate::parquet_reader::morsel::decode_fallback_payload_column;
+use crate::parquet_reader::morsel::decode_column_chunk_with_variant_bin;
+use crate::parquet_reader::morsel::decode_fallback_payload_column_with_variant_bin;
 use crate::parquet_reader::morsel::flatten_decimal_dictionaries;
 use crate::parquet_reader::morsel::skip_column_records;
 use crate::parquet_reader::morsel::try_build_native_window_column;
@@ -390,6 +390,7 @@ impl ParquetMorselCursor {
                 reader: col_reader,
                 descr: rg.column(col_idx).column_descr_ptr(),
                 dt,
+                variant_bin: self.variant_bin.get(col_idx).copied().unwrap_or(false),
                 pending_skip: self.morsel.start_row_in_rg,
             });
         }
@@ -406,6 +407,7 @@ impl ParquetMorselCursor {
                     reader: col_reader,
                     descr: rg.column(col_idx).column_descr_ptr(),
                     dt,
+                    variant_bin: self.variant_bin.get(col_idx).copied().unwrap_or(false),
                     pending_skip: self.morsel.start_row_in_rg,
                 });
                 stage_slot_idxs.push(slot_idx);
@@ -478,13 +480,14 @@ impl ParquetMorselCursor {
                         need_whole_fetch = Some(idx);
                         break;
                     }
-                    let v = decode_fallback_payload_column(
+                    let v = decode_fallback_payload_column_with_variant_bin(
                         self.open_column_reader(idx)?,
                         self.rg_meta().column(idx).column_descr(),
                         dt,
                         self.morsel.start_row_in_rg,
                         self.morsel.num_rows,
                         active_ref,
+                        self.variant_bin.get(idx).copied().unwrap_or(false),
                     )?;
                     built[pos] = Some(v);
                 }
@@ -663,8 +666,14 @@ impl ParquetMorselCursor {
                             let n = rows[at..end]
                                 .partition_point(|&r| (r as usize) - first < width_rows);
                             let raw = rows[at + n - 1] as usize + 1 - first;
-                            let decoded =
-                                decode_column_chunk(reader, descr, &dt, raw, &mut ws.scratch)?;
+                            let decoded = decode_column_chunk_with_variant_bin(
+                                reader,
+                                descr,
+                                &dt,
+                                raw,
+                                &mut ws.scratch,
+                                self.variant_bin.get(col_idx).copied().unwrap_or(false),
+                            )?;
                             pieces.push(if raw == n {
                                 decoded
                             } else {
@@ -685,7 +694,14 @@ impl ParquetMorselCursor {
                                 .map_err(IoError::from_vector)?
                         }
                     } else {
-                        decode_column_chunk(reader, descr, &dt, end - start, &mut ws.scratch)?
+                        decode_column_chunk_with_variant_bin(
+                            reader,
+                            descr,
+                            &dt,
+                            end - start,
+                            &mut ws.scratch,
+                            self.variant_bin.get(col_idx).copied().unwrap_or(false),
+                        )?
                     }
                 }
             };
@@ -772,12 +788,13 @@ impl ParquetMorselCursor {
                     skip_column_records(&mut slot.reader, slot.pending_skip)?;
                     slot.pending_skip = 0;
                 }
-                let vec = decode_column_chunk(
+                let vec = decode_column_chunk_with_variant_bin(
                     &mut slot.reader,
                     &slot.descr,
                     &slot.dt,
                     chunk,
                     &mut fb.scratch,
+                    slot.variant_bin,
                 )?;
                 let next_sel = eval_early_predicates(&stage.preds, &vec, sel.as_ref())?;
                 decoded[slot_idx] = Some(vec);
@@ -807,12 +824,13 @@ impl ParquetMorselCursor {
                         skip_column_records(&mut slot.reader, slot.pending_skip)?;
                         slot.pending_skip = 0;
                     }
-                    let vec = decode_column_chunk(
+                    let vec = decode_column_chunk_with_variant_bin(
                         &mut slot.reader,
                         &slot.descr,
                         &slot.dt,
                         chunk,
                         &mut fb.scratch,
+                        slot.variant_bin,
                     )?;
                     cols.push(vec);
                 }

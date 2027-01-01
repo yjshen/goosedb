@@ -475,7 +475,7 @@ pub(crate) fn spill_guidance(
     err: exn::Exn<ExecError>,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Exn<ExecError> {
-    if err.code == goose_ir::ErrorCode::MemoryLimitExceeded
+    if err.is_recoverable_memory_limit()
         && ctx.spill_runtime.is_none()
         && !err.message.contains("--scratch-dir")
     {

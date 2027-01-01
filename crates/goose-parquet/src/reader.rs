@@ -42,7 +42,7 @@ use crate::FileChunkReader;
 use crate::chunk::RangeSource;
 use crate::decoder::CachedFilterCol;
 use crate::decoder::MorselWindow;
-use crate::decoder::fallback::decode_fallback_payload_column;
+use crate::decoder::fallback::decode_fallback_payload_column_with_variant_bin;
 use crate::decoder::fallback::open_slice_column_reader;
 use crate::decoder::{self};
 use crate::filter::SparseRowGroups;
@@ -86,6 +86,7 @@ pub struct ParquetReader<R> {
     metadata: ParquetMetaData,
     schema: Schema,
     unsupported: Vec<Option<IoError>>,
+    variant_bin: Vec<bool>,
     indexes: PageIndexCache,
     arrow: ArrowScanCache,
     memory: Option<goose_vector::ContainerMemory>,
@@ -149,6 +150,7 @@ impl<R: ChunkRangeReader + Length + Send + Sync + 'static> ParquetReader<R> {
         let metadata = metadata::decode_parquet_footer_metadata(footer, start, len)
             .map_err(crate::parquet_error_to_io)?;
         let (schema, unsupported) = variant::top_level_parquet_schema_lenient(&metadata)?;
+        let variant_bin = variant::variant_bin_leaves(&metadata);
         for group in metadata.row_groups() {
             for column in group.columns() {
                 metadata::validate_chunk_range(column, len)?;
@@ -159,6 +161,7 @@ impl<R: ChunkRangeReader + Length + Send + Sync + 'static> ParquetReader<R> {
             metadata,
             schema,
             unsupported,
+            variant_bin,
             indexes: PageIndexCache::default(),
             arrow: ArrowScanCache::default(),
             memory,
@@ -390,7 +393,16 @@ impl<R: ChunkRangeReader + Length + Send + Sync + 'static> FlatGroup<'_, R> {
         let len = usize::try_from(len).map_err(|_| IoError::overflow("Parquet column size"))?;
         let chunk = self.reader.source.0.read_column_chunk(start, len)?;
         let reader = open_slice_column_reader(self.group, col, chunk)?;
-        decode_fallback_payload_column(reader, column.column_descr(), dt, 0, self.rows, active)
+        let is_variant_bin = self.reader.variant_bin.get(col).copied().unwrap_or(false);
+        decode_fallback_payload_column_with_variant_bin(
+            reader,
+            column.column_descr(),
+            dt,
+            0,
+            self.rows,
+            active,
+            is_variant_bin,
+        )
     }
 
     fn decode(

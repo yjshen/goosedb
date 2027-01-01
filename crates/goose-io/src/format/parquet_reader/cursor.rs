@@ -303,6 +303,7 @@ pub(crate) fn open_planned_parquet_cursor_in(
     );
     reorder_stages_with_feedback(&mut stages, morsel.filter_feedback.as_deref());
     let use_native = can_use_native_morsel(&stages, rg_meta, &proj_indices, &morsel.full_schema);
+    let variant_bin = goose_parquet::variant::variant_bin_leaves(&meta);
 
     if let Some(os_ctx) = morsel.object_store.clone() {
         let has_ticket = os_ctx.prefetch_ticket.is_some();
@@ -327,6 +328,7 @@ pub(crate) fn open_planned_parquet_cursor_in(
             io,
             morsel,
             meta,
+            variant_bin,
             pages,
             late_offset_probed: false,
             proj_indices,
@@ -384,6 +386,7 @@ pub(crate) fn open_planned_parquet_cursor_in(
         io,
         morsel,
         meta,
+        variant_bin,
         pages,
         late_offset_probed: false,
         proj_indices,
@@ -442,6 +445,7 @@ pub(crate) struct ParquetMorselCursor {
     pub(crate) io: Arc<crate::IoGlobalContext>,
     pub(crate) morsel: ParquetMorsel,
     pub(crate) meta: Arc<ParquetMetaData>,
+    pub(crate) variant_bin: Vec<bool>,
     pub(crate) pages: Option<Arc<PageScanPlan>>,
     pub(crate) late_offset_probed: bool,
     pub(crate) proj_indices: Vec<usize>,

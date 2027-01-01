@@ -496,9 +496,8 @@ impl ControlPlane {
         let mut state = control.snapshot_for_binding(None);
         control.authorize_scan_binding(&state, scan)?;
         let mut pins = Vec::new();
-        let mut resolve_upload = |alias: &str, upload_id: &str| {
-            control.resolve_upload_scan(alias, upload_id, &mut pins)
-        };
+        let mut resolve_upload =
+            |alias: &str, upload_id: &str| control.resolve_upload_scan(alias, upload_id, &mut pins);
         state
             .session
             .describe_scan_schema_with_upload_resolver(scan, Some(&mut resolve_upload))

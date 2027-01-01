@@ -157,6 +157,10 @@ impl<K: GroupKeyStore> AggHashTable<K> {
             .saturating_add(self.accs.approx_memory_bytes())
     }
 
+    pub fn self_reserved_bytes(&self) -> usize {
+        self.accs.self_reserved_bytes()
+    }
+
     pub fn with_config(cfg: &K::Config, specs: Arc<Vec<AggSpec>>, init_cap: usize) -> Self {
         let cap = init_cap.max(16).next_power_of_two();
         Self::empty(cap, Vec::new(), K::new_store(cfg), ColumnarAccs::new(specs))

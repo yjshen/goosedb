@@ -501,7 +501,11 @@ impl JobManager {
             let control = control.clone();
             let pins = self.configure_session(&control, &req)?;
             if let Some(plan) = req.plan.as_deref() {
-                let _ = control.prepare_plan_envelope(plan, crate::planning::PlanCapture::None, None)?;
+                let _ = control.prepare_plan_envelope(
+                    plan,
+                    crate::planning::PlanCapture::None,
+                    None,
+                )?;
             } else if let Some((bound, checks)) = bound_sql {
                 if checks.len() > 1 && checks.contains(&false) {
                     control.check_job_script(&bound, None)?;
@@ -767,7 +771,8 @@ impl JobManager {
                     };
                 // Give each history entry its own cursor. The final query shares the job ID.
                 for (ordinal, statement) in prelude.iter().enumerate() {
-                    let response = execute(ordinal, statement, Some(0), &control.history.next_id())?;
+                    let response =
+                        execute(ordinal, statement, Some(0), &control.history.next_id())?;
                     sources.extend(response.referenced_tables.unwrap_or_default());
                 }
                 if capture_final_read

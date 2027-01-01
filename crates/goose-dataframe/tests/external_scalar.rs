@@ -458,6 +458,10 @@ fn out_of_precision_decimal_output_is_uncatchable_contract_violation() {
     )
     .unwrap();
     for sql in ["SELECT bad_dec()", "SELECT TRY(bad_dec())"] {
-        assert_eq!(query(&db, sql).unwrap_err().code, ErrorCode::Internal, "{sql}");
+        assert_eq!(
+            query(&db, sql).unwrap_err().code,
+            ErrorCode::Internal,
+            "{sql}"
+        );
     }
 }

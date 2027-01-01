@@ -120,6 +120,7 @@ impl Session {
             explain: None,
             db: self.db.clone(),
             state,
+            variant_wire_format: goose_io::VariantWireFormat::Json,
         })
     }
 }

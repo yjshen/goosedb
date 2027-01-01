@@ -19,12 +19,15 @@ use goose_ir::Field;
 use goose_ir::Schema;
 
 use crate::IoError;
+use crate::arrow_ffi::ARROW_EXTENSION_METADATA_KEY;
 use crate::arrow_ffi::ARROW_EXTENSION_NAME_KEY;
 use crate::arrow_ffi::ARROW_FLAG_NULLABLE;
 use crate::arrow_ffi::ArrowSchema;
+use crate::arrow_ffi::VARIANT_BIN_EXTENSION_NAME;
 use crate::arrow_ffi::VARIANT_EXTENSION_NAME;
 use crate::arrow_ffi::import_nested as nested;
 use crate::arrow_ffi::raw::ArrowSchemaView;
+use crate::arrow_ffi::validate_variant_bin_metadata;
 
 #[derive(Debug, Clone)]
 pub(crate) enum ImportedColKind {
@@ -55,6 +58,8 @@ pub(crate) enum ImportedColKind {
     LargeUtf8,
     VariantJsonUtf8,
     VariantJsonLargeUtf8,
+    VariantBin,
+    VariantBinLarge,
     Null,
 }
 
@@ -111,10 +116,35 @@ impl ImportedColKind {
             Self::Timestamp { .. } => DataType::TimestampMicros,
             Self::Decimal128 { precision, scale } => DataType::Decimal(*precision, *scale),
             Self::Utf8 | Self::LargeUtf8 => DataType::Utf8,
-            Self::VariantJsonUtf8 | Self::VariantJsonLargeUtf8 => DataType::Variant,
+            Self::VariantJsonUtf8
+            | Self::VariantJsonLargeUtf8
+            | Self::VariantBin
+            | Self::VariantBinLarge => DataType::Variant,
             Self::Null => DataType::Null,
         }
     }
+}
+
+fn validate_variant_bin_field(
+    fmt: &str,
+    metadata: &[(String, String)],
+) -> exn::Result<bool, IoError> {
+    let is_variant_bin_ext = metadata
+        .iter()
+        .any(|(k, v)| k == ARROW_EXTENSION_NAME_KEY && v == VARIANT_BIN_EXTENSION_NAME);
+    if is_variant_bin_ext {
+        if !matches!(fmt, "z" | "Z" | "vz") {
+            exn::bail!(IoError::data_corruption(format!(
+                "goose.variant_bin requires binary Arrow format ('z', 'Z', or 'vz'), got '{fmt}'"
+            )));
+        }
+        let ext_meta = metadata
+            .iter()
+            .find(|(k, _)| k == ARROW_EXTENSION_METADATA_KEY)
+            .map(|(_, v)| v.as_str());
+        validate_variant_bin_metadata(ext_meta)?;
+    }
+    Ok(is_variant_bin_ext)
 }
 
 fn parse_arrow_field_format(
@@ -124,10 +154,11 @@ fn parse_arrow_field_format(
     let is_variant_ext = metadata
         .iter()
         .any(|(k, v)| k == ARROW_EXTENSION_NAME_KEY && v == VARIANT_EXTENSION_NAME);
+    let is_variant_bin_ext = validate_variant_bin_field(fmt, metadata)?;
     match fmt {
         "vu" | "vz" => Ok(ImportedColKind::View {
             binary: fmt == "vz",
-            variant: fmt == "vu" && is_variant_ext,
+            variant: (fmt == "vu" && is_variant_ext) || (fmt == "vz" && is_variant_bin_ext),
         }),
         "tdm" => Ok(ImportedColKind::Date64),
         "e" => Ok(ImportedColKind::Float16),
@@ -159,8 +190,16 @@ fn parse_arrow_field_format(
         "I" => Ok(ImportedColKind::UInt32),
         "l" => Ok(ImportedColKind::Int64),
         "L" => Ok(ImportedColKind::UInt64),
-        "z" => Ok(ImportedColKind::Binary),
-        "Z" => Ok(ImportedColKind::LargeBinary),
+        "z" => Ok(if is_variant_bin_ext {
+            ImportedColKind::VariantBin
+        } else {
+            ImportedColKind::Binary
+        }),
+        "Z" => Ok(if is_variant_bin_ext {
+            ImportedColKind::VariantBinLarge
+        } else {
+            ImportedColKind::LargeBinary
+        }),
         "f" => Ok(ImportedColKind::Float32),
         "g" => Ok(ImportedColKind::Float64),
         "tdD" => Ok(ImportedColKind::Date32),
@@ -235,9 +274,13 @@ pub(crate) fn column_kind(
         ));
     }
     let fmt = field.format;
+    let metadata = field.metadata()?;
+    // Check `goose.variant_bin` extension metadata and storage type BEFORE nested layout dispatch
+    // so e.g. a `+s` struct tagged `goose.variant_bin` is rejected identically to Arrow IPC.
+    validate_variant_bin_field(fmt, &metadata)?;
     let kind = match nested::Layout::parse(fmt, field, depth)? {
         Some(layout) => ImportedColKind::Nested(layout),
-        None => parse_arrow_field_format(fmt, &field.metadata()?)?,
+        None => parse_arrow_field_format(fmt, &metadata)?,
     };
     if let Some(dictionary) = field.dictionary()? {
         if !kind.is_index_integer() {

@@ -85,10 +85,7 @@ fn wire_v2_tags_and_lossless_64bit_str_or_num_round_trip() {
     );
 
     let lit_u = serde_json::to_string(&PlanLiteral::UInt64(big_u64)).unwrap();
-    assert_eq!(
-        lit_u,
-        format!(r#"{{"kind":"uint64","value":"{big_u64}"}}"#)
-    );
+    assert_eq!(lit_u, format!(r#"{{"kind":"uint64","value":"{big_u64}"}}"#));
     assert_eq!(
         serde_json::from_str::<PlanLiteral>(&lit_u).unwrap(),
         PlanLiteral::UInt64(big_u64)
@@ -171,6 +168,7 @@ fn wire_v2_tags_and_lossless_64bit_str_or_num_round_trip() {
         options: PlanOptions {
             statement_timestamp_micros: Some(1_767_317_400_000_000),
             session_timezone: Some("UTC".into()),
+            variant_wire_format: None,
         },
     };
     let json = serde_json::to_string(&env).unwrap();
@@ -207,10 +205,10 @@ fn wire_v2_float64_exact_roundtrip_requires_float_roundtrip() {
     // under serde_json's non-exact float parser when `float_roundtrip` is disabled).
     let tricky: &[f64] = &[
         0.0,
-        f64::from_bits(1),                  // smallest positive subnormal (5e-324)
+        f64::from_bits(1), // smallest positive subnormal (5e-324)
         f64::from_bits(0x000f_ffff_ffff_ffff), // largest subnormal
-        f64::MIN_POSITIVE,                  // 2.2250738585072014e-308
-        f64::MAX,                           // 1.7976931348623157e308
+        f64::MIN_POSITIVE, // 2.2250738585072014e-308
+        f64::MAX,          // 1.7976931348623157e308
         f64::MIN,
         0.1,
         0.2,
@@ -230,7 +228,8 @@ fn wire_v2_float64_exact_roundtrip_requires_float_roundtrip() {
         let json = serde_json::to_string(&orig).unwrap();
         let decoded: PlanFloat64 = serde_json::from_str(&json).unwrap();
         assert_eq!(
-            decoded, orig,
+            decoded,
+            orig,
             "bit-exact f64 round-trip failed for {v:?} (bits={:#018x}, json={json})",
             v.to_bits()
         );
@@ -239,7 +238,9 @@ fn wire_v2_float64_exact_roundtrip_requires_float_roundtrip() {
     // Deterministic sweep across 4,096 finite bit patterns spanning exponents and mantissas.
     let mut state: u64 = 0x1234_5678_9abc_def0;
     for _ in 0..4096 {
-        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         let bits = state;
         let v = f64::from_bits(bits);
         if !v.is_finite() {
@@ -313,8 +314,7 @@ fn wire_v2_rejects_non_canonical_ints_neg_zero_finite_and_null_type_fields() {
         PlanType::Int32
     );
     assert_eq!(
-        serde_json::from_str::<PlanType>(r#"{"type":"decimal","precision":10,"scale":2}"#)
-            .unwrap(),
+        serde_json::from_str::<PlanType>(r#"{"type":"decimal","precision":10,"scale":2}"#).unwrap(),
         PlanType::Decimal {
             precision: 10,
             scale: 2,

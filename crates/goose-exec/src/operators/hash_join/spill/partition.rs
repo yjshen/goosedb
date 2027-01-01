@@ -659,7 +659,14 @@ pub fn chunked_join(
                         ctx: params.exec_ctx,
                     }
                 });
-                table.probe_with_scratch_driver(&p, &spec, &mut scratch, ext, || false, &mut *out)?;
+                table.probe_with_scratch_driver(
+                    &p,
+                    &spec,
+                    &mut scratch,
+                    ext,
+                    || false,
+                    &mut *out,
+                )?;
                 continue;
             }
             if let Some(previous) = &flags {
@@ -711,27 +718,29 @@ pub fn chunked_join(
                 ext,
                 || false,
                 |result| {
-                // A semi chunk returns its whole probe batch with only the
-                // matched rows selected, so only active rows record a match.
-                for r in result.active_indices() {
-                    let ScalarValue::Int64(index) = result.column(probe_width).get_scalar(r) else {
-                        unreachable!()
-                    };
-                    matches_buf[index as usize] = true;
-                }
-                if !left_only {
-                    out(projected_batch(
-                        &params.output_schema,
-                        result.num_rows,
-                        params.output_projection.as_ref(),
-                        probe_width,
-                        Some(params.build_schema.len()),
-                        |i| result.columns[i].clone(),
-                        |i| result.columns[probe_width + 1 + i].clone(),
-                    )?)?;
-                }
-                Ok(())
-            })?;
+                    // A semi chunk returns its whole probe batch with only the
+                    // matched rows selected, so only active rows record a match.
+                    for r in result.active_indices() {
+                        let ScalarValue::Int64(index) = result.column(probe_width).get_scalar(r)
+                        else {
+                            unreachable!()
+                        };
+                        matches_buf[index as usize] = true;
+                    }
+                    if !left_only {
+                        out(projected_batch(
+                            &params.output_schema,
+                            result.num_rows,
+                            params.output_projection.as_ref(),
+                            probe_width,
+                            Some(params.build_schema.len()),
+                            |i| result.columns[i].clone(),
+                            |i| result.columns[probe_width + 1 + i].clone(),
+                        )?)?;
+                    }
+                    Ok(())
+                },
+            )?;
             if let Some(writer) = next.as_mut() {
                 let bits = Vector::Flat(FlatVector::Boolean {
                     values: Bitmap::from_bools(&matches_buf),

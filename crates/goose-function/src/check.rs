@@ -398,7 +398,7 @@ fn check_node(
             let func = match func {
                 goose_ir::AggregateFunctionRef::Builtin(func) => func,
                 goose_ir::AggregateFunctionRef::External(call) => {
-                    if *distinct || *ignore_nulls || limit.is_some() || !order_by.is_empty() {
+                    if *ignore_nulls || limit.is_some() || !order_by.is_empty() {
                         exn::bail!(FunctionError::new(
                             goose_ir::ErrorCode::NotSupported,
                             "Unsupported external aggregate modifier"
@@ -419,7 +419,7 @@ fn check_node(
                         func: goose_ir::AggregateFunctionRef::External(call.clone()),
                         args: typed,
                         filter,
-                        distinct: false,
+                        distinct: *distinct,
                         ignore_nulls: false,
                         limit: None,
                         order_by: Box::default(),

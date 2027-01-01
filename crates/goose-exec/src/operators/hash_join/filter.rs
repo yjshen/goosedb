@@ -746,25 +746,24 @@ impl HashJoinTable {
         // A selective build can still reject ~90%+ of probe rows down to ~6 bits per
         // distinct key. When the default Bloom exceeds `remaining`, step down to the largest
         // power-of-two block count within budget as long as >= 6 bits/key remain.
-        let bloom_capacity = if bloom_bytes > remaining
-            && sel < crate::operators::hash_join::RF_MAX_SELECTIVITY
-        {
-            let max_pow2_bytes = if remaining >= 8 {
-                1usize << remaining.ilog2()
+        let bloom_capacity =
+            if bloom_bytes > remaining && sel < crate::operators::hash_join::RF_MAX_SELECTIVITY {
+                let max_pow2_bytes = if remaining >= 8 {
+                    1usize << remaining.ilog2()
+                } else {
+                    0
+                };
+                let max_blocks = max_pow2_bytes / 8;
+                // BloomFilter::estimated_bytes(cap) allocates `(cap / 4).max(64).next_power_of_two() *
+                // 8`. Keep at least 6 bits per distinct key so the false-positive rate stays <= ~10%.
+                if max_blocks >= 64 && max_blocks.saturating_mul(64) >= distinct.saturating_mul(6) {
+                    max_blocks.saturating_mul(4).min(distinct)
+                } else {
+                    distinct.div_ceil(2)
+                }
             } else {
-                0
+                distinct
             };
-            let max_blocks = max_pow2_bytes / 8;
-            // BloomFilter::estimated_bytes(cap) allocates `(cap / 4).max(64).next_power_of_two() *
-            // 8`. Keep at least 6 bits per distinct key so the false-positive rate stays <= ~10%.
-            if max_blocks >= 64 && max_blocks.saturating_mul(64) >= distinct.saturating_mul(6) {
-                max_blocks.saturating_mul(4).min(distinct)
-            } else {
-                distinct.div_ceil(2)
-            }
-        } else {
-            distinct
-        };
         let bloom_bytes = BloomFilter::estimated_bytes(bloom_capacity);
         if claim(bloom_bytes) {
             let bytes = if matches!(target, DataType::Int32 | DataType::Int64) {

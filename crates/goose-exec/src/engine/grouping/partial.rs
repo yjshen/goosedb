@@ -15,7 +15,6 @@
 use std::sync::Arc;
 
 use fastant::Instant;
-use goose_ir::ErrorCode;
 use goose_vector::RowVector;
 
 use crate::ProfileHashAggMode;
@@ -274,7 +273,7 @@ impl<'a> DriverPartialAgg<'a> {
             Ok(()) if state_bytes > self.soft_limit => self.flush(ctx),
             Ok(()) if self.state.has_groups() && pool_under_pressure(ctx) => self.flush(ctx),
             Ok(()) => Ok(()),
-            Err(err) if err.code == ErrorCode::MemoryLimitExceeded => {
+            Err(err) if err.is_recoverable_memory_limit() => {
                 if had_groups {
                     // Emit both old and new groups together so this slice is never applied twice.
                     return self.flush(ctx);

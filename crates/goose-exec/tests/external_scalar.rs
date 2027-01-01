@@ -335,8 +335,11 @@ fn external_udaf_multi_driver_small_int_and_dict_utf8_group_by_never_panics() {
                 .unwrap(),
             );
         }
-        let source = Arc::new(MemoryTableSource::new("t_int", scan_schema.clone(), batches))
-            as Arc<dyn TableSource>;
+        let source = Arc::new(MemoryTableSource::new(
+            "t_int",
+            scan_schema.clone(),
+            batches,
+        )) as Arc<dyn TableSource>;
         let catalog = std::collections::HashMap::from([("t_int".into(), source)]);
         let out_schema = Schema::new(vec![
             k1_field.clone(),
@@ -458,8 +461,11 @@ fn external_udaf_multi_driver_small_int_and_dict_utf8_group_by_never_panics() {
                 .unwrap(),
             );
         }
-        let source = Arc::new(MemoryTableSource::new("t_dict", scan_schema.clone(), batches))
-            as Arc<dyn TableSource>;
+        let source = Arc::new(MemoryTableSource::new(
+            "t_dict",
+            scan_schema.clone(),
+            batches,
+        )) as Arc<dyn TableSource>;
         let catalog = std::collections::HashMap::from([("t_dict".into(), source)]);
         let out_schema = Schema::new(vec![
             d1_field.clone(),
@@ -539,8 +545,8 @@ fn volatile_builtin_window_filter_preprojects_under_forced_spill() {
             .unwrap(),
         );
     }
-    let source = Arc::new(MemoryTableSource::new("t", scan_schema.clone(), batches))
-        as Arc<dyn TableSource>;
+    let source =
+        Arc::new(MemoryTableSource::new("t", scan_schema.clone(), batches)) as Arc<dyn TableSource>;
     let catalog = std::collections::HashMap::from([("t".into(), source)]);
 
     // count(*) FILTER (WHERE random() < 0.5) OVER (ORDER BY k ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)
@@ -596,10 +602,7 @@ fn volatile_builtin_window_filter_preprojects_under_forced_spill() {
     }
     let phys_windows = find_window(&physical).expect("expected PhysicalPlan::Window");
     assert!(
-        matches!(
-            phys_windows[0].filter.as_deref(),
-            Some(Expr::Column { .. })
-        ),
+        matches!(phys_windows[0].filter.as_deref(), Some(Expr::Column { .. })),
         "volatile built-in FILTER must be pre-projected to a plain Column before WindowExec, got {:?}",
         phys_windows[0].filter
     );
@@ -676,8 +679,8 @@ fn volatile_builtin_window_arg_and_order_preproject_under_forced_spill() {
             .unwrap(),
         );
     }
-    let source = Arc::new(MemoryTableSource::new("t", scan_schema.clone(), batches))
-        as Arc<dyn TableSource>;
+    let source =
+        Arc::new(MemoryTableSource::new("t", scan_schema.clone(), batches)) as Arc<dyn TableSource>;
     let catalog = std::collections::HashMap::from([("t".into(), source)]);
 
     // 1. SUM(random()) OVER (ORDER BY k ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)
@@ -770,9 +773,9 @@ fn volatile_builtin_window_arg_and_order_preproject_under_forced_spill() {
         partition_by: vec![],
         order_by: vec![SortExpr::new(volatile_order_key, true, false)],
         frame: Some(WindowFrame::Range {
-            start: FrameBound::Preceding(goose_ir::RangeOffset::Float(
-                goose_vector::OrderedF64(1.0),
-            )),
+            start: FrameBound::Preceding(goose_ir::RangeOffset::Float(goose_vector::OrderedF64(
+                1.0,
+            ))),
             end: FrameBound::CurrentRow,
         }),
         filter: None,
@@ -834,7 +837,10 @@ fn volatile_builtin_window_arg_and_order_preproject_under_forced_spill() {
     let part_physical = planner.plan(&part_logical).unwrap();
     let part_phys_windows = find_window(&part_physical).expect("expected PhysicalPlan::Window");
     assert!(
-        matches!(part_phys_windows[0].partition_by.as_slice(), [Expr::Column { .. }]),
+        matches!(
+            part_phys_windows[0].partition_by.as_slice(),
+            [Expr::Column { .. }]
+        ),
         "volatile built-in PARTITION BY key must be pre-projected to a plain Expr::Column before WindowExec, got {:?}",
         part_phys_windows[0].partition_by
     );
@@ -846,19 +852,24 @@ fn volatile_builtin_window_arg_and_order_preproject_under_forced_spill() {
     let k3_schema = Schema::new(vec![k3_field.clone()]);
     let k3_batch = RowVector::new(
         Arc::new(k3_schema.clone()),
-        vec![Vector::from_scalars(
-            &DataType::Int64,
-            &[
-                ScalarValue::Int64(3),
-                ScalarValue::Int64(7),
-                ScalarValue::Int64(11),
-            ],
-        )
-        .unwrap()],
+        vec![
+            Vector::from_scalars(
+                &DataType::Int64,
+                &[
+                    ScalarValue::Int64(3),
+                    ScalarValue::Int64(7),
+                    ScalarValue::Int64(11),
+                ],
+            )
+            .unwrap(),
+        ],
     )
     .unwrap();
-    let k3_source = Arc::new(MemoryTableSource::new("q", k3_schema.clone(), vec![k3_batch]))
-        as Arc<dyn TableSource>;
+    let k3_source = Arc::new(MemoryTableSource::new(
+        "q",
+        k3_schema.clone(),
+        vec![k3_batch],
+    )) as Arc<dyn TableSource>;
     let k3_catalog = std::collections::HashMap::from([("q".into(), k3_source)]);
     let div_expr = Expr::BinaryExpr {
         left: Box::new(Expr::Literal(ScalarValue::Int64(72))),
@@ -902,8 +913,7 @@ fn volatile_builtin_window_arg_and_order_preproject_under_forced_spill() {
     lead_schema.fields[1].id = next_column_id();
     let lead_logical = LogicalPlan::Window {
         input: Box::new(LogicalPlan::TableScan(goose_ir::TableScanSpec::new(
-            "q",
-            k3_schema,
+            "q", k3_schema,
         ))),
         window_exprs: vec![lead_win],
         partition_limit: None,
@@ -928,9 +938,7 @@ fn volatile_builtin_window_arg_and_order_preproject_under_forced_spill() {
 #[test]
 fn planner_rejects_fallible_or_volatile_external_lead_default_and_volatile_filtered_arg() {
     use goose_exec::PhysicalPlanner;
-    use goose_ir::{
-        LogicalPlan, SortExpr, WindowExpr, WindowFunc, col_ref, next_column_id,
-    };
+    use goose_ir::{LogicalPlan, SortExpr, WindowExpr, WindowFunc, col_ref, next_column_id};
 
     let k_field = Field::new("k", DataType::Int64, false).with_id(next_column_id());
     let flag_field = Field::new("flag", DataType::Boolean, false).with_id(next_column_id());
@@ -994,8 +1002,7 @@ fn planner_rejects_fallible_or_volatile_external_lead_default_and_volatile_filte
         data_type: DataType::Int64,
     };
     let win_schema =
-        WindowExpr::stage_schema(&[volatile_filtered.clone()], &["w"], None, &scan_schema)
-            .unwrap();
+        WindowExpr::stage_schema(&[volatile_filtered.clone()], &["w"], None, &scan_schema).unwrap();
     let err = planner
         .plan(&LogicalPlan::Window {
             input: Box::new(scan),
@@ -1010,7 +1017,9 @@ fn planner_rejects_fallible_or_volatile_external_lead_default_and_volatile_filte
 #[test]
 fn subquery_hash_join_rejects_external_scalar_residual_locally() {
     use goose_exec::PhysicalPlanner;
-    use goose_ir::{BinaryOp, JoinKind, JoinType, LogicalPlan, MarkInSpec, col_ref, next_column_id};
+    use goose_ir::{
+        BinaryOp, JoinKind, JoinType, LogicalPlan, MarkInSpec, col_ref, next_column_id,
+    };
     use goose_vector::{MemoryTableSource, RowVector, TableSource};
 
     let lk = Field::new("k", DataType::Int64, false).with_id(next_column_id());
@@ -1071,13 +1080,19 @@ fn subquery_hash_join_rejects_external_scalar_residual_locally() {
         std::collections::HashMap::from([
             (
                 "l".into(),
-                Arc::new(MemoryTableSource::new("l", left_schema.clone(), vec![l_batch]))
-                    as Arc<dyn TableSource>,
+                Arc::new(MemoryTableSource::new(
+                    "l",
+                    left_schema.clone(),
+                    vec![l_batch],
+                )) as Arc<dyn TableSource>,
             ),
             (
                 "r".into(),
-                Arc::new(MemoryTableSource::new("r", right_schema.clone(), vec![r_batch]))
-                    as Arc<dyn TableSource>,
+                Arc::new(MemoryTableSource::new(
+                    "r",
+                    right_schema.clone(),
+                    vec![r_batch],
+                )) as Arc<dyn TableSource>,
             ),
         ])
     };
@@ -1145,11 +1160,9 @@ fn subquery_hash_join_rejects_external_scalar_residual_locally() {
             ("matching", &matching_catalog),
             ("non-matching", &non_matching_catalog),
         ] {
-            let exec_err = execute_physical_plan(
-                &physical,
-                &ExecutionContext::local(&config, catalog),
-            )
-            .unwrap_err();
+            let exec_err =
+                execute_physical_plan(&physical, &ExecutionContext::local(&config, catalog))
+                    .unwrap_err();
             assert_eq!(
                 exec_err.code,
                 ErrorCode::NotSupported,
@@ -1157,4 +1170,599 @@ fn subquery_hash_join_rejects_external_scalar_residual_locally() {
             );
         }
     }
+}
+
+#[test]
+fn external_scalar_variant_args_and_return_types_with_active_lanes() {
+    use goose_ir::variant::{VariantBuilder, VariantRef, VariantValue};
+    use goose_vector::{
+        FlatVector, MemoryTableSource, RowVector, TableSource, VariantVectorBuilder,
+    };
+
+    struct WrapVariant;
+    impl ScalarUdf for WrapVariant {
+        fn id(&self) -> FunctionId {
+            FunctionId::new("test", "WRAP_VARIANT", 1)
+        }
+        fn signatures(&self) -> &[ResolvedSignature] {
+            static SIGS: std::sync::OnceLock<[ResolvedSignature; 1]> = std::sync::OnceLock::new();
+            SIGS.get_or_init(|| {
+                [ResolvedSignature {
+                    argument_types: vec![DataType::Variant],
+                }]
+            })
+        }
+        fn bind(&self, _: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+            Ok(vec![])
+        }
+        fn restore(
+            &self,
+            arg_types: &[DataType],
+            _: &[u8],
+        ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+            assert_eq!(arg_types, &[DataType::Variant]);
+            Ok((
+                UdfFacts {
+                    return_type: DataType::Variant,
+                    volatility: Volatility::Immutable,
+                    fallibility: Fallibility::Infallible,
+                    nullable: true,
+                    null_handling: goose_ir::NullHandling::CalledOnNullInput,
+                },
+                Arc::new(WrapBound),
+            ))
+        }
+    }
+    struct WrapBound;
+    impl BoundUdf for WrapBound {
+        fn create_state(&self, _: &DriverContext) -> Result<Box<dyn UdfState>, UdfError> {
+            Ok(Box::new(WrapState))
+        }
+    }
+    struct WrapState;
+    impl UdfState for WrapState {
+        fn invoke(
+            &mut self,
+            batch: &ScalarBatch<'_>,
+            _: &EvalContext<'_>,
+        ) -> Result<Vector, UdfError> {
+            let rows = batch.rows();
+            let Vector::Flat(FlatVector::Variant {
+                slices,
+                arena,
+                nulls,
+            }) = &batch.args()[0]
+            else {
+                return Err(UdfError::Fatal(UdfFatalError::ContractViolation(
+                    "expected flat Variant arg".into(),
+                )));
+            };
+            let mut out = VariantVectorBuilder::with_capacity(rows);
+            let mut vb = VariantBuilder::new();
+            for i in 0..rows {
+                if nulls.as_ref().is_some_and(|bm| !bm.is_set(i)) {
+                    out.append_null();
+                } else {
+                    let v = slices[i].as_variant(arena.as_slice());
+                    vb.clear();
+                    vb.begin_array();
+                    vb.add_value(v).unwrap();
+                    vb.end_array().unwrap();
+                    out.try_append_builder(&mut vb).unwrap();
+                }
+            }
+            Ok(Vector::Flat(out.finish()))
+        }
+    }
+
+    struct PairVariant;
+    impl ScalarUdf for PairVariant {
+        fn id(&self) -> FunctionId {
+            FunctionId::new("test", "PAIR_VARIANT", 1)
+        }
+        fn signatures(&self) -> &[ResolvedSignature] {
+            static SIGS: std::sync::OnceLock<[ResolvedSignature; 1]> = std::sync::OnceLock::new();
+            SIGS.get_or_init(|| {
+                [ResolvedSignature {
+                    argument_types: vec![DataType::Int64, DataType::Variant],
+                }]
+            })
+        }
+        fn bind(&self, _: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+            Ok(vec![])
+        }
+        fn restore(
+            &self,
+            arg_types: &[DataType],
+            _: &[u8],
+        ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+            assert_eq!(arg_types, &[DataType::Int64, DataType::Variant]);
+            Ok((
+                UdfFacts {
+                    return_type: DataType::Variant,
+                    volatility: Volatility::Immutable,
+                    fallibility: Fallibility::Infallible,
+                    nullable: true,
+                    null_handling: goose_ir::NullHandling::Strict,
+                },
+                Arc::new(PairBound),
+            ))
+        }
+    }
+    struct PairBound;
+    impl BoundUdf for PairBound {
+        fn create_state(&self, _: &DriverContext) -> Result<Box<dyn UdfState>, UdfError> {
+            Ok(Box::new(PairState))
+        }
+    }
+    struct PairState;
+    impl UdfState for PairState {
+        fn invoke(
+            &mut self,
+            batch: &ScalarBatch<'_>,
+            _: &EvalContext<'_>,
+        ) -> Result<Vector, UdfError> {
+            let rows = batch.rows();
+            let mut out = VariantVectorBuilder::with_capacity(rows);
+            let mut vb = VariantBuilder::new();
+            for i in 0..rows {
+                let ScalarValue::Int64(id) = batch.args()[0].get_scalar(i) else {
+                    unreachable!("strict null handling excludes null id")
+                };
+                let ScalarValue::Variant(val) = batch.args()[1].get_scalar(i) else {
+                    unreachable!("strict null handling excludes null variant")
+                };
+                vb.clear();
+                vb.begin_array();
+                vb.add_i64(id);
+                vb.add_value(val.as_ref()).unwrap();
+                vb.end_array().unwrap();
+                out.try_append_builder(&mut vb).unwrap();
+            }
+            Ok(Vector::Flat(out.finish()))
+        }
+    }
+
+    let mut reg_builder = UdfRegistry::builder();
+    reg_builder.register_scalar(Arc::new(WrapVariant)).unwrap();
+    reg_builder.register_scalar(Arc::new(PairVariant)).unwrap();
+    let registry = Arc::new(reg_builder.build());
+
+    let mut nested = VariantBuilder::new();
+    nested.begin_array();
+    nested.add_i64(7);
+    nested.add_string("hi").unwrap();
+    nested.end_array().unwrap();
+    let nested_val = nested.finish().unwrap();
+
+    let input_rows: Vec<(i64, ScalarValue)> = vec![
+        (0, ScalarValue::Variant(VariantValue::int(999))), // filtered out by active-lane predicate id > 0
+        (1, ScalarValue::Variant(VariantValue::float(f64::NAN))),
+        (2, ScalarValue::Variant(VariantValue::float(f64::INFINITY))),
+        (
+            3,
+            ScalarValue::Variant(VariantValue::float(f64::NEG_INFINITY)),
+        ),
+        (4, ScalarValue::Variant(VariantValue::json_null())),
+        (5, ScalarValue::Null(DataType::Variant)),
+        (6, ScalarValue::Variant(nested_val.clone())),
+    ];
+    let in_schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("v", DataType::Variant, true),
+    ]);
+    let batch = RowVector::new(
+        Arc::new(in_schema.clone()),
+        vec![
+            Vector::from_scalars(
+                &DataType::Int64,
+                &input_rows
+                    .iter()
+                    .map(|(id, _)| ScalarValue::Int64(*id))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Variant,
+                &input_rows
+                    .iter()
+                    .map(|(_, v)| v.clone())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let catalog = std::collections::HashMap::from([(
+        "t".into(),
+        Arc::new(MemoryTableSource::new("t", in_schema.clone(), vec![batch]))
+            as Arc<dyn TableSource>,
+    )]);
+    let mut cfg = ExecutionConfig::default().with_num_drivers(1);
+    cfg.udf_registry = registry;
+
+    let id_col = goose_ir::col_ref(in_schema.field(0));
+    let v_col = goose_ir::col_ref(in_schema.field(1));
+    let wrap_expr = Expr::ExternalScalar {
+        udf: Box::new(ExternalScalarRef {
+            id: FunctionId::new("test", "WRAP_VARIANT", 1),
+            payload: vec![],
+            argument_types: vec![DataType::Variant],
+            return_type: DataType::Variant,
+            volatility: Volatility::Immutable,
+            fallibility: Fallibility::Infallible,
+            nullable: true,
+            null_handling: goose_ir::NullHandling::CalledOnNullInput,
+        }),
+        args: vec![v_col.clone()],
+    };
+    let pair_expr = Expr::ExternalScalar {
+        udf: Box::new(ExternalScalarRef {
+            id: FunctionId::new("test", "PAIR_VARIANT", 1),
+            payload: vec![],
+            argument_types: vec![DataType::Int64, DataType::Variant],
+            return_type: DataType::Variant,
+            volatility: Volatility::Immutable,
+            fallibility: Fallibility::Infallible,
+            nullable: true,
+            null_handling: goose_ir::NullHandling::Strict,
+        }),
+        args: vec![id_col.clone(), v_col],
+    };
+    let out_schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("wrapped", DataType::Variant, true),
+        Field::new("paired", DataType::Variant, true),
+    ]);
+    let plan = PhysicalPlan::Project {
+        input: Box::new(PhysicalPlan::Filter {
+            input: Box::new(PhysicalPlan::Scan {
+                spec: goose_ir::TableScanSpec::new("t", in_schema),
+            }),
+            predicate: id_col.clone().gt(lit(0i64)),
+        }),
+        exprs: vec![id_col, wrap_expr, pair_expr],
+        schema: out_schema,
+    };
+    let (batches, _) =
+        execute_physical_plan(&plan, &ExecutionContext::local(&cfg, &catalog)).unwrap();
+    let rows: Vec<(i64, ScalarValue, ScalarValue)> = batches
+        .into_iter()
+        .flat_map(|b| {
+            let b = b.into_compact();
+            (0..b.num_rows)
+                .map(|r| {
+                    let ScalarValue::Int64(id) = b.columns[0].get_scalar(r) else {
+                        unreachable!()
+                    };
+                    (id, b.columns[1].get_scalar(r), b.columns[2].get_scalar(r))
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(rows.len(), 6);
+    assert_eq!(rows[0].0, 1);
+    let ScalarValue::Variant(w1) = &rows[0].1 else {
+        panic!("expected variant")
+    };
+    assert!(
+        matches!(w1.as_ref().as_array().unwrap().get(0), Some(VariantRef::Float(x)) if x.is_nan())
+    );
+    let ScalarValue::Variant(p1) = &rows[0].2 else {
+        panic!("expected variant")
+    };
+    assert!(matches!(
+        p1.as_ref().as_array().unwrap().get(0),
+        Some(VariantRef::Int(1))
+    ));
+    assert!(
+        matches!(p1.as_ref().as_array().unwrap().get(1), Some(VariantRef::Float(x)) if x.is_nan())
+    );
+    let ScalarValue::Variant(p2) = &rows[1].2 else {
+        panic!("expected variant")
+    };
+    assert!(
+        matches!(p2.as_ref().as_array().unwrap().get(1), Some(VariantRef::Float(x)) if x.is_infinite() && x.is_sign_positive())
+    );
+    let ScalarValue::Variant(p3) = &rows[2].2 else {
+        panic!("expected variant")
+    };
+    assert!(
+        matches!(p3.as_ref().as_array().unwrap().get(1), Some(VariantRef::Float(x)) if x.is_infinite() && x.is_sign_negative())
+    );
+    let ScalarValue::Variant(p4) = &rows[3].2 else {
+        panic!("expected variant")
+    };
+    assert!(matches!(
+        p4.as_ref().as_array().unwrap().get(1),
+        Some(VariantRef::JsonNull)
+    ));
+    assert!(rows[4].1.is_null());
+    assert!(rows[4].2.is_null());
+    let ScalarValue::Variant(p6) = &rows[5].2 else {
+        panic!("expected variant")
+    };
+    assert_eq!(
+        p6.as_ref().as_array().unwrap().get(1).unwrap().to_owned(),
+        nested_val
+    );
+}
+
+#[test]
+fn hash_agg_exec_rejects_distinct_external_aggregate_in_non_single_modes() {
+    use goose_exec::HashAggMode;
+    use goose_ir::{AggregateFunctionRef, ExternalAggregateRef, StateField, col_ref};
+    use goose_vector::{MemoryTableSource, RowVector, TableSource};
+
+    let g_field = Field::new("g", DataType::Int64, false);
+    let x_field = Field::new("x", DataType::Int64, true);
+    let input_schema = Schema::new(vec![g_field.clone(), x_field.clone()]);
+    let ext_ref = ExternalAggregateRef {
+        id: FunctionId::new("test", "EXT_SUM", 1),
+        payload: vec![],
+        argument_types: vec![DataType::Int64],
+        return_type: DataType::Int64,
+        nullable: true,
+        state_fields: vec![StateField {
+            name: "s".into(),
+            data_type: DataType::Int64,
+            nullable: false,
+        }],
+        bytes_per_group: 8,
+    };
+    let aggr_expr = Expr::Aggregate {
+        func: AggregateFunctionRef::External(Box::new(ext_ref)),
+        args: vec![col_ref(&x_field)],
+        distinct: true,
+        ignore_nulls: false,
+        limit: None,
+        order_by: Box::default(),
+        filter: None,
+        data_type: DataType::Int64,
+    };
+    let out_schema = Schema::new(vec![
+        Field::new("g", DataType::Int64, false),
+        Field::new("s", DataType::Int64, true),
+    ]);
+    let batch = RowVector::new(
+        Arc::new(input_schema.clone()),
+        vec![
+            Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(1)]).unwrap(),
+            Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(10)]).unwrap(),
+        ],
+    )
+    .unwrap();
+    let source = Arc::new(MemoryTableSource::new(
+        "t",
+        input_schema.clone(),
+        vec![batch],
+    )) as Arc<dyn TableSource>;
+    let catalog = std::collections::HashMap::from([("t".into(), source)]);
+    let cfg = ExecutionConfig::default().with_num_drivers(1);
+
+    // Partial and Final modes MUST fail with NotSupported at HashAggExec construction!
+    for mode in [HashAggMode::Partial, HashAggMode::Final] {
+        let plan = PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
+            default_key_positions: vec![],
+            default_groups: vec![],
+            input: Box::new(PhysicalPlan::Scan {
+                spec: goose_ir::TableScanSpec::new("t", input_schema.clone()),
+            }),
+            group_exprs: vec![col_ref(&g_field)],
+            aggr_exprs: vec![aggr_expr.clone()],
+            mode: mode.clone(),
+            schema: out_schema.clone(),
+        };
+        let err = execute_physical_plan(&plan, &ExecutionContext::local(&cfg, &catalog))
+            .err()
+            .expect("non-Single mode with DISTINCT external aggregate must be rejected");
+        assert_eq!(
+            err.code,
+            ErrorCode::NotSupported,
+            "expected NotSupported for mode {mode:?}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn invoke_external_lanes_accounts_for_retained_variant_allocations() {
+    use goose_exec::test_utils::fault::tight_memory_pool;
+    use goose_ir::variant::VariantValue;
+    use goose_vector::{MemoryTableSource, RowVector, TableSource};
+
+    // 1. UDF returning a 64-row Constant(Variant(16 KiB)) -> retained allocation is ~16 KiB,
+    //    NOT 64 * 16 KiB = 1 MiB! Under a 256 KiB memory pool this MUST SUCCEED.
+    struct ConstVariantUdf;
+    struct ConstVariantBound;
+    struct ConstVariantState;
+    impl ScalarUdf for ConstVariantUdf {
+        fn id(&self) -> FunctionId {
+            FunctionId::new("test", "CONST_BIG_VAR", 1)
+        }
+        fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+            Ok(ResolvedSignature {
+                argument_types: req.argument_types.to_vec(),
+            })
+        }
+        fn bind(&self, _: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+            Ok(vec![])
+        }
+        fn restore(
+            &self,
+            _: &[DataType],
+            _: &[u8],
+        ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+            Ok((
+                UdfFacts {
+                    return_type: DataType::Variant,
+                    volatility: Volatility::Immutable,
+                    fallibility: Fallibility::Infallible,
+                    nullable: false,
+                    null_handling: goose_ir::NullHandling::Strict,
+                },
+                Arc::new(ConstVariantBound),
+            ))
+        }
+    }
+    impl BoundUdf for ConstVariantBound {
+        fn create_state(&self, _: &DriverContext) -> Result<Box<dyn UdfState>, UdfError> {
+            Ok(Box::new(ConstVariantState))
+        }
+    }
+    impl UdfState for ConstVariantState {
+        fn invoke(
+            &mut self,
+            batch: &ScalarBatch<'_>,
+            _: &EvalContext<'_>,
+        ) -> Result<Vector, UdfError> {
+            let big = VariantValue::binary(&vec![0xaa; 16 * 1024]).unwrap();
+            Ok(Vector::new_constant(
+                ScalarValue::Variant(big),
+                batch.rows(),
+            ))
+        }
+    }
+
+    // 2. UDF returning a sliced FlatVector::Variant backed by an untracked 512 KiB arena while
+    //    only 2 tiny 8-byte values are referenced -> MUST charge the full 512 KiB retained arena
+    //    and FAIL under a 256 KiB memory pool!
+    struct SlicedArenaUdf;
+    struct SlicedArenaBound;
+    struct SlicedArenaState;
+    impl ScalarUdf for SlicedArenaUdf {
+        fn id(&self) -> FunctionId {
+            FunctionId::new("test", "SLICED_BIG_ARENA", 1)
+        }
+        fn resolve(&self, req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+            Ok(ResolvedSignature {
+                argument_types: req.argument_types.to_vec(),
+            })
+        }
+        fn bind(&self, _: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+            Ok(vec![])
+        }
+        fn restore(
+            &self,
+            _: &[DataType],
+            _: &[u8],
+        ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+            Ok((
+                UdfFacts {
+                    return_type: DataType::Variant,
+                    volatility: Volatility::Immutable,
+                    fallibility: Fallibility::Infallible,
+                    nullable: false,
+                    null_handling: goose_ir::NullHandling::Strict,
+                },
+                Arc::new(SlicedArenaBound),
+            ))
+        }
+    }
+    impl BoundUdf for SlicedArenaBound {
+        fn create_state(&self, _: &DriverContext) -> Result<Box<dyn UdfState>, UdfError> {
+            Ok(Box::new(SlicedArenaState))
+        }
+    }
+    impl UdfState for SlicedArenaState {
+        fn invoke(
+            &mut self,
+            batch: &ScalarBatch<'_>,
+            _: &EvalContext<'_>,
+        ) -> Result<Vector, UdfError> {
+            // Construct a FlatVector::Variant directly with a 512 KiB untracked arena where every
+            // slice points only to a 9-byte value at the end of the arena (decoded_bytes() ~576 B,
+            // retained backing arena = 512 KiB!).
+            let tiny = VariantValue::int(42);
+            let tiny_bytes = tiny.as_bytes();
+            let prefix_len = 512 * 1024;
+            let mut arena = vec![0u8; prefix_len + tiny_bytes.len()];
+            arena[prefix_len..].copy_from_slice(tiny_bytes);
+            let slice = goose_vector::VariantSlice {
+                offset: prefix_len as u32,
+                len: tiny_bytes.len() as u32,
+            };
+            let slices = vec![slice; batch.rows()];
+            Ok(Vector::Flat(goose_vector::FlatVector::Variant {
+                slices: goose_vector::AlignedBuffer::from_slice(&slices),
+                arena: goose_vector::AlignedBuffer::from_slice(&arena),
+                nulls: None,
+            }))
+        }
+    }
+
+    let mut reg_b = UdfRegistry::builder();
+    reg_b.register_scalar(Arc::new(ConstVariantUdf)).unwrap();
+    reg_b.register_scalar(Arc::new(SlicedArenaUdf)).unwrap();
+    let registry = Arc::new(reg_b.build());
+
+    let id_field = Field::new("id", DataType::Int64, false);
+    let in_schema = Schema::new(vec![id_field.clone()]);
+    let ids: Vec<ScalarValue> = (0..64_i64).map(ScalarValue::Int64).collect();
+    let batch = RowVector::new(
+        Arc::new(in_schema.clone()),
+        vec![Vector::from_scalars(&DataType::Int64, &ids).unwrap()],
+    )
+    .unwrap();
+    let source = Arc::new(MemoryTableSource::new("t", in_schema.clone(), vec![batch]))
+        as Arc<dyn TableSource>;
+    let catalog = std::collections::HashMap::from([("t".into(), source)]);
+
+    let mut cfg = ExecutionConfig::default().with_num_drivers(1);
+    cfg.udf_registry = registry;
+    let id_col = goose_ir::col_ref(&id_field);
+
+    // Case 1: 64-row Constant(16 KiB Variant) fits comfortably inside 256 KiB pool!
+    let const_plan = PhysicalPlan::Project {
+        input: Box::new(PhysicalPlan::Scan {
+            spec: goose_ir::TableScanSpec::new("t", in_schema.clone()),
+        }),
+        exprs: vec![Expr::ExternalScalar {
+            udf: Box::new(ExternalScalarRef {
+                id: FunctionId::new("test", "CONST_BIG_VAR", 1),
+                payload: vec![],
+                argument_types: vec![DataType::Int64],
+                return_type: DataType::Variant,
+                volatility: Volatility::Immutable,
+                fallibility: Fallibility::Infallible,
+                nullable: false,
+                null_handling: goose_ir::NullHandling::Strict,
+            }),
+            args: vec![id_col.clone()],
+        }],
+        schema: Schema::new(vec![Field::new("v", DataType::Variant, false)]),
+    };
+    let ctx1 =
+        ExecutionContext::local(&cfg, &catalog).with_memory_pool(tight_memory_pool(256 << 10));
+    let (res, _) = execute_physical_plan(&const_plan, &ctx1).unwrap();
+    assert_eq!(res.iter().map(|b| b.active_rows()).sum::<usize>(), 64);
+
+    // Case 2: Sliced 512 KiB untracked arena MUST be rejected under 256 KiB pool!
+    let sliced_plan = PhysicalPlan::Project {
+        input: Box::new(PhysicalPlan::Scan {
+            spec: goose_ir::TableScanSpec::new("t", in_schema),
+        }),
+        exprs: vec![Expr::ExternalScalar {
+            udf: Box::new(ExternalScalarRef {
+                id: FunctionId::new("test", "SLICED_BIG_ARENA", 1),
+                payload: vec![],
+                argument_types: vec![DataType::Int64],
+                return_type: DataType::Variant,
+                volatility: Volatility::Immutable,
+                fallibility: Fallibility::Infallible,
+                nullable: false,
+                null_handling: goose_ir::NullHandling::Strict,
+            }),
+            args: vec![id_col],
+        }],
+        schema: Schema::new(vec![Field::new("v", DataType::Variant, false)]),
+    };
+    let ctx2 =
+        ExecutionContext::local(&cfg, &catalog).with_memory_pool(tight_memory_pool(256 << 10));
+    let err = execute_physical_plan(&sliced_plan, &ctx2).unwrap_err();
+    assert_eq!(
+        err.code,
+        ErrorCode::MemoryLimitExceeded,
+        "sliced untracked 512 KiB arena must be charged and rejected under 256 KiB pool, got {err:?}"
+    );
 }

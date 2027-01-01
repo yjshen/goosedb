@@ -244,10 +244,7 @@ fn json_round_trip_special_floats_decimals_and_binary() {
         }],
         exprs: vec![],
         scans: vec![],
-        options: PlanOptions {
-            ansi_mode: Some(true),
-            ..Default::default()
-        },
+        options: PlanOptions::default(),
     };
 
     let json = serde_json::to_string(&envelope).unwrap();
@@ -1445,7 +1442,6 @@ fn binds_row_number_variant_literal_statement_clock_and_distinct_aggs() {
         ],
         scans: vec![],
         options: PlanOptions {
-            ansi_mode: None,
             statement_timestamp_micros: Some(ts_micros),
             session_timezone: tz.map(str::to_owned),
         },
@@ -1519,5 +1515,103 @@ fn binds_row_number_variant_literal_statement_clock_and_distinct_aggs() {
     assert_eq!(
         bind_plan(&multi_count_distinct, &mut ctx).unwrap_err().code,
         ErrorCode::InvalidSql
+    );
+}
+
+#[test]
+fn rejects_unknown_fields_in_wire_json() {
+    // Typo "condtion" on PlanNode::Join must fail deserialization instead of silently dropping the filter.
+    let join_typo = r#"{
+        "protocol_version": 1,
+        "root": 2,
+        "nodes": [
+            {"op": "values", "schema": [{"name": "a", "data_type": {"type": "int64"}, "nullable": false}], "rows": []},
+            {"op": "values", "schema": [{"name": "b", "data_type": {"type": "int64"}, "nullable": false}], "rows": []},
+            {"op": "join", "left": 0, "right": 1, "kind": "inner", "condtion": 0}
+        ],
+        "exprs": [{"kind": "literal", "value": {"kind": "boolean", "value": true}}],
+        "scans": []
+    }"#;
+    let err = serde_json::from_str::<PlanEnvelope>(join_typo).unwrap_err();
+    assert!(
+        err.to_string().contains("unknown field `condtion`"),
+        "expected unknown field error for Join typo, got: {err}"
+    );
+
+    // Typo "negate" on ExprNode::InList must fail deserialization instead of inverting semantics.
+    let in_list_typo = r#"{
+        "protocol_version": 1,
+        "root": 1,
+        "nodes": [
+            {"op": "values", "schema": [{"name": "a", "data_type": {"type": "int64"}, "nullable": false}], "rows": []},
+            {"op": "filter", "input": 0, "predicate": 2}
+        ],
+        "exprs": [
+            {"kind": "column", "index": 0},
+            {"kind": "literal", "value": {"kind": "int64", "value": 1}},
+            {"kind": "in_list", "expr": 0, "list": [1], "negate": true}
+        ],
+        "scans": []
+    }"#;
+    let err = serde_json::from_str::<PlanEnvelope>(in_list_typo).unwrap_err();
+    assert!(
+        err.to_string().contains("unknown field `negate`"),
+        "expected unknown field error for InList typo, got: {err}"
+    );
+
+    // Removed PlanOptions field `ansi_mode` must fail deserialization.
+    let removed_option = r#"{
+        "protocol_version": 1,
+        "root": 0,
+        "nodes": [{"op": "values", "schema": [{"name": "a", "data_type": {"type": "int64"}, "nullable": false}], "rows": []}],
+        "options": {"ansi_mode": true}
+    }"#;
+    let err = serde_json::from_str::<PlanEnvelope>(removed_option).unwrap_err();
+    assert!(
+        err.to_string().contains("unknown field `ansi_mode`"),
+        "expected unknown field error for removed ansi_mode, got: {err}"
+    );
+
+    // Unknown field on top-level PlanEnvelope and PlanType must fail deserialization.
+    let top_level_extra = r#"{
+        "protocol_version": 1,
+        "root": 0,
+        "nodes": [{"op": "values", "schema": [{"name": "a", "data_type": {"type": "int64"}, "nullable": false}], "rows": []}],
+        "extra": 123
+    }"#;
+    assert!(serde_json::from_str::<PlanEnvelope>(top_level_extra).is_err());
+
+    let type_extra = r#"{
+        "protocol_version": 1,
+        "root": 0,
+        "nodes": [{"op": "values", "schema": [{"name": "a", "data_type": {"type": "int64", "precision": 10}, "nullable": false}], "rows": []}]
+    }"#;
+    assert!(serde_json::from_str::<PlanEnvelope>(type_extra).is_err());
+}
+
+#[test]
+fn rejects_duplicate_table_scan_projection_indices() {
+    let mut ctx = MockBindCtx::default();
+    let env = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(0),
+        nodes: vec![PlanNode::TableScan {
+            scan_id: 0,
+            projection: Some(vec![0, 1, 0]),
+            expected_schema: None,
+        }],
+        exprs: vec![],
+        scans: vec![ScanBinding::CatalogTable {
+            name: "t".into(),
+            snapshot_id: None,
+        }],
+        options: PlanOptions::default(),
+    };
+    let err = bind_plan(&env, &mut ctx).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidRequest);
+    assert!(
+        err.message.contains("Duplicate TableScan projection index"),
+        "unexpected error message: {}",
+        err.message
     );
 }

@@ -257,6 +257,17 @@ pub enum UdfValueError {
     },
 }
 
+const fn sanitize_structured_code(code: ErrorCode) -> Option<ErrorCode> {
+    match code {
+        ErrorCode::UserError
+        | ErrorCode::Overflow
+        | ErrorCode::DivisionByZero
+        | ErrorCode::TypeMismatch
+        | ErrorCode::InvalidSql => Some(code),
+        _ => None,
+    }
+}
+
 impl UdfValueError {
     pub fn code(&self) -> ErrorCode {
         match self {
@@ -264,7 +275,9 @@ impl UdfValueError {
             Self::InvalidCast(_) => ErrorCode::TypeMismatch,
             Self::DivisionByZero(_) => ErrorCode::DivisionByZero,
             Self::Overflow(_) => ErrorCode::Overflow,
-            Self::Structured { code, .. } => *code,
+            Self::Structured { code, .. } => {
+                sanitize_structured_code(*code).unwrap_or(ErrorCode::Internal)
+            }
         }
     }
 
@@ -312,7 +325,10 @@ impl From<UdfError> for FunctionError {
                 code,
                 message,
                 detail,
-            }) => Self::new(code, message).with_user_error(detail),
+            }) => match sanitize_structured_code(code) {
+                Some(allowed) => Self::new(allowed, message).with_user_error(detail),
+                None => Self::new(ErrorCode::Internal, message),
+            },
             Fatal(UdfFatalError::InvalidPayload(m)) => Self::new(ErrorCode::DataCorruption, m),
             Fatal(UdfFatalError::IncompatibleVersion(m)) => Self::new(ErrorCode::Conflict, m),
             Fatal(UdfFatalError::ContractViolation(m)) => Self::new(ErrorCode::Internal, m),

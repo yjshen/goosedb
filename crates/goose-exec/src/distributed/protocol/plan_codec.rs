@@ -44,6 +44,7 @@ use crate::planner::PhysicalPlan;
 
 const MAX_ARCHIVE_DEPTH: usize = 2048;
 const MAX_TREE_DEPTH: usize = 96;
+const MAX_PLAN_DEPTH: usize = 512;
 const MAX_PLAN_NODES: usize = 8192;
 
 /// `rkyv` wrapper for recursive `Box<T>` fields (such as `PhysicalPlan` children) that grows the
@@ -696,23 +697,30 @@ impl JobRequirements {
 
 /// Every accepted external placement contributes its exact ID to OpenJob.
 ///
-/// Traverses the physical plan iteratively with an explicit stack and node budget so
-/// deep linear chains of `Project`/`Filter` operators do not hit expression recursion limits.
+/// Traverses the physical plan iteratively with an explicit stack, depth guard, and node budget
+/// so deep linear chains of `Project`/`Filter` operators do not hit expression recursion limits
+/// while keeping recursive `Drop`/visitors stack-safe.
 pub(crate) fn validate_physical_plan(
     plan: &PhysicalPlan,
-    _depth: usize,
+    depth: usize,
 ) -> exn::Result<JobRequirements, DistributedError> {
     let mut required = Requirements::default();
-    let mut stack = vec![plan];
+    let mut stack = vec![(plan, depth)];
     let mut visited = 0usize;
 
-    while let Some(node) = stack.pop() {
+    while let Some((node, cur_depth)) = stack.pop() {
+        if cur_depth > MAX_PLAN_DEPTH {
+            exn::bail!(DistributedError::data_corruption(
+                "Wire physical plan depth exceeds the decode limit"
+            ));
+        }
         visited += 1;
         if visited > MAX_PLAN_NODES {
             exn::bail!(DistributedError::data_corruption(
                 "Wire physical plan node count exceeds the decode limit"
             ));
         }
+        let next_depth = cur_depth + 1;
         match node {
             PhysicalPlan::Scan { spec } => {
                 validate_schema(&spec.schema)?;
@@ -742,7 +750,7 @@ pub(crate) fn validate_physical_plan(
             PhysicalPlan::EmptyRelation { schema, .. } => validate_schema(schema)?,
             PhysicalPlan::Filter { input, predicate } => {
                 validate_expr(predicate, 0, Some(&mut required.scalars), false)?;
-                stack.push(input);
+                stack.push((input, next_depth));
             }
             PhysicalPlan::Project {
                 input,
@@ -753,7 +761,7 @@ pub(crate) fn validate_physical_plan(
                     validate_expr(expr, 0, Some(&mut required.scalars), true)?;
                 }
                 validate_schema(schema)?;
-                stack.push(input);
+                stack.push((input, next_depth));
             }
             PhysicalPlan::Unnest {
                 mode,
@@ -779,7 +787,7 @@ pub(crate) fn validate_physical_plan(
                     *mode,
                 )
                 .map_err(|e| DistributedError::data_corruption(e.to_string()))?;
-                stack.push(input);
+                stack.push((input, next_depth));
             }
             PhysicalPlan::Expand {
                 input,
@@ -794,7 +802,7 @@ pub(crate) fn validate_physical_plan(
                 }
                 goose_ir::plan::validate_expand_schema(&input.schema(), projections, schema)
                     .map_err(|e| DistributedError::data_corruption(e.to_string()))?;
-                stack.push(input);
+                stack.push((input, next_depth));
             }
             PhysicalPlan::HashAgg {
                 default_key_positions,
@@ -938,11 +946,12 @@ pub(crate) fn validate_physical_plan(
                         "Default group hash key out of bounds"
                     ));
                 }
-                stack.push(input);
+                stack.push((input, next_depth));
             }
             PhysicalPlan::HashJoin {
                 left,
                 right,
+                join_type,
                 on,
                 null_equals_null,
                 filter,
@@ -954,7 +963,16 @@ pub(crate) fn validate_physical_plan(
                     validate_builtin_expr(r, 0)?;
                 }
                 if let Some(f) = filter {
-                    validate_expr(f, 0, Some(&mut required.scalars), false)?;
+                    if matches!(
+                        join_type,
+                        goose_ir::JoinType::LeftMark
+                            | goose_ir::JoinType::LeftMarkIn
+                            | goose_ir::JoinType::Single
+                    ) {
+                        validate_builtin_expr(f, 0)?;
+                    } else {
+                        validate_expr(f, 0, Some(&mut required.scalars), false)?;
+                    }
                 }
                 validate_schema(schema)?;
                 if !null_equals_null.is_empty() && null_equals_null.len() != on.len() {
@@ -962,8 +980,8 @@ pub(crate) fn validate_physical_plan(
                         "Invalid null-safe hash join keys"
                     ));
                 }
-                stack.push(right);
-                stack.push(left);
+                stack.push((right, next_depth));
+                stack.push((left, next_depth));
             }
             PhysicalPlan::AsofJoin {
                 left,
@@ -1011,22 +1029,22 @@ pub(crate) fn validate_physical_plan(
                         "Invalid ASOF output schema"
                     ));
                 }
-                stack.push(right);
-                stack.push(left);
+                stack.push((right, next_depth));
+                stack.push((left, next_depth));
             }
             PhysicalPlan::Sort { input, exprs } | PhysicalPlan::TopN { input, exprs, .. } => {
                 for sort in exprs {
                     validate_builtin_expr(&sort.expr, 0)?;
                 }
-                stack.push(input);
+                stack.push((input, next_depth));
             }
             PhysicalPlan::Limit { input, .. }
             | PhysicalPlan::Distinct { input, .. }
-            | PhysicalPlan::OrderedProducer { input } => stack.push(input),
+            | PhysicalPlan::OrderedProducer { input } => stack.push((input, next_depth)),
             PhysicalPlan::Union { inputs, schema } => {
                 validate_schema(schema)?;
                 for input in inputs.iter().rev() {
-                    stack.push(input);
+                    stack.push((input, next_depth));
                 }
             }
             PhysicalPlan::Exchange {
@@ -1034,12 +1052,12 @@ pub(crate) fn validate_physical_plan(
                 partitioning,
             } => {
                 validate_partitioning(partitioning)?;
-                stack.push(input);
+                stack.push((input, next_depth));
             }
             PhysicalPlan::ExchangeSource { schema, .. } => validate_schema(schema)?,
             PhysicalPlan::Sink { input, spec } => {
                 validate_sink_spec(spec)?;
-                stack.push(input);
+                stack.push((input, next_depth));
             }
             PhysicalPlan::Window {
                 input,
@@ -1089,12 +1107,12 @@ pub(crate) fn validate_physical_plan(
                         "Window schema does not match stage window expressions"
                     ));
                 }
-                stack.push(input);
+                stack.push((input, next_depth));
             }
             PhysicalPlan::WithCtes { ctes, body } => {
-                stack.push(body);
+                stack.push((body, next_depth));
                 for cte in ctes.iter().rev() {
-                    stack.push(&cte.plan);
+                    stack.push((&cte.plan, next_depth));
                 }
             }
             PhysicalPlan::RecursiveUnion {
@@ -1115,8 +1133,8 @@ pub(crate) fn validate_physical_plan(
                         ));
                     }
                 }
-                stack.push(step);
-                stack.push(base);
+                stack.push((step, next_depth));
+                stack.push((base, next_depth));
             }
             PhysicalPlan::CteRef {
                 schema,

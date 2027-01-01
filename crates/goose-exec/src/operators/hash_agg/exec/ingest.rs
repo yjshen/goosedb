@@ -762,6 +762,7 @@ impl HashAggExec {
         // is never borrowed for a state that transitions to `Perfect`.
         if !final_stage
             && self.perfect.allow_dynamic_dict
+            && !self.agg_specs.iter().any(|s| s.is_external())
             && self.key_types.len() >= 2
             && matches!(
                 state,

@@ -15,6 +15,7 @@
 //! Iterative, host-authoritative validation and binding from [`PlanEnvelope`] to a verified
 //! [`LogicalPlan`].
 
+use std::collections::HashSet;
 use std::fmt;
 
 use goose_common::ErrorCode;
@@ -531,11 +532,17 @@ fn bind_table_scan(
     let bound_schema = Schema::new(fields);
 
     if let Some(proj) = projection {
+        let mut seen = HashSet::with_capacity(proj.len());
         for &col_idx in proj {
             if col_idx >= bound_schema.len() {
                 return Err(PlanBindError::invalid_request(format!(
                     "TableScan projection index {col_idx} out of range for table '{table_name}' (width {})",
                     bound_schema.len()
+                )));
+            }
+            if !seen.insert(col_idx) {
+                return Err(PlanBindError::invalid_request(format!(
+                    "Duplicate TableScan projection index {col_idx} for table '{table_name}'"
                 )));
             }
         }

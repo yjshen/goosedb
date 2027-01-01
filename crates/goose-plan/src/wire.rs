@@ -53,11 +53,10 @@ pub struct NodeId(pub u32);
 #[serde(transparent)]
 pub struct ExprId(pub u32);
 
-/// Optional plan-level execution hints (extensible; unknown defaults preserved).
+/// Optional plan-level execution hints.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PlanOptions {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ansi_mode: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub statement_timestamp_micros: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -66,6 +65,7 @@ pub struct PlanOptions {
 
 /// Top-level versioned logical plan payload exchanged over embedded and HTTP boundaries.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PlanEnvelope {
     pub protocol_version: u32,
     pub root: NodeId,
@@ -80,7 +80,7 @@ pub struct PlanEnvelope {
 
 /// Wire representation of a GooseDB scalar data type.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", try_from = "PlanTypeWire")]
 pub enum PlanType {
     Null,
     Boolean,
@@ -100,6 +100,59 @@ pub enum PlanType {
     Date32,
     TimestampMicros,
     Variant,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlanTypeWire {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    precision: Option<u8>,
+    #[serde(default)]
+    scale: Option<i8>,
+}
+
+impl TryFrom<PlanTypeWire> for PlanType {
+    type Error = String;
+
+    fn try_from(wire: PlanTypeWire) -> Result<Self, Self::Error> {
+        if wire.kind == "decimal" {
+            let precision = wire
+                .precision
+                .ok_or_else(|| "missing field `precision` for decimal type".to_owned())?;
+            let scale = wire
+                .scale
+                .ok_or_else(|| "missing field `scale` for decimal type".to_owned())?;
+            return Ok(Self::Decimal { precision, scale });
+        }
+        if wire.precision.is_some() || wire.scale.is_some() {
+            return Err(format!(
+                "unexpected precision/scale field on non-decimal type `{}`",
+                wire.kind
+            ));
+        }
+        match wire.kind.as_str() {
+            "null" => Ok(Self::Null),
+            "boolean" => Ok(Self::Boolean),
+            "int8" => Ok(Self::Int8),
+            "int16" => Ok(Self::Int16),
+            "int32" => Ok(Self::Int32),
+            "int64" => Ok(Self::Int64),
+            "u_int8" => Ok(Self::UInt8),
+            "u_int16" => Ok(Self::UInt16),
+            "u_int32" => Ok(Self::UInt32),
+            "u_int64" => Ok(Self::UInt64),
+            "float32" => Ok(Self::Float32),
+            "float64" => Ok(Self::Float64),
+            "utf8" => Ok(Self::Utf8),
+            "binary" => Ok(Self::Binary),
+            "date32" => Ok(Self::Date32),
+            "timestamp_micros" => Ok(Self::TimestampMicros),
+            "variant" => Ok(Self::Variant),
+            other => Err(format!("unknown plan type `{other}`")),
+        }
+    }
 }
 
 impl PlanType {
@@ -162,6 +215,7 @@ impl PlanType {
 
 /// Column declaration for [`PlanNode::Values`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PlanField {
     pub name: String,
     pub data_type: PlanType,
@@ -170,6 +224,7 @@ pub struct PlanField {
 
 /// Client-expected field contract checked against the host-resolved scan schema.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExpectedField {
     pub name: String,
     pub data_type: PlanType,
@@ -180,6 +235,7 @@ pub struct ExpectedField {
 /// Output data type and nullability are never accepted from the wire and are always derived on
 /// the host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProjectItem {
     pub expr: ExprId,
     pub alias: String,
@@ -187,6 +243,7 @@ pub struct ProjectItem {
 
 /// Sort key specification referencing an expression in [`PlanEnvelope::exprs`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PlanSortExpr {
     pub expr: ExprId,
     pub asc: bool,
@@ -195,6 +252,7 @@ pub struct PlanSortExpr {
 
 /// One grouping key expression and its output column alias in [`PlanNode::Aggregate`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PlanGroupExpr {
     pub expr: ExprId,
     pub alias: String,
@@ -202,6 +260,7 @@ pub struct PlanGroupExpr {
 
 /// One grouping set selecting 0-based indices into `group_exprs` with its stable `Int64` id.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PlanGroupingSet {
     pub id: i64,
     pub keys: Vec<usize>,
@@ -212,7 +271,7 @@ pub struct PlanGroupingSet {
 /// Output data type, partial state schema, and nullability are never accepted from the wire and
 /// are always derived authoritatively on the host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PlanAggExpr {
     Builtin {
         func: String,
@@ -253,7 +312,7 @@ impl PlanAggExpr {
 /// Lossless JSON-compatible representation of an IEEE 754 `f32`, preserving `NaN`, `±Inf`,
 /// and `-0.0`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PlanFloat32 {
     Finite(f32),
     NegZero,
@@ -309,7 +368,7 @@ impl PartialEq for PlanFloat32 {
 /// Lossless JSON-compatible representation of an IEEE 754 `f64`, preserving `NaN`, `±Inf`,
 /// and `-0.0`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PlanFloat64 {
     Finite(f64),
     NegZero,
@@ -364,7 +423,7 @@ impl PartialEq for PlanFloat64 {
 
 /// Typed scalar literal carried in [`ExprNode::Literal`] and [`PlanNode::Values`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PlanLiteral {
     Null(PlanType),
     Boolean(bool),
@@ -498,7 +557,7 @@ impl PlanJoinKind {
 
 /// Flat relational operator node stored in [`PlanEnvelope::nodes`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PlanNode {
     TableScan {
         scan_id: u32,
@@ -567,7 +626,7 @@ pub enum PlanNode {
 /// Derived output types and nullability are intentionally omitted on wire nodes so the host
 /// always re-derives them authoritatively.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ExprNode {
     Column {
         index: usize,
@@ -642,7 +701,7 @@ fn default_range_step() -> i64 {
 
 /// Data source binding referenced by [`PlanNode::TableScan::scan_id`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ScanBinding {
     CatalogTable {
         name: String,

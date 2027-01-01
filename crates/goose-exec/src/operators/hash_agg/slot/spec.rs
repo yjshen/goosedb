@@ -76,6 +76,10 @@ impl AggSpec {
         super::AggSlot::new(self).finalize(&self.output_type)
     }
 
+    pub(crate) fn is_external(&self) -> bool {
+        matches!(self.func, goose_ir::AggregateFunctionRef::External(_))
+    }
+
     pub(crate) fn external_group_bytes(&self) -> usize {
         match &self.func {
             goose_ir::AggregateFunctionRef::External(call) => super::external::group_bytes(call),

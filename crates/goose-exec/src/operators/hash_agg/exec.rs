@@ -691,6 +691,12 @@ impl HashAggExec {
         int_bounds: Option<Vec<Option<(i128, i128)>>>,
         allow_dynamic_dict: bool,
     ) {
+        if self.agg_specs.iter().any(|s| s.is_external()) {
+            self.perfect.domain = None;
+            self.perfect.int_bounds = None;
+            self.perfect.allow_dynamic_dict = false;
+            return;
+        }
         self.perfect.domain = static_domain;
         self.perfect.int_bounds = int_bounds;
         self.perfect.allow_dynamic_dict = allow_dynamic_dict;
@@ -1019,7 +1025,10 @@ impl HashAggExec {
                 _ => {}
             }
         }
-        if allow_perfect && let Some(spec) = &self.perfect.domain {
+        if allow_perfect
+            && !self.agg_specs.iter().any(|s| s.is_external())
+            && let Some(spec) = &self.perfect.domain
+        {
             self.perfect
                 .used
                 .store(true, std::sync::atomic::Ordering::Relaxed);

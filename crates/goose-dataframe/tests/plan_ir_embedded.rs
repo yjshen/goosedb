@@ -2624,3 +2624,173 @@ fn embedded_plan_inline_arrow_list_row_number_distinct_clock_upload_ref_and_iceb
         vec![vec![ScalarValue::Int64(1)]]
     );
 }
+
+#[test]
+fn embedded_external_udaf_multi_driver_small_int_and_dict_utf8_group_by() {
+    use std::collections::BTreeMap;
+
+    let mut builder = UdfRegistry::builder();
+    builder.register_aggregate(Arc::new(LatchSumUdaf)).unwrap();
+    let registry = Arc::new(builder.build());
+
+    let db = Database::open(
+        ":memory:",
+        DatabaseOptions::new()
+            .with_num_threads(4)
+            .with_allow_local_paths(true)
+            .with_udf_registry(registry),
+    )
+    .unwrap();
+    let session = db.session(SessionOptions::new().with_num_threads(4)).unwrap();
+
+    // Create a multi-batch Parquet file with small-int (0..16 x 0..4) and low-cardinality UTF-8
+    // columns so both static-bounds and dictionary perfect-hash paths would be eligible on 4 drivers.
+    let dir = tempfile::tempdir().unwrap();
+    let pq_path = dir.path().join("perfect_hash_udaf.parquet");
+    let pq_str = pq_path.to_string_lossy().to_string();
+
+    let mut setup_rows = Vec::new();
+    let mut expected_int: BTreeMap<(i64, i64), i64> = BTreeMap::new();
+    let mut expected_str: BTreeMap<(String, String), i64> = BTreeMap::new();
+    let labels_a = ["a", "b", "c", "d"];
+    let labels_b = ["x", "y"];
+    for i in 0..512_i64 {
+        let k1 = i % 16;
+        let k2 = (i / 16) % 4;
+        let d1 = labels_a[(i % 4) as usize];
+        let d2 = labels_b[((i / 4) % 2) as usize];
+        let v = i + 1;
+        *expected_int.entry((k1, k2)).or_insert(0) += v;
+        *expected_str
+            .entry((d1.to_owned(), d2.to_owned()))
+            .or_insert(0) += v;
+        setup_rows.push(format!("({k1}, {k2}, '{d1}', '{d2}', {v})"));
+    }
+    let mut s = session
+        .query(
+            &format!(
+                "COPY (SELECT CAST(c1 AS TINYINT) AS k1, CAST(c2 AS TINYINT) AS k2, c3 AS d1, c4 AS d2, CAST(c5 AS BIGINT) AS v FROM (VALUES {}) AS t(c1, c2, c3, c4, c5)) TO '{}' WITH (FORMAT PARQUET)",
+                setup_rows.join(","),
+                pq_str
+            ),
+            &[],
+        )
+        .unwrap();
+    while s.next_batch().unwrap().is_some() {}
+
+    // 1. Small-integer multi-column GROUP BY (k1, k2) with external UDAF across 4 drivers.
+    let int_plan = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(1),
+        nodes: vec![
+            PlanNode::TableScan {
+                scan_id: 0,
+                projection: None,
+                expected_schema: None,
+            },
+            PlanNode::Aggregate {
+                input: NodeId(0),
+                group_exprs: vec![
+                    PlanGroupExpr {
+                        expr: ExprId(0),
+                        alias: "k1".into(),
+                    },
+                    PlanGroupExpr {
+                        expr: ExprId(1),
+                        alias: "k2".into(),
+                    },
+                ],
+                aggr_exprs: vec![PlanAggExpr::External {
+                    namespace: "spark".into(),
+                    name: "LATCH_SUM".into(),
+                    version: 1,
+                    payload: vec![1],
+                    args: vec![ExprId(2)],
+                    distinct: false,
+                    filter: None,
+                    alias: "sum_v".into(),
+                }],
+                grouping_sets: vec![],
+                default_groups: vec![],
+            },
+        ],
+        exprs: vec![
+            ExprNode::Column { index: 0 },
+            ExprNode::Column { index: 1 },
+            ExprNode::Column { index: 4 },
+        ],
+        scans: vec![ScanBinding::ParquetFiles {
+            locations: vec![pq_str.clone()],
+        }],
+        options: PlanOptions::default(),
+    };
+    let mut stream = session.execute_plan(&int_plan).unwrap();
+    let mut actual_int: BTreeMap<(i64, i64), i64> = BTreeMap::new();
+    for row in collect_all_rows(&mut stream) {
+        let (ScalarValue::Int8(k1), ScalarValue::Int8(k2), ScalarValue::Int64(sum)) =
+            (&row[0], &row[1], &row[2])
+        else {
+            panic!("unexpected row: {row:?}");
+        };
+        assert!(actual_int.insert((i64::from(*k1), i64::from(*k2)), *sum).is_none());
+    }
+    assert_eq!(actual_int, expected_int);
+
+    // 2. Low-cardinality dictionary-encoded UTF-8 multi-column GROUP BY (d1, d2) across 4 drivers.
+    let str_plan = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(1),
+        nodes: vec![
+            PlanNode::TableScan {
+                scan_id: 0,
+                projection: None,
+                expected_schema: None,
+            },
+            PlanNode::Aggregate {
+                input: NodeId(0),
+                group_exprs: vec![
+                    PlanGroupExpr {
+                        expr: ExprId(0),
+                        alias: "d1".into(),
+                    },
+                    PlanGroupExpr {
+                        expr: ExprId(1),
+                        alias: "d2".into(),
+                    },
+                ],
+                aggr_exprs: vec![PlanAggExpr::External {
+                    namespace: "spark".into(),
+                    name: "LATCH_SUM".into(),
+                    version: 1,
+                    payload: vec![1],
+                    args: vec![ExprId(2)],
+                    distinct: false,
+                    filter: None,
+                    alias: "sum_v".into(),
+                }],
+                grouping_sets: vec![],
+                default_groups: vec![],
+            },
+        ],
+        exprs: vec![
+            ExprNode::Column { index: 2 },
+            ExprNode::Column { index: 3 },
+            ExprNode::Column { index: 4 },
+        ],
+        scans: vec![ScanBinding::ParquetFiles {
+            locations: vec![pq_str],
+        }],
+        options: PlanOptions::default(),
+    };
+    let mut stream = session.execute_plan(&str_plan).unwrap();
+    let mut actual_str: BTreeMap<(String, String), i64> = BTreeMap::new();
+    for row in collect_all_rows(&mut stream) {
+        let (ScalarValue::Utf8(d1), ScalarValue::Utf8(d2), ScalarValue::Int64(sum)) =
+            (&row[0], &row[1], &row[2])
+        else {
+            panic!("unexpected row: {row:?}");
+        };
+        assert!(actual_str.insert((d1.clone(), d2.clone()), *sum).is_none());
+    }
+    assert_eq!(actual_str, expected_str);
+}

@@ -447,6 +447,11 @@ impl PerfectAggState {
 
     /// Checks whether `other` can merge directly by perfect-hash slot without decoding keys.
     pub fn compatible_with(&self, other: &Self) -> bool {
+        if self.accs.specs.iter().any(|s| s.is_external())
+            || other.accs.specs.iter().any(|s| s.is_external())
+        {
+            return false;
+        }
         if self.spec != other.spec || self.bound_dicts.len() != other.bound_dicts.len() {
             return false;
         }
@@ -579,6 +584,11 @@ impl PerfectAggState {
         self,
         memory_pool: Option<&MemoryPool>,
     ) -> exn::Result<AdaptiveState<RowKeyStore>, ExecError> {
+        if self.accs.specs.iter().any(|s| s.is_external()) {
+            exn::bail!(ExecError::internal(
+                "PerfectAggState does not support external aggregates"
+            ));
+        }
         let key_types: Vec<DataType> = self
             .spec
             .cols

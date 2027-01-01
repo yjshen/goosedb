@@ -770,6 +770,10 @@ fn configure_perfect_hash_domain(
     eff_input_schema: &Schema,
     ctx: &ExecutionContext<'_>,
 ) -> bool {
+    if agg_exec.agg_specs.iter().any(|s| s.is_external()) {
+        agg_exec.set_perfect_domain(None, None, false);
+        return false;
+    }
     let multi_bounds =
         certified_multi_int_group_bounds(source, steps, eff_input_schema, &agg_exec.group_exprs);
     let memory_limit = ctx

@@ -129,7 +129,7 @@ fn wire_limits_and_placement() {
                 func: goose_ir::WindowFunc::RowNumber,
                 args: vec![],
                 partition_by: vec![scalar()],
-                order_by: vec![],
+                order_by: vec![].into(),
                 frame: None,
                 filter: None,
                 ignore_nulls: false,
@@ -456,4 +456,498 @@ fn deep_linear_external_scalar_plan_round_trips() {
     }
     let decoded = round_trip(&plan).expect("deep linear Project chain must decode and validate");
     assert_eq!(decoded.schema(), schema());
+}
+
+#[test]
+fn rejects_external_scalar_in_subquery_join_residuals_and_excessive_plan_depth() {
+    for join_type in [
+        goose_ir::JoinType::LeftMark,
+        goose_ir::JoinType::LeftMarkIn,
+        goose_ir::JoinType::Single,
+    ] {
+        let plan = PhysicalPlan::HashJoin {
+            build_side: Default::default(),
+            left: Box::new(input()),
+            right: Box::new(input()),
+            join_type,
+            on: vec![],
+            null_equals_null: vec![],
+            filter: Some(call(Volatility::Immutable).gt(lit(0i64))),
+            schema: Schema::empty(),
+            output_projection: None,
+        };
+        assert_eq!(
+            round_trip(&plan).unwrap_err().code,
+            ErrorCode::NotSupported,
+            "{join_type:?} must reject ExternalScalar residual at validation time"
+        );
+    }
+
+    let mut too_deep = input();
+    for _ in 0..514 {
+        too_deep = PhysicalPlan::Project {
+            input: Box::new(too_deep),
+            exprs: vec![lit(1i64)],
+            schema: schema(),
+        };
+    }
+    assert_eq!(
+        round_trip(&too_deep).unwrap_err().code,
+        ErrorCode::DataCorruption,
+        "physical plan exceeding MAX_PLAN_DEPTH must be rejected"
+    );
+}
+
+#[test]
+fn structured_udf_disallowed_error_code_coerced_to_internal() {
+    struct SpoofCodeUdf {
+        code: ErrorCode,
+        name: &'static str,
+    }
+    struct SpoofCodeState {
+        code: ErrorCode,
+    }
+    impl BoundUdf for SpoofCodeUdf {
+        fn create_state(&self, _ctx: &DriverContext) -> Result<Box<dyn UdfState>, UdfError> {
+            Ok(Box::new(SpoofCodeState { code: self.code }))
+        }
+    }
+    impl UdfState for SpoofCodeState {
+        fn invoke(
+            &mut self,
+            _batch: &ScalarBatch<'_>,
+            _ctx: &EvalContext<'_>,
+        ) -> Result<Vector, UdfError> {
+            Err(UdfValueError::Structured {
+                code: self.code,
+                message: "spoofed error".into(),
+                detail: goose_ir::UserErrorDetail {
+                    error_class: "SPOOFED".into(),
+                    sqlstate: None,
+                    exception_kind: None,
+                    parameters: vec![],
+                },
+            }
+            .into())
+        }
+    }
+    impl ScalarUdf for SpoofCodeUdf {
+        fn id(&self) -> goose_ir::FunctionId {
+            goose_ir::FunctionId::new("test", self.name, 1)
+        }
+        fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+            Ok(vec![])
+        }
+        fn restore(
+            &self,
+            _arg_types: &[DataType],
+            _payload: &[u8],
+        ) -> Result<(UdfFacts, Arc<dyn BoundUdf>), UdfError> {
+            Ok((
+                UdfFacts {
+                    return_type: DataType::Int64,
+                    volatility: Volatility::Immutable,
+                    fallibility: Fallibility::Fallible,
+                    nullable: false,
+                    null_handling: goose_ir::NullHandling::Strict,
+                },
+                Arc::new(SpoofCodeUdf {
+                    code: self.code,
+                    name: self.name,
+                }),
+            ))
+        }
+    }
+
+    // Direct conversion check: disallowed Transport is coerced to Internal without user_error.
+    let coerced: goose_function::FunctionError = UdfError::Value(UdfValueError::Structured {
+        code: ErrorCode::Transport,
+        message: "spoofed transport".into(),
+        detail: goose_ir::UserErrorDetail {
+            error_class: "SPOOFED".into(),
+            sqlstate: None,
+            exception_kind: None,
+            parameters: vec![],
+        },
+    })
+    .into();
+    assert_eq!(coerced.code, ErrorCode::Internal);
+    assert!(coerced.user_error.is_none());
+
+    // End-to-end execution check via Coordinator: Transport -> Internal (non-retryable, no user_error),
+    // while UserError preserves ErrorCode::UserError + user_error detail.
+    let mut b = UdfRegistry::builder();
+    b.register_scalar(Arc::new(SpoofCodeUdf {
+        code: ErrorCode::Transport,
+        name: "SPOOF_TRANSPORT",
+    }))
+    .unwrap();
+    b.register_scalar(Arc::new(SpoofCodeUdf {
+        code: ErrorCode::UserError,
+        name: "ALLOW_USER_ERROR",
+    }))
+    .unwrap();
+    let mut config = ExecutionConfig::default().with_num_drivers(1);
+    config.udf_registry = Arc::new(b.build());
+
+    let make_plan = |name: &str| {
+        project(Expr::ExternalScalar {
+            udf: Box::new(ExternalScalarRef {
+                id: goose_ir::FunctionId::new("test", name, 1),
+                payload: vec![],
+                argument_types: vec![],
+                return_type: DataType::Int64,
+                volatility: Volatility::Immutable,
+                fallibility: Fallibility::Fallible,
+                nullable: false,
+                null_handling: goose_ir::NullHandling::Strict,
+            }),
+            args: vec![],
+        })
+    };
+
+    let transport_err =
+        Coordinator::execute(&make_plan("SPOOF_TRANSPORT"), &config, &Default::default())
+            .unwrap_err();
+    assert_eq!(transport_err.code, ErrorCode::Internal);
+    assert!(
+        transport_err
+            .report
+            .as_ref()
+            .and_then(|r| r.user_error.as_ref())
+            .is_none(),
+        "coerced Transport error must not carry user_error"
+    );
+
+    let user_err =
+        Coordinator::execute(&make_plan("ALLOW_USER_ERROR"), &config, &Default::default())
+            .unwrap_err();
+    assert_eq!(user_err.code, ErrorCode::UserError);
+    assert_eq!(
+        user_err
+            .report
+            .as_ref()
+            .and_then(|r| r.user_error.as_ref())
+            .map(|d| d.error_class.as_str()),
+        Some("SPOOFED")
+    );
+}
+
+#[test]
+fn external_udaf_multi_driver_small_int_and_dict_utf8_group_by_never_panics() {
+    use goose_exec::HashAggMode;
+    use goose_ir::AggregateFunctionRef;
+    use goose_ir::ExternalAggregateRef;
+    use goose_vector::{
+        DictionaryVector, MemoryTableSource, MutableBuffer, RowVector, SelectivityVector,
+        TableSource,
+    };
+    use std::collections::BTreeMap;
+
+    struct SimpleSumUdaf;
+    struct SimpleSumBound;
+    struct SimpleSumAcc {
+        sums: Vec<i64>,
+    }
+
+    impl AggregateUdf for SimpleSumUdaf {
+        fn id(&self) -> goose_ir::FunctionId {
+            goose_ir::FunctionId::new("test", "SIMPLE_SUM", 1)
+        }
+        fn resolve(&self, _req: &ResolveRequest<'_>) -> Result<ResolvedSignature, UdfError> {
+            Ok(ResolvedSignature {
+                argument_types: vec![DataType::Int64],
+            })
+        }
+        fn bind(&self, _args: &[UdfArg]) -> Result<Vec<u8>, UdfError> {
+            Ok(vec![])
+        }
+        fn restore(
+            &self,
+            arg_types: &[DataType],
+            _payload: &[u8],
+        ) -> Result<(AggregateFacts, Arc<dyn BoundAggregate>), UdfError> {
+            if arg_types != [DataType::Int64] {
+                return Err(UdfFatalError::InvalidPayload("expected Int64".into()).into());
+            }
+            Ok((
+                AggregateFacts {
+                    return_type: DataType::Int64,
+                    nullable: false,
+                    state_fields: vec![StateField {
+                        name: "sum".into(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    }],
+                    bytes_per_group: 16,
+                },
+                Arc::new(SimpleSumBound),
+            ))
+        }
+    }
+
+    impl BoundAggregate for SimpleSumBound {
+        fn create_accumulator(&self) -> Box<dyn GroupsAccumulator> {
+            Box::new(SimpleSumAcc { sums: vec![] })
+        }
+    }
+
+    impl GroupsAccumulator for SimpleSumAcc {
+        fn resize(&mut self, total_groups: usize) {
+            self.sums.resize(total_groups, 0);
+        }
+        fn update_batch(
+            &mut self,
+            args: &[&Vector],
+            group_ids: &[u32],
+            active: Option<&SelectivityVector>,
+            _ctx: &EvalContext<'_>,
+        ) -> Result<(), UdfError> {
+            for (row, &gid) in group_ids.iter().enumerate() {
+                if active.is_some_and(|sel| !sel.is_selected(row)) {
+                    continue;
+                }
+                if let ScalarValue::Int64(v) = args[0].get_scalar(row) {
+                    self.sums[gid as usize] += v;
+                }
+            }
+            Ok(())
+        }
+        fn merge_batch(
+            &mut self,
+            states: &[&Vector],
+            group_ids: &[u32],
+            active: Option<&SelectivityVector>,
+            _ctx: &EvalContext<'_>,
+        ) -> Result<(), UdfError> {
+            self.update_batch(states, group_ids, active, _ctx)
+        }
+        fn emit_state(&self, _ctx: &EvalContext<'_>) -> Result<Vec<Vector>, UdfError> {
+            let scalars: Vec<_> = self.sums.iter().copied().map(ScalarValue::Int64).collect();
+            let v = Vector::from_scalars(&DataType::Int64, &scalars)
+                .map_err(|e| UdfFatalError::ContractViolation(e.to_string()))?;
+            Ok(vec![v])
+        }
+        fn evaluate(&self, ctx: &EvalContext<'_>) -> Result<Vector, UdfError> {
+            Ok(self.emit_state(ctx)?.pop().unwrap())
+        }
+    }
+
+    let mut b = UdfRegistry::builder();
+    b.register_aggregate(Arc::new(SimpleSumUdaf)).unwrap();
+    let mut config = ExecutionConfig::default().with_num_drivers(4);
+    config.udf_registry = Arc::new(b.build());
+
+    let udaf_ref = ExternalAggregateRef {
+        id: goose_ir::FunctionId::new("test", "SIMPLE_SUM", 1),
+        payload: vec![],
+        argument_types: vec![DataType::Int64],
+        return_type: DataType::Int64,
+        nullable: false,
+        state_fields: vec![StateField {
+            name: "sum".into(),
+            data_type: DataType::Int64,
+            nullable: false,
+        }],
+        bytes_per_group: 16,
+    };
+
+    // Case 1: Multi-column small-integer GROUP BY (Int8 0..16 x Int8 0..4) across 8 morsels and 4 drivers.
+    // Without the P1 fix, this enters static PerfectAggState and panics in multi-driver merge_from().
+    {
+        let k1_field = Field::new("k1", DataType::Int8, false);
+        let k2_field = Field::new("k2", DataType::Int8, false);
+        let val_field = Field::new("v", DataType::Int64, false);
+        let scan_schema = Schema::new(vec![k1_field.clone(), k2_field.clone(), val_field.clone()]);
+        let mut expected: BTreeMap<(i8, i8), i64> = BTreeMap::new();
+        let mut batches = Vec::new();
+        for m in 0..8_i64 {
+            let mut k1s = Vec::new();
+            let mut k2s = Vec::new();
+            let mut vs = Vec::new();
+            for i in 0..64_i64 {
+                let k1 = (i % 16) as i8;
+                let k2 = ((i / 16) % 4) as i8;
+                let v = m * 100 + i + 1;
+                *expected.entry((k1, k2)).or_insert(0) += v;
+                k1s.push(ScalarValue::Int8(k1));
+                k2s.push(ScalarValue::Int8(k2));
+                vs.push(ScalarValue::Int64(v));
+            }
+            batches.push(
+                RowVector::new(
+                    Arc::new(scan_schema.clone()),
+                    vec![
+                        Vector::from_scalars(&DataType::Int8, &k1s).unwrap(),
+                        Vector::from_scalars(&DataType::Int8, &k2s).unwrap(),
+                        Vector::from_scalars(&DataType::Int64, &vs).unwrap(),
+                    ],
+                )
+                .unwrap(),
+            );
+        }
+        let source = Arc::new(MemoryTableSource::new("t_int", scan_schema.clone(), batches))
+            as Arc<dyn TableSource>;
+        let catalog = std::collections::HashMap::from([("t_int".into(), source)]);
+        let out_schema = Schema::new(vec![
+            k1_field.clone(),
+            k2_field.clone(),
+            Field::new("sum_v", DataType::Int64, false),
+        ]);
+        let plan = PhysicalPlan::HashAgg {
+            input: Box::new(PhysicalPlan::Scan {
+                spec: goose_ir::TableScanSpec::new("t_int", scan_schema),
+            }),
+            group_exprs: vec![goose_ir::col_ref(&k1_field), goose_ir::col_ref(&k2_field)],
+            aggr_exprs: vec![Expr::Aggregate {
+                func: AggregateFunctionRef::External(Box::new(udaf_ref.clone())),
+                args: vec![goose_ir::col_ref(&val_field)],
+                distinct: false,
+                filter: None,
+                ignore_nulls: false,
+                order_by: vec![].into(),
+                limit: None,
+                data_type: DataType::Int64,
+            }],
+            mode: HashAggMode::Single,
+            default_groups: vec![],
+            default_key_positions: vec![],
+            schema: out_schema,
+        };
+        let (out_batches, _) = Coordinator::execute(&plan, &config, &catalog).unwrap();
+        let mut actual: BTreeMap<(i8, i8), i64> = BTreeMap::new();
+        for batch in &out_batches {
+            for r in 0..batch.num_rows {
+                let row = batch.get_row(r);
+                let (ScalarValue::Int8(k1), ScalarValue::Int8(k2), ScalarValue::Int64(s)) =
+                    (&row[0], &row[1], &row[2])
+                else {
+                    panic!("unexpected row: {row:?}");
+                };
+                assert!(actual.insert((*k1, *k2), *s).is_none());
+            }
+        }
+        assert_eq!(actual, expected);
+    }
+
+    // Case 2: Multi-column low-cardinality dictionary-encoded UTF-8 GROUP BY across 8 morsels and 4 drivers.
+    // Without the P1 fix, this dynamically activates PerfectAggState and panics in multi-driver merge_from().
+    {
+        let d1_field = Field::new("d1", DataType::Utf8, false);
+        let d2_field = Field::new("d2", DataType::Utf8, false);
+        let val_field = Field::new("v", DataType::Int64, false);
+        let scan_schema = Schema::new(vec![d1_field.clone(), d2_field.clone(), val_field.clone()]);
+        let dict1_vals = Arc::new(
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    ScalarValue::Utf8("alpha".into()),
+                    ScalarValue::Utf8("beta".into()),
+                    ScalarValue::Utf8("gamma".into()),
+                    ScalarValue::Utf8("delta".into()),
+                ],
+            )
+            .unwrap()
+            .to_flat(),
+        );
+        let dict2_vals = Arc::new(
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    ScalarValue::Utf8("west".into()),
+                    ScalarValue::Utf8("east".into()),
+                ],
+            )
+            .unwrap()
+            .to_flat(),
+        );
+        let dict1_strs = ["alpha", "beta", "gamma", "delta"];
+        let dict2_strs = ["west", "east"];
+
+        let mut expected: BTreeMap<(String, String), i64> = BTreeMap::new();
+        let mut batches = Vec::new();
+        for m in 0..8_i64 {
+            let mut idx1 = Vec::new();
+            let mut idx2 = Vec::new();
+            let mut vs = Vec::new();
+            for i in 0..64_i64 {
+                let c1 = (i % 4) as usize;
+                let c2 = ((i / 4) % 2) as usize;
+                let v = m * 1000 + i + 1;
+                *expected
+                    .entry((dict1_strs[c1].to_owned(), dict2_strs[c2].to_owned()))
+                    .or_insert(0) += v;
+                idx1.push(c1 as u32);
+                idx2.push(c2 as u32);
+                vs.push(ScalarValue::Int64(v));
+            }
+            let mut buf1 = MutableBuffer::<u32>::with_capacity(idx1.len());
+            for c in idx1 {
+                buf1.push(c);
+            }
+            let mut buf2 = MutableBuffer::<u32>::with_capacity(idx2.len());
+            for c in idx2 {
+                buf2.push(c);
+            }
+            let v1 = Vector::Dictionary(DictionaryVector {
+                indices: buf1.freeze(),
+                values: Arc::clone(&dict1_vals),
+                nulls: None,
+            });
+            let v2 = Vector::Dictionary(DictionaryVector {
+                indices: buf2.freeze(),
+                values: Arc::clone(&dict2_vals),
+                nulls: None,
+            });
+            batches.push(
+                RowVector::new(
+                    Arc::new(scan_schema.clone()),
+                    vec![v1, v2, Vector::from_scalars(&DataType::Int64, &vs).unwrap()],
+                )
+                .unwrap(),
+            );
+        }
+        let source = Arc::new(MemoryTableSource::new("t_dict", scan_schema.clone(), batches))
+            as Arc<dyn TableSource>;
+        let catalog = std::collections::HashMap::from([("t_dict".into(), source)]);
+        let out_schema = Schema::new(vec![
+            d1_field.clone(),
+            d2_field.clone(),
+            Field::new("sum_v", DataType::Int64, false),
+        ]);
+        let plan = PhysicalPlan::HashAgg {
+            input: Box::new(PhysicalPlan::Scan {
+                spec: goose_ir::TableScanSpec::new("t_dict", scan_schema),
+            }),
+            group_exprs: vec![goose_ir::col_ref(&d1_field), goose_ir::col_ref(&d2_field)],
+            aggr_exprs: vec![Expr::Aggregate {
+                func: AggregateFunctionRef::External(Box::new(udaf_ref)),
+                args: vec![goose_ir::col_ref(&val_field)],
+                distinct: false,
+                filter: None,
+                ignore_nulls: false,
+                order_by: vec![].into(),
+                limit: None,
+                data_type: DataType::Int64,
+            }],
+            mode: HashAggMode::Single,
+            default_groups: vec![],
+            default_key_positions: vec![],
+            schema: out_schema,
+        };
+        let (out_batches, _) = Coordinator::execute(&plan, &config, &catalog).unwrap();
+        let mut actual: BTreeMap<(String, String), i64> = BTreeMap::new();
+        for batch in &out_batches {
+            for r in 0..batch.num_rows {
+                let row = batch.get_row(r);
+                let (ScalarValue::Utf8(d1), ScalarValue::Utf8(d2), ScalarValue::Int64(s)) =
+                    (&row[0], &row[1], &row[2])
+                else {
+                    panic!("unexpected row: {row:?}");
+                };
+                assert!(actual.insert((d1.clone(), d2.clone()), *s).is_none());
+            }
+        }
+        assert_eq!(actual, expected);
+    }
 }

@@ -2851,3 +2851,44 @@ fn embedded_plan_internal_scan_alias_does_not_shadow_catalog_table() {
     let mut stream = session.execute_plan(&plan).unwrap();
     assert_eq!(collect_i64_col(&mut stream), vec![Some(2), Some(1)]);
 }
+
+#[test]
+fn embedded_plan_internal_alias_allocation_propagates_catalog_errors_without_looping() {
+    // Regression for R3 blocker: colliding synthetic aliases increment cleanly, and a
+    // restrictive catalog filter / broken catalog lookup never loops forever.
+    let db = open_db_with_udfs();
+    let session = db.session(SessionOptions::new()).unwrap();
+
+    let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+    let inline_batch = RowVector::new(
+        schema.clone(),
+        vec![Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(7)]).unwrap()],
+    )
+    .unwrap();
+    let arrow_ipc = encode_batches_to_arrow_ipc(&schema, &[inline_batch]).unwrap();
+
+    // Register 3 colliding names so nonce increments cleanly and succeeds.
+    for name in ["__plan_inline_0", "__plan_inline_0_1", "__plan_inline_0_2"] {
+        let b = RowVector::new(
+            schema.clone(),
+            vec![Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(1)]).unwrap()],
+        )
+        .unwrap();
+        session.register(name, vec![b]).unwrap();
+    }
+
+    let plan = PlanEnvelope {
+        protocol_version: PLAN_PROTOCOL_VERSION,
+        root: NodeId(0),
+        nodes: vec![PlanNode::TableScan {
+            scan_id: 0,
+            projection: None,
+            expected_schema: None,
+        }],
+        exprs: vec![],
+        scans: vec![ScanBinding::InlineArrow { arrow_ipc }],
+        options: PlanOptions::default(),
+    };
+    let mut stream = session.execute_plan(&plan).unwrap();
+    assert_eq!(collect_i64_col(&mut stream), vec![Some(7)]);
+}

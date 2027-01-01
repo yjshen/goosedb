@@ -64,39 +64,45 @@ impl SessionPlanBindContext<'_, '_> {
         reserved
     }
 
-    fn alias_collides(&self, candidate: &str) -> bool {
+    fn alias_collides(&self, candidate: &str) -> Result<bool, PlanBindError> {
         if self.reserved_names.contains(candidate)
             || self.reserved_names.contains(&candidate.to_ascii_lowercase())
             || self.allocated_aliases.contains(candidate)
         {
-            return true;
+            return Ok(true);
         }
         if self.session.registered_source(candidate).is_some()
             || self.session.table_schema(candidate).is_some()
         {
-            return true;
+            return Ok(true);
         }
-        if self.session.catalog_table_exists(candidate).unwrap_or(true) {
-            return true;
-        }
-        !matches!(self.session.table_schema_checked(candidate), Ok(None))
+        self.session
+            .catalog_table_exists(candidate)
+            .map_err(|e| PlanBindError::new(e.code, e.message.clone()))
     }
 
-    fn allocate_internal_alias(&mut self, prefix: &str, scan_id: u32) -> String {
+    fn allocate_internal_alias(
+        &mut self,
+        prefix: &str,
+        scan_id: u32,
+    ) -> Result<String, PlanBindError> {
+        const MAX_ALIAS_NONCES: u64 = 1024;
         let base = format!("{prefix}_{scan_id}");
-        if !self.alias_collides(&base) {
+        if !self.alias_collides(&base)? {
             self.allocated_aliases.insert(base.clone());
-            return base;
+            return Ok(base);
         }
-        let mut nonce: u64 = 1;
-        loop {
+        for nonce in 1..=MAX_ALIAS_NONCES {
             let candidate = format!("{base}_{nonce}");
-            if !self.alias_collides(&candidate) {
+            if !self.alias_collides(&candidate)? {
                 self.allocated_aliases.insert(candidate.clone());
-                return candidate;
+                return Ok(candidate);
             }
-            nonce += 1;
         }
+        Err(PlanBindError::new(
+            ErrorCode::Internal,
+            format!("Failed to allocate collision-free internal scan alias for '{base}'"),
+        ))
     }
 
     fn check_location_access(&self, location: &str) -> Result<(), PlanBindError> {
@@ -188,7 +194,7 @@ impl PlanBindContext for SessionPlanBindContext<'_, '_> {
                     .session
                     .credentials_for_location(&locations[0])
                     .map_err(|e| PlanBindError::new(e.code, e.message.clone()))?;
-                let alias = self.allocate_internal_alias("__plan_parquet", scan_id);
+                let alias = self.allocate_internal_alias("__plan_parquet", scan_id)?;
                 self.session
                     .register_parquet_locations(&alias, locations.clone(), creds)
                     .map_err(|e| PlanBindError::new(e.code, e.message.clone()))?;
@@ -212,7 +218,7 @@ impl PlanBindContext for SessionPlanBindContext<'_, '_> {
                     .session
                     .credentials_for_location(location)
                     .map_err(|e| PlanBindError::new(e.code, e.message.clone()))?;
-                let alias = self.allocate_internal_alias("__plan_iceberg", scan_id);
+                let alias = self.allocate_internal_alias("__plan_iceberg", scan_id)?;
                 self.session
                     .register_iceberg_location(&alias, location, *snapshot_id, creds)
                     .map_err(|e| PlanBindError::new(e.code, e.message.clone()))?;
@@ -228,7 +234,7 @@ impl PlanBindContext for SessionPlanBindContext<'_, '_> {
                 Ok((alias, schema))
             }
             ScanBinding::InlineArrow { arrow_ipc } => {
-                let alias = self.allocate_internal_alias("__plan_inline", scan_id);
+                let alias = self.allocate_internal_alias("__plan_inline", scan_id)?;
                 let (schema, batches) =
                     goose_io::arrow_ipc::decode_batches_from_arrow_ipc(std::io::Cursor::new(
                         arrow_ipc,
@@ -248,7 +254,7 @@ impl PlanBindContext for SessionPlanBindContext<'_, '_> {
                         "UploadRef upload_id must not be empty",
                     ));
                 }
-                let alias = self.allocate_internal_alias("__plan_upload", scan_id);
+                let alias = self.allocate_internal_alias("__plan_upload", scan_id)?;
                 let Some(resolver) = self.upload_resolver.as_deref_mut() else {
                     return Err(PlanBindError::new(
                         ErrorCode::NotSupported,

@@ -259,6 +259,7 @@ pub enum TypedAccCol {
     Distinct(DistinctCounts),
     DistinctSum(DistinctSums),
 
+    External(super::external::ExternalAccCol),
     Fallback(FallbackSlots),
 }
 
@@ -346,6 +347,9 @@ pub(crate) fn update_float_extremum(
 
 impl TypedAccCol {
     pub fn new(spec: &AggSpec) -> Self {
+        if let Some(runtime) = &spec.runtime {
+            return Self::External(super::external::ExternalAccCol::new(runtime.clone()));
+        }
         if spec.distinct {
             if spec.func == AggFunc::Count {
                 return Self::Distinct(DistinctCounts::new(&spec.input_type));
@@ -358,7 +362,7 @@ impl TypedAccCol {
         if let Some(col) = NumericAcc::new(spec) {
             return Self::Numeric(col);
         }
-        match spec.func {
+        match spec.func.builtin().expect("builtin accumulator") {
             AggFunc::Count => Self::Count(Vec::new()),
             AggFunc::Sum => match spec.output_type {
                 DataType::Int32 | DataType::Int64 | DataType::UInt64 => Self::SumI64 {
@@ -422,6 +426,10 @@ impl TypedAccCol {
                 ..
             } => vec_bytes(sums).saturating_add(has_val.capacity()),
             Self::Avg { sums, counts } => vec_bytes(sums).saturating_add(vec_bytes(counts)),
+            Self::External(col) => col
+                .groups
+                .saturating_mul(spec.external_group_bytes())
+                .max(col.memory_bytes()),
             Self::Fallback(slots) => {
                 let dynamic = if spec.func.uses_moments() && !spec.distinct {
                     // Each group owns exactly one fixed-size ExtendedAgg with inline moments.
@@ -448,6 +456,7 @@ impl TypedAccCol {
                 .col
                 .values
                 .push(ScalarValue::Null(spec.output_type.clone())),
+            Self::External(col) => col.push(),
             Self::Fallback(v) => v.push(AggSlot::new(spec)),
             _ => self.update_fixed_groups(FixedGroups::Push),
         }
@@ -507,7 +516,11 @@ impl TypedAccCol {
                 );
                 groups.apply(has_val, 0);
             }
-            Self::Distinct(_) | Self::DistinctSum(_) | Self::ViewExtrema(_) | Self::Fallback(_) => {
+            Self::Distinct(_)
+            | Self::DistinctSum(_)
+            | Self::ViewExtrema(_)
+            | Self::External(_)
+            | Self::Fallback(_) => {
                 unreachable!("variable-width aggregate has no fixed group buffers")
             }
         }
@@ -651,6 +664,7 @@ impl TypedAccCol {
             Self::DistinctSum(col) => col.add(gid, sv),
             Self::Numeric(col) => col.add_scalar(gid, sv),
             Self::ViewExtrema(col) => col.add_scalar(gid, sv),
+            Self::External(_) => unreachable!("batch-only aggregate"),
             Self::Fallback(slots) => slots.update(gid, |slot| slot.add_scalar(sv)),
         }
     }

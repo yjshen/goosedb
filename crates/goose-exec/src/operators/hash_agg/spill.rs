@@ -643,7 +643,7 @@ impl AggSpillCoordinator {
                 match &mut state {
                     Partition::Packed(table) => table.ingest(&batch, &mut reservation, &check)?,
                     Partition::Ordinary(state) => {
-                        if parallel {
+                        if parallel && self.exec.agg_specs.iter().all(|s| s.runtime.is_none()) {
                             reservation.try_grow(
                                 batch.num_rows.saturating_mul(self.exec.est_entry_bytes),
                             )?;
@@ -1098,9 +1098,9 @@ impl DistinctAggregation<'_> {
         for original in self.exec.agg_specs.iter() {
             if original.func.is_holistic() && !original.distinct {
                 let sample = match original.func {
-                    goose_ir::AggFunc::Mode | goose_ir::AggFunc::PercentileDisc => {
-                        self.spilled_ordered_set(raw, original)?
-                    }
+                    goose_ir::AggregateFunctionRef::Builtin(
+                        goose_ir::AggFunc::Mode | goose_ir::AggFunc::PercentileDisc,
+                    ) => self.spilled_ordered_set(raw, original)?,
                     _ => self.spilled_quantile(raw, original)?,
                 };
                 columns.push(Vector::new_constant(sample, 1));
@@ -1229,7 +1229,7 @@ impl DistinctAggregation<'_> {
                     &[],
                     &args,
                     false,
-                );
+                )?;
                 charge.try_resize(accs.approx_memory_bytes())
             })?;
             drop(distinct);

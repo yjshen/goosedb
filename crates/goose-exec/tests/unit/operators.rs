@@ -760,10 +760,10 @@ fn unique_final_agg_passthrough_bypasses_when_unique_and_falls_back_on_duplicate
             )),
         );
         let avg_expr = Expr::Aggregate {
-            func: AggFunc::Avg,
+            func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Avg),
             args: vec![amt_col.clone()],
 
-            order_by: Vec::new(),
+            order_by: Box::default(),
             distinct: false,
             filter: None,
             data_type: DataType::Float64,

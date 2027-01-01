@@ -412,7 +412,7 @@ fn raw_aggregate_inputs_keep_the_filter_evaluation_domain() {
 
     // A second argument runs before the order key, even with both faults in one batch.
     let ordered = Expr::Aggregate {
-        func: goose_ir::AggFunc::StringAgg,
+        func: goose_ir::AggregateFunctionRef::Builtin(goose_ir::AggFunc::StringAgg),
         args: vec![
             lit(ScalarValue::Utf8("v".into())),
             goose_ir::cast(
@@ -421,7 +421,7 @@ fn raw_aggregate_inputs_keep_the_filter_evaluation_domain() {
             ),
         ],
         distinct: false,
-        order_by: vec![goose_ir::SortExpr::new(x + lit(1_i64), true, false)],
+        order_by: vec![goose_ir::SortExpr::new(x + lit(1_i64), true, false)].into(),
         filter: Some(Box::new(col_ref(schema.field(1)))),
         data_type: DataType::Utf8,
         ignore_nulls: false,

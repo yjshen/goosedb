@@ -84,6 +84,7 @@ pub(crate) fn try_streaming_partial(
         Arc::clone(&metrics),
     )?
     .with_memory_pool(ctx.memory_pool.as_ref())
+    .restore_aggregates(ctx.config, ctx.shared_cancelled())?
     .with_fast_paths(&ctx.config.fast_paths);
     let fast_paths = &ctx.config.fast_paths;
     if !exec.can_streaming_partial_flush() || !fast_paths.enabled(FastPath::AggStreamingPartial) {

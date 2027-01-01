@@ -445,6 +445,7 @@ impl LaneLowerer {
         }
         if let [inner_id] = block.outputs[..]
             && block.nodes[inner_id].infallible
+            && !block.has_external()
         {
             let val = self.lower_single(block)?;
             return self.coerce_val_or_host(&val, out_dt);
@@ -589,6 +590,21 @@ impl LaneLowerer {
                     args.push(self.lower_node(region, in_id)?);
                 }
                 self.emit_host_call(HostCallOp::ScalarFn(entry), args, dt)
+            }
+            (Op::ExternalScalar(slot, null_handling, nullable, _), inputs) => {
+                let mut args = Vec::with_capacity(inputs.len());
+                for &in_id in inputs {
+                    args.push(self.lower_node(region, in_id)?);
+                }
+                self.emit_host_call(
+                    HostCallOp::ExternalScalar {
+                        slot: *slot,
+                        null_handling: *null_handling,
+                        nullable: *nullable,
+                    },
+                    args,
+                    dt,
+                )
             }
             (Op::VariantFieldPath(fields, as_text), &[input]) => {
                 let v = self.lower_node(region, input)?;

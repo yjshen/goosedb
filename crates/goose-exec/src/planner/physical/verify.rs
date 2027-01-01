@@ -286,6 +286,35 @@ fn outputs(context: &'static str, exprs: &[Expr], input: &Schema, schema: &Schem
     for expr in exprs {
         resolve(context, expr, input)?;
     }
+    // Verification is registry-free. Validate every non-external sibling
+    // through ExprCompiler::compile as usual, and verify external expressions
+    // against their declared descriptor types (re-checked against restore at
+    // pipeline compilation).
+    if exprs.iter().any(Expr::contains_external) {
+        let mut builtin_indices = Vec::new();
+        let mut builtin_exprs = Vec::new();
+        for (i, (field, expr)) in schema.fields.iter().zip(exprs).enumerate() {
+            if expr.contains_external() {
+                let produced = expr.data_type(input).map_err(invalid(context))?;
+                same_type(context, i, &field.data_type, &produced)?;
+            } else {
+                builtin_indices.push(i);
+                builtin_exprs.push(expr.clone());
+            }
+        }
+        if !builtin_exprs.is_empty() {
+            let program = ExprCompiler::compile(&builtin_exprs, input, None).map_err(|err| {
+                VerifyErrorKind::InvalidExpr {
+                    context,
+                    message: err.message.clone(),
+                }
+            })?;
+            for (i, produced) in builtin_indices.into_iter().zip(program.output_types()) {
+                same_type(context, i, &schema.fields[i].data_type, produced)?;
+            }
+        }
+        return Ok(());
+    }
     let program =
         ExprCompiler::compile(exprs, input, None).map_err(|err| VerifyErrorKind::InvalidExpr {
             context,
@@ -1143,4 +1172,270 @@ impl PhysicalPlan {
         }
         verifier.acyclic()
     }
+}
+
+#[stacksafe::stacksafe]
+fn validate_expr_external_scalars(
+    expr: &Expr,
+    allow_external: bool,
+    allow_volatile: bool,
+) -> exn::Result<(), crate::ExecError> {
+    let allow_volatile = allow_volatile && !expr.is_conditional();
+    match expr {
+        Expr::ExternalScalar { udf, args } => {
+            if !udf.valid() || args.len() != udf.argument_types.len() {
+                exn::bail!(crate::ExecError::data_corruption(
+                    "Malformed external scalar descriptor"
+                ));
+            }
+            for arg in args {
+                validate_expr_external_scalars(arg, allow_external, allow_volatile)?;
+            }
+            if !allow_external {
+                exn::bail!(crate::ExecError::new(
+                    goose_ir::ErrorCode::NotSupported,
+                    "External scalar requires ProjectExec, FilterExec, or a non-volatile HashJoin residual filter"
+                ));
+            }
+            if !allow_volatile && udf.volatility == goose_ir::Volatility::Volatile {
+                exn::bail!(crate::ExecError::new(
+                    goose_ir::ErrorCode::NotSupported,
+                    "Volatile external scalar requires an unconditional projection"
+                ));
+            }
+            if !udf.accepts(args) {
+                exn::bail!(crate::ExecError::data_corruption(
+                    "External scalar argument type mismatch"
+                ));
+            }
+            Ok(())
+        }
+        Expr::BinaryExpr { left, right, .. } => {
+            validate_expr_external_scalars(left, allow_external, allow_volatile)?;
+            validate_expr_external_scalars(right, allow_external, allow_volatile)
+        }
+        Expr::UnaryExpr { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::TryCast { expr, .. }
+        | Expr::Try(expr)
+        | Expr::IsNull(expr)
+        | Expr::IsNotNull(expr) => {
+            validate_expr_external_scalars(expr, allow_external, allow_volatile)
+        }
+        Expr::ScalarFunction { args, .. } => {
+            for arg in args {
+                validate_expr_external_scalars(arg, allow_external, allow_volatile)?;
+            }
+            Ok(())
+        }
+        Expr::Aggregate {
+            args,
+            order_by,
+            filter,
+            ..
+        } => {
+            for arg in args {
+                validate_expr_external_scalars(arg, allow_external, allow_volatile)?;
+            }
+            for s in order_by {
+                validate_expr_external_scalars(&s.expr, allow_external, allow_volatile)?;
+            }
+            if let Some(f) = filter {
+                validate_expr_external_scalars(f, allow_external, allow_volatile)?;
+            }
+            Ok(())
+        }
+        Expr::Case {
+            operand,
+            when_then,
+            else_expr,
+            ..
+        } => {
+            if let Some(op) = operand {
+                validate_expr_external_scalars(op, allow_external, allow_volatile)?;
+            }
+            for (w, t) in when_then {
+                validate_expr_external_scalars(w, allow_external, allow_volatile)?;
+                validate_expr_external_scalars(t, allow_external, allow_volatile)?;
+            }
+            if let Some(e) = else_expr {
+                validate_expr_external_scalars(e, allow_external, allow_volatile)?;
+            }
+            Ok(())
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            validate_expr_external_scalars(expr, allow_external, allow_volatile)?;
+            validate_expr_external_scalars(low, allow_external, allow_volatile)?;
+            validate_expr_external_scalars(high, allow_external, allow_volatile)
+        }
+        Expr::InList { expr, list, .. } => {
+            validate_expr_external_scalars(expr, allow_external, allow_volatile)?;
+            for item in list {
+                validate_expr_external_scalars(item, allow_external, allow_volatile)?;
+            }
+            Ok(())
+        }
+        Expr::Column { .. }
+        | Expr::OuterColumn { .. }
+        | Expr::Literal(_)
+        | Expr::ScalarSubquery(_)
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. } => Ok(()),
+    }
+}
+
+/// Validates that every `Expr::ExternalScalar` in `plan` sits in an operator and position
+/// supported by the physical executor (`ProjectExec`, `FilterExec`, or non-volatile `HashJoin`
+/// residual filter; volatile external scalars require an unconditional projection).
+pub(crate) fn validate_external_scalars(plan: &PhysicalPlan) -> exn::Result<(), crate::ExecError> {
+    let mut stack = vec![plan];
+    while let Some(node) = stack.pop() {
+        match node {
+            P::Project { input, exprs, .. } => {
+                for expr in exprs {
+                    validate_expr_external_scalars(expr, true, true)?;
+                }
+                stack.push(input);
+            }
+            P::Filter {
+                input, predicate, ..
+            } => {
+                validate_expr_external_scalars(predicate, true, false)?;
+                stack.push(input);
+            }
+            P::HashJoin {
+                left,
+                right,
+                on,
+                filter,
+                ..
+            } => {
+                for (l, r) in on {
+                    validate_expr_external_scalars(l, false, false)?;
+                    validate_expr_external_scalars(r, false, false)?;
+                }
+                if let Some(flt) = filter {
+                    validate_expr_external_scalars(flt, true, false)?;
+                }
+                stack.push(right);
+                stack.push(left);
+            }
+            P::Scan { spec } => {
+                for expr in &spec.filters {
+                    validate_expr_external_scalars(expr, false, false)?;
+                }
+            }
+            P::Values { .. }
+            | P::EmptyRelation { .. }
+            | P::CteRef { .. }
+            | P::ExchangeSource { .. } => {}
+            P::Sink { input, .. }
+            | P::Limit { input, .. }
+            | P::Distinct { input, .. }
+            | P::Exchange { input, .. }
+            | P::OrderedProducer { input } => {
+                stack.push(input);
+            }
+            P::Sort { input, exprs, .. } | P::TopN { input, exprs, .. } => {
+                for s in exprs {
+                    validate_expr_external_scalars(&s.expr, false, false)?;
+                }
+                stack.push(input);
+            }
+            P::HashAgg {
+                input,
+                group_exprs,
+                aggr_exprs,
+                ..
+            } => {
+                for expr in group_exprs {
+                    validate_expr_external_scalars(expr, false, false)?;
+                }
+                for expr in aggr_exprs {
+                    validate_expr_external_scalars(expr, false, false)?;
+                }
+                stack.push(input);
+            }
+            P::Window {
+                input,
+                window_exprs,
+                ..
+            } => {
+                for w in window_exprs {
+                    for expr in &w.args {
+                        validate_expr_external_scalars(expr, false, false)?;
+                    }
+                    for expr in &w.partition_by {
+                        validate_expr_external_scalars(expr, false, false)?;
+                    }
+                    for s in &w.order_by {
+                        validate_expr_external_scalars(&s.expr, false, false)?;
+                    }
+                    if let Some(flt) = &w.filter {
+                        validate_expr_external_scalars(flt, false, false)?;
+                    }
+                }
+                stack.push(input);
+            }
+            P::AsofJoin {
+                left,
+                right,
+                on,
+                left_time,
+                right_time,
+                ..
+            } => {
+                for (l, r) in on {
+                    validate_expr_external_scalars(l, false, false)?;
+                    validate_expr_external_scalars(r, false, false)?;
+                }
+                validate_expr_external_scalars(left_time, false, false)?;
+                validate_expr_external_scalars(right_time, false, false)?;
+                stack.push(right);
+                stack.push(left);
+            }
+            P::Unnest {
+                input,
+                outer_on,
+                exprs,
+                ..
+            } => {
+                if let Some(on) = outer_on {
+                    validate_expr_external_scalars(on, false, false)?;
+                }
+                for expr in exprs {
+                    validate_expr_external_scalars(expr, false, false)?;
+                }
+                stack.push(input);
+            }
+            P::Expand {
+                input, projections, ..
+            } => {
+                for row in projections {
+                    for expr in row {
+                        validate_expr_external_scalars(expr, false, false)?;
+                    }
+                }
+                stack.push(input);
+            }
+            P::Union { inputs, .. } => {
+                for input in inputs.iter().rev() {
+                    stack.push(input);
+                }
+            }
+            P::WithCtes { ctes, body } => {
+                stack.push(body);
+                for cte in ctes.iter().rev() {
+                    stack.push(&cte.plan);
+                }
+            }
+            P::RecursiveUnion { base, step, .. } => {
+                stack.push(step);
+                stack.push(base);
+            }
+        }
+    }
+    Ok(())
 }

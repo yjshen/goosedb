@@ -272,6 +272,7 @@ pub fn estimated_scan_rows(spec: &goose_ir::TableScanSpec, catalog: &Catalog) ->
     scan(spec, &spec.filters, catalog, None, None).map(|e| e.est_rows)
 }
 
+#[stacksafe::stacksafe]
 pub fn filter_rows(p: &PhysicalPlan, catalog: &Catalog, ctes: &HashMap<u64, f64>) -> Option<f64> {
     let (node, factor) = filter_input(p);
     let rows = match node {

@@ -82,6 +82,7 @@ struct TryExecParams<'a> {
     outer_regs: &'a TileRegisterFile,
     outer_vecs: &'a TileVecFile,
     batch: &'a RowVector,
+    external: Option<crate::expr_compile::external::Slots<'a>>,
 }
 
 fn eval_try_recursive(
@@ -130,6 +131,7 @@ fn eval_try_recursive(
     let mut sub_host = TileHostEnv {
         batch: p.batch,
         vecs: sub_vecs,
+        external: p.external,
     };
     // SAFETY: Caller guarantees `p.cols` and `p.slice` are valid for the tile rows.
     let outcome = unsafe {
@@ -272,6 +274,7 @@ pub(crate) fn eval_try_subprogram(
         outer_regs: ctx.regs,
         outer_vecs: host.vecs,
         batch: host.batch,
+        external: host.external,
     };
 
     if let Err(err) = eval_try_recursive(&params, active, &mut sub_regs, &mut sub_vecs, &mut accum)

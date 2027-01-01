@@ -1109,6 +1109,7 @@ pub mod primitives {
                     let mut host = TileHostEnv {
                         batch,
                         vecs: &mut vecs,
+                        external: None,
                     };
                     // SAFETY: `view` borrows live spans and selection indices for `0..active_n`.
                     let out = unsafe {
@@ -1157,6 +1158,7 @@ pub mod primitives {
                     let mut host = TileHostEnv {
                         batch,
                         vecs: &mut vecs,
+                        external: None,
                     };
                     // SAFETY: `view` borrows live dense spans for `0..n`.
                     let out = unsafe {
@@ -1234,6 +1236,7 @@ pub mod primitives {
                 let mut host = TileHostEnv {
                     batch,
                     vecs: &mut vecs,
+                    external: None,
                 };
                 // SAFETY: `view` borrows live spans and selection indices for `0..total`.
                 let out = unsafe {

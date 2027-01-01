@@ -262,7 +262,7 @@ impl AggSlot {
                 inner,
             };
         }
-        match spec.func {
+        match spec.func.builtin().expect("builtin accumulator") {
             AggFunc::StddevSamp => Self::Stddev {
                 n: 0,
                 mean: 0.0,

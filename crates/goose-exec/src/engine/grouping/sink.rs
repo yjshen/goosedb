@@ -85,9 +85,25 @@ impl AggregateDriver {
         spill: Option<Arc<AggSpillCoordinator>>,
         pool: Option<Arc<MemoryPool>>,
     ) -> Self {
+        let mut reservation = MemoryReservation::new(pool, "HashAggExec");
+        let bytes = if exec.group_exprs.is_empty() {
+            exec.agg_specs
+                .iter()
+                .map(|s| s.external_group_bytes())
+                .sum()
+        } else {
+            0
+        };
+        let state = match reservation.try_grow(bytes) {
+            Ok(()) => DriverStateKind::Ordinary(exec.new_driver_state()),
+            Err(err) => {
+                reservation.clear();
+                DriverStateKind::Failed((*err).clone())
+            }
+        };
         Self {
-            state: DriverStateKind::Ordinary(exec.new_driver_state()),
-            reservation: MemoryReservation::new(pool, "HashAggExec"),
+            state,
+            reservation,
             exec,
             lanes: None,
             spill,

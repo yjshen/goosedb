@@ -720,12 +720,24 @@ impl LaneProjection {
         preserve_dictionaries: bool,
         mask_inactive_slots: bool,
     ) -> exn::Result<Vec<Vector>, ExecError> {
+        self.eval_with_external(batch, active, preserve_dictionaries, mask_inactive_slots, None)
+    }
+
+    pub(crate) fn eval_with_external(
+        &self,
+        batch: &RowVector,
+        active: Option<&SelectivityVector>,
+        preserve_dictionaries: bool,
+        mask_inactive_slots: bool,
+        external: Option<crate::expr_compile::external::Slots<'_>>,
+    ) -> exn::Result<Vec<Vector>, ExecError> {
         let effective = resolve_active(batch, active)?;
-        self.eval_resolved(
+        self.eval_resolved_with_external(
             batch,
             effective.as_deref(),
             preserve_dictionaries,
             mask_inactive_slots,
+            external,
         )
     }
 
@@ -735,6 +747,23 @@ impl LaneProjection {
         active: Option<&SelectivityVector>,
         preserve_dictionaries: bool,
         mask_inactive_slots: bool,
+    ) -> exn::Result<Vec<Vector>, ExecError> {
+        self.eval_resolved_with_external(
+            batch,
+            active,
+            preserve_dictionaries,
+            mask_inactive_slots,
+            None,
+        )
+    }
+
+    fn eval_resolved_with_external(
+        &self,
+        batch: &RowVector,
+        active: Option<&SelectivityVector>,
+        preserve_dictionaries: bool,
+        mask_inactive_slots: bool,
+        external: Option<crate::expr_compile::external::Slots<'_>>,
     ) -> exn::Result<Vec<Vector>, ExecError> {
         let num_rows = batch.num_rows;
         let partial_mask = active.filter(|sel| !sel.is_all_selected());
@@ -788,7 +817,8 @@ impl LaneProjection {
         }
 
         // All-constant inputs (or 0-column constant expressions): evaluate once in O(1).
-        if !self.has_volatile
+        if external.is_none()
+            && !self.has_volatile
             && !self.lane_outputs.is_empty()
             && (self.program.all_loaded_cols().is_empty()
                 || all_loaded_cols_constant(&self.program, batch))
@@ -890,7 +920,8 @@ impl LaneProjection {
         // `O(dict_size)` single-column dictionary projection (supports masked active subsets via
         // `dict.active_codes`, preserving dictionary codes whenever `dict.values.len() < num_rows`
         // or `preserve_dictionaries`).
-        if let Some(col_idx) = self.single_col
+        if external.is_none()
+            && let Some(col_idx) = self.single_col
             && self.lane_outputs.len() == 1
             && (partial_mask.is_none() || self.nullif_validity_inactive[0].is_none())
             && let Vector::Dictionary(dict) = &batch.columns[col_idx]
@@ -906,7 +937,8 @@ impl LaneProjection {
         // `[UPPER(dict_col), a + b]`): preserve dictionary encoding in `O(|dict|)` without
         // flattening dictionary inputs, falling back to lockstep tile execution if a fallible
         // split output cannot prove zero SQL errors across all active rows.
-        if let Some(split) = &self.dict_split
+        if external.is_none()
+            && let Some(split) = &self.dict_split
             && split.has_active_dictionary(batch, preserve_dictionaries)
             && let Some(res) = split.try_eval(
                 self,
@@ -922,7 +954,8 @@ impl LaneProjection {
 
         // Single-tile zero-copy handoff for a single Vector output (`Utf8`/`Binary`/`Variant`)
         // avoids copying large single-tile host results into a second builder.
-        if num_rows <= TILE_LANES
+        if external.is_none()
+            && num_rows <= TILE_LANES
             && partial_mask.is_none()
             && self.lane_outputs.len() == 1
             && LaneLowerer::lane_type_of(&self.lane_outputs[0].data_type).is_none()
@@ -932,7 +965,7 @@ impl LaneProjection {
             return self.assemble_vectors(num_rows, batch, None, None, vec![vec]);
         }
 
-        let mats = self.eval_tiles_mats(batch, active, true)?;
+        let mats = self.eval_tiles_mats_with_external(batch, active, true, external)?;
         self.assemble_with_mask(num_rows, batch, None, inactive_bm, mats)
     }
 
@@ -954,6 +987,7 @@ impl LaneProjection {
             let mut host_env = TileHostEnv {
                 batch,
                 vecs: &mut vecs,
+                external: None,
             };
             // SAFETY: `view` borrows live 1-tile spans for `0..num_rows`.
             let out = unsafe {
@@ -1058,6 +1092,16 @@ impl LaneProjection {
         active: Option<&SelectivityVector>,
         transfer_to_scope: bool,
     ) -> exn::Result<Vec<LaneMaterializer>, ExecError> {
+        self.eval_tiles_mats_with_external(batch, active, transfer_to_scope, None)
+    }
+
+    fn eval_tiles_mats_with_external(
+        &self,
+        batch: &RowVector,
+        active: Option<&SelectivityVector>,
+        transfer_to_scope: bool,
+        external: Option<crate::expr_compile::external::Slots<'_>>,
+    ) -> exn::Result<Vec<LaneMaterializer>, ExecError> {
         let program = &self.program;
         let lane_outputs = &self.lane_outputs;
         let num_rows = batch.num_rows;
@@ -1111,7 +1155,11 @@ impl LaneProjection {
                     } else {
                         0
                     };
-                    let mut host_env = vecs.as_mut().map(|v| TileHostEnv { batch, vecs: v });
+                    let mut host_env = vecs.as_mut().map(|v| TileHostEnv {
+                        batch,
+                        vecs: v,
+                        external,
+                    });
                     // SAFETY: `view` borrows live column and selection slices for `0..active_n`.
                     let out = unsafe {
                         eval_tile_masked_with_host(
@@ -1185,7 +1233,11 @@ impl LaneProjection {
                         } else {
                             0
                         };
-                        let mut host_env = vecs.as_mut().map(|v| TileHostEnv { batch, vecs: v });
+                        let mut host_env = vecs.as_mut().map(|v| TileHostEnv {
+                            batch,
+                            vecs: v,
+                            external,
+                        });
                         // SAFETY: `view` borrows live dense column slices for `0..num_rows`.
                         let out = unsafe {
                             eval_tile_masked_with_host(
@@ -1317,7 +1369,11 @@ impl LaneProjection {
                 } else {
                     0
                 };
-                let mut host_env = vecs.as_mut().map(|v| TileHostEnv { batch, vecs: v });
+                let mut host_env = vecs.as_mut().map(|v| TileHostEnv {
+                    batch,
+                    vecs: v,
+                    external: None,
+                });
                 // SAFETY: `view` borrows live spans and `rows` is valid for `0..out_len`.
                 let out = unsafe {
                     eval_tile_masked_with_host(

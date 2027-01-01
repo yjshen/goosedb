@@ -113,7 +113,7 @@ pub struct ExtendedAgg {
 
 impl ExtendedAgg {
     pub fn new(spec: &AggSpec) -> Self {
-        let state = match spec.func {
+        let state = match spec.func.builtin().expect("builtin accumulator") {
             f if f.uses_moments() => State::Moments(Moments::new(f)),
             AggFunc::AnyValue | AggFunc::BoolAnd | AggFunc::BoolOr => State::Value(None),
             AggFunc::ArgMin | AggFunc::ArgMax => State::Ordered(None),
@@ -176,7 +176,7 @@ impl ExtendedAgg {
             _ => unreachable!("aggregate uses a dedicated accumulator"),
         };
         Self {
-            func: spec.func,
+            func: spec.func.builtin().expect("builtin accumulator"),
             state,
             overflow: false,
         }

@@ -139,11 +139,11 @@ fn bounded_integer_domain_radix_gate_guards_and_spills() {
     }
 
     let agg_exprs = vec![Expr::Aggregate {
-        func: goose_ir::AggFunc::Sum,
+        func: goose_ir::AggregateFunctionRef::Builtin(goose_ir::AggFunc::Sum),
         args: vec![v_col],
         distinct: false,
         filter: None,
-        order_by: vec![],
+        order_by: Box::default(),
         data_type: DataType::Int64,
         ignore_nulls: false,
         limit: None,
@@ -283,6 +283,7 @@ fn bounded_integer_domain_radix_gate_guards_and_spills() {
         table: build_table,
         probe_keys: vec![k_col.clone()].into(),
         residual_filter: None,
+        external_residual: None,
         probe_schema: schema.as_ref().clone(),
         output_schema: Arc::clone(&join_out),
         output_projection: Some((vec![0, 1], vec![0])),
@@ -484,12 +485,12 @@ fn streaming_distinct_matches_serial_with_nulls_global_empty_having_and_spill() 
     catalog.insert("t".to_string(), table);
     catalog.insert("empty_t".to_string(), empty_table);
 
-    let distinct = |func, filtered: bool| Expr::Aggregate {
-        func,
+    let distinct = |func: AggFunc, filtered: bool| Expr::Aggregate {
+        func: func.into(),
         args: vec![col_ref(schema.field(1))],
         distinct: true,
         filter: filtered.then(|| Box::new(col_ref(schema.field(2)))),
-        order_by: vec![],
+        order_by: Box::default(),
         data_type: DataType::Int64,
         ignore_nulls: false,
         limit: None,
@@ -707,11 +708,11 @@ fn raw_spill_rebinds_compiled_group_exprs_when_column_names_collide() {
     );
 
     let median_expr = Expr::Aggregate {
-        func: AggFunc::Median,
+        func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Median),
         args: vec![col("value_1")],
         distinct: false,
         filter: None,
-        order_by: vec![],
+        order_by: Box::default(),
         data_type: DataType::Float64,
         ignore_nulls: false,
         limit: None,

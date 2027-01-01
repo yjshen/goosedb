@@ -173,9 +173,9 @@ fn flat_distinct_sums_accumulate_dedup_and_merge_across_numeric_types() {
     ]);
     let spec_i = AggSpec::from_expr(
         &Expr::Aggregate {
-            func: AggFunc::Sum,
+            func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum),
             args: vec![col_ref(schema.field(0))],
-            order_by: vec![],
+            order_by: Box::default(),
             distinct: true,
             filter: None,
             data_type: DataType::Int64,
@@ -203,9 +203,9 @@ fn flat_distinct_sums_accumulate_dedup_and_merge_across_numeric_types() {
 
     let spec_d = AggSpec::from_expr(
         &Expr::Aggregate {
-            func: AggFunc::Sum,
+            func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum),
             args: vec![col_ref(schema.field(2))],
-            order_by: vec![],
+            order_by: Box::default(),
             distinct: true,
             filter: None,
             data_type: DataType::Decimal(38, 2),

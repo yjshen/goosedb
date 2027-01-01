@@ -110,7 +110,12 @@ impl FusedFilterProjectOp {
         steps: Vec<FusedStep>,
         host: Option<Arc<goose_ir::GlobalContext>>,
     ) -> Result<Box<Self>, Vec<FusedStep>> {
-        if steps.len() < 2 {
+        if steps.len() < 2
+            || steps.iter().any(|step| match step {
+                FusedStep::Filter { op, .. } => op.predicate.contains_external(),
+                FusedStep::Project { op, .. } => op.exprs.iter().any(goose_ir::Expr::contains_external),
+            })
+        {
             return Err(steps);
         }
 
@@ -396,6 +401,7 @@ impl FusedFilterProjectOp {
                 let mut host_env = vecs.as_mut().map(|v| TileHostEnv {
                     batch: &batch,
                     vecs: v,
+                    external: None,
                 });
                 // SAFETY: The view borrows the input and its selection for this loop.
                 // The tile stays within either the selected indices or the dense row range.

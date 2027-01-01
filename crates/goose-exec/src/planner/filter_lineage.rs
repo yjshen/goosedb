@@ -776,7 +776,7 @@ fn grouped_layout(
         {
             return None;
         }
-        match func {
+        match func.builtin()? {
             goose_ir::AggFunc::Count
             | goose_ir::AggFunc::Avg
             | goose_ir::AggFunc::Min

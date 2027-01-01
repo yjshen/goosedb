@@ -146,6 +146,7 @@ fn collect_node_cols(
                 return false;
             }
         }
+        Op::ExternalScalar(..) => return false,
         Op::Literal(_)
         | Op::Unary(_)
         | Op::Binary(_)

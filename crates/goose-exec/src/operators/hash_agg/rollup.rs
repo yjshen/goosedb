@@ -35,7 +35,6 @@ pub(crate) mod exec {
     use crate::error::ExecError;
     use crate::memory_pool::MemoryPool;
     use crate::memory_pool::MemoryReservation;
-    use crate::operators::hash_agg::AggSlot;
     use crate::operators::hash_agg::Arc;
     use crate::operators::hash_agg::DataType;
     use crate::operators::hash_agg::Expr;
@@ -450,6 +449,7 @@ pub(crate) mod exec {
                 metrics.clone(),
             )?
             .with_memory_pool(pool)
+            .restore_aggregates(config, None)?
             .with_fast_paths(&config.fast_paths);
             let specs = agg.agg_specs.clone();
             let indices = keys
@@ -493,10 +493,7 @@ pub(crate) mod exec {
                         .map(|v| Vector::new_constant(v, 1))
                         .collect::<Vec<_>>();
                     for spec in specs.iter() {
-                        cols.push(Vector::new_constant(
-                            AggSlot::new(spec).finalize(&spec.output_type)?,
-                            1,
-                        ));
+                        cols.push(Vector::new_constant(spec.empty_value(pool)?, 1));
                     }
                     output.push(
                         RowVector::new_with_rows(Arc::new(schema.clone()), cols, 1)

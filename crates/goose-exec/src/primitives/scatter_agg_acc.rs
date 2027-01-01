@@ -47,37 +47,46 @@ impl PrimitiveAccSpec {
         // A filtered COUNT(*) consumes a nullable predicate register.
         if spec.filter_expr.is_some()
             && (spec.input_type != DataType::Int64
-                || !matches!(spec.func, AggFunc::Sum | AggFunc::Count))
+                || !matches!(
+                    spec.func,
+                    goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum | AggFunc::Count)
+                ))
         {
             return None;
         }
         match spec.func {
-            AggFunc::Count => Some(Self::Count),
-            AggFunc::Sum => match (&spec.input_type, &spec.output_type) {
-                (DataType::Decimal(..), DataType::Decimal(..)) => {
-                    Some(Self::Sum(LaneType::Wide128))
+            goose_ir::AggregateFunctionRef::Builtin(AggFunc::Count) => Some(Self::Count),
+            goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum) => {
+                match (&spec.input_type, &spec.output_type) {
+                    (DataType::Decimal(..), DataType::Decimal(..)) => {
+                        Some(Self::Sum(LaneType::Wide128))
+                    }
+                    (ty, DataType::Int32 | DataType::Int64) if ty.is_signed_integer() => {
+                        Some(Self::Sum(LaneType::I64))
+                    }
+                    (ty, DataType::UInt64) if ty.is_unsigned_integer() => {
+                        Some(Self::Sum(LaneType::U64))
+                    }
+                    (DataType::Float32 | DataType::Float64, DataType::Float64) => {
+                        Some(Self::Sum(LaneType::F64))
+                    }
+                    _ => None,
                 }
-                (ty, DataType::Int32 | DataType::Int64) if ty.is_signed_integer() => {
-                    Some(Self::Sum(LaneType::I64))
-                }
-                (ty, DataType::UInt64) if ty.is_unsigned_integer() => {
-                    Some(Self::Sum(LaneType::U64))
-                }
-                (DataType::Float32 | DataType::Float64, DataType::Float64) => {
-                    Some(Self::Sum(LaneType::F64))
-                }
-                _ => None,
-            },
-            AggFunc::Avg if spec.has_int_avg_state() => Some(Self::AvgI64),
-            AggFunc::Avg => match &spec.input_type {
+            }
+            goose_ir::AggregateFunctionRef::Builtin(AggFunc::Avg) if spec.has_int_avg_state() => {
+                Some(Self::AvgI64)
+            }
+            goose_ir::AggregateFunctionRef::Builtin(AggFunc::Avg) => match &spec.input_type {
                 DataType::Decimal(..) => Some(Self::AvgDecimal),
                 DataType::Float32 | DataType::Float64 | DataType::UInt64 => Some(Self::AvgF64),
                 _ => None,
             },
-            AggFunc::Min | AggFunc::Max => match LaneLowerer::lane_type_of(&spec.output_type)? {
-                LaneType::Bool => None,
-                ty => Some(Self::Extremum(ty)),
-            },
+            goose_ir::AggregateFunctionRef::Builtin(AggFunc::Min | AggFunc::Max) => {
+                match LaneLowerer::lane_type_of(&spec.output_type)? {
+                    LaneType::Bool => None,
+                    ty => Some(Self::Extremum(ty)),
+                }
+            }
             _ => None,
         }
     }

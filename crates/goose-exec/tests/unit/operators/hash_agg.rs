@@ -62,9 +62,9 @@ use crate::unit::operators::scalar_batch;
 
 fn arg(func: AggFunc, payload: Expr, order: Expr, data_type: DataType) -> Expr {
     Expr::Aggregate {
-        func,
+        func: func.into(),
         args: vec![payload, order],
-        order_by: vec![],
+        order_by: Box::default(),
         distinct: false,
         filter: None,
         data_type,
@@ -81,9 +81,9 @@ fn filtered_arg(
     filter: &str,
 ) -> Expr {
     Expr::Aggregate {
-        func,
+        func: func.into(),
         args: vec![payload, order],
-        order_by: vec![],
+        order_by: Box::default(),
         distinct: false,
         filter: Some(Box::new(col(filter))),
         data_type,
@@ -1372,7 +1372,8 @@ fn global_constant_keys_stop_at_the_first_candidate() {
         let args = agg_filtered::arguments(&specs, &batch).unwrap();
         for pass in 0..2 {
             arg_stats::take();
-            agg_filtered::update_with(&mut accs, payloads.len(), None, &[], &args, rank_args);
+            agg_filtered::update_with(&mut accs, payloads.len(), None, &[], &args, rank_args)
+                .unwrap();
             let stats = arg_stats::take();
             // Each accumulator examines exactly one candidate per batch, and
             // only the first batch replaces the empty states.

@@ -253,6 +253,11 @@ impl TypedAccCol {
     ) -> exn::Result<Vec<Vector>, ExecError> {
         let end = start + len;
         match self {
+            Self::External(col) => Ok(col
+                .emit(spec.external_call(), mode == HashAggMode::Partial)?
+                .into_iter()
+                .map(|v| v.slice(start, len))
+                .collect()),
             Self::Count(counts) => Ok(vec![emit_count_col(
                 &counts[start..end],
                 mode == HashAggMode::Partial,

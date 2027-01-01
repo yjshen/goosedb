@@ -120,7 +120,7 @@ fn build_side_pre_agg(
         let nullable = !matches!(
             agg,
             Expr::Aggregate {
-                func: AggFunc::Count,
+                func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Count),
                 ..
             }
         );
@@ -388,7 +388,7 @@ pub(crate) fn try_dual_side_split(
 
     for agg in args {
         let Expr::Aggregate {
-            func,
+            func: goose_ir::AggregateFunctionRef::Builtin(func),
             args: inputs,
             data_type,
             distinct: false,

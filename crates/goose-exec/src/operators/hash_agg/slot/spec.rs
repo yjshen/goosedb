@@ -27,7 +27,10 @@ use crate::error::ExecError;
 
 #[derive(Debug, Clone)]
 pub struct AggSpec {
-    pub func: AggFunc,
+    pub func: goose_ir::AggregateFunctionRef,
+    pub external_args: Vec<Expr>,
+    #[doc(hidden)]
+    pub runtime: Option<Arc<super::external::Runtime>>,
     pub arg_expr: Option<Expr>,
     pub extra_arg: Option<Expr>,
     pub extra_type: DataType,
@@ -57,6 +60,40 @@ pub(crate) struct AggCapabilities {
 }
 
 impl AggSpec {
+    /// Empty grouping sets must evaluate the same identity as an empty global aggregate.
+    pub(crate) fn empty_value(
+        &self,
+        pool: Option<&Arc<crate::memory_pool::MemoryPool>>,
+    ) -> exn::Result<ScalarValue, ExecError> {
+        if let Some(runtime) = &self.runtime {
+            let mut charge =
+                crate::memory_pool::MemoryReservation::new(pool.cloned(), "HashAggIdentity");
+            charge.try_grow(self.external_group_bytes())?;
+            let mut col = super::external::ExternalAccCol::new(runtime.clone());
+            col.push();
+            return Ok(col.emit(self.external_call(), false)?[0].get_scalar(0));
+        }
+        super::AggSlot::new(self).finalize(&self.output_type)
+    }
+
+    pub(crate) fn is_external(&self) -> bool {
+        matches!(self.func, goose_ir::AggregateFunctionRef::External(_))
+    }
+
+    pub(crate) fn external_group_bytes(&self) -> usize {
+        match &self.func {
+            goose_ir::AggregateFunctionRef::External(call) => super::external::group_bytes(call),
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn external_call(&self) -> &goose_ir::ExternalAggregateRef {
+        let goose_ir::AggregateFunctionRef::External(call) = &self.func else {
+            unreachable!("external accumulator")
+        };
+        call
+    }
+
     pub(crate) fn capabilities(&self) -> AggCapabilities {
         let core = !self.func.is_extended();
         let holistic = self.func.is_holistic();
@@ -75,42 +112,48 @@ impl AggSpec {
             streaming_partial_flush: spillable_partial_state && !holistic,
             partial_accumulates_multiple_values: matches!(
                 self.func,
-                AggFunc::StringAgg
-                    | AggFunc::ArrayAgg
-                    | AggFunc::JsonObjectAgg
-                    | AggFunc::ApproxCountDistinct
-                    | AggFunc::ApproxPercentile
-                    | AggFunc::ApproxQuantile
-                    | AggFunc::ApproxQuantiles
-                    | AggFunc::Mode
-                    | AggFunc::PercentileDisc
+                goose_ir::AggregateFunctionRef::Builtin(
+                    AggFunc::StringAgg
+                        | AggFunc::ArrayAgg
+                        | AggFunc::JsonObjectAgg
+                        | AggFunc::ApproxCountDistinct
+                        | AggFunc::ApproxPercentile
+                        | AggFunc::ApproxQuantile
+                        | AggFunc::ApproxQuantiles
+                        | AggFunc::Mode
+                        | AggFunc::PercentileDisc
+                )
             ),
             order_insensitive_ordinal: matches!(
                 self.func,
-                AggFunc::Count
-                    | AggFunc::Min
-                    | AggFunc::Max
-                    | AggFunc::Sum
-                    | AggFunc::Avg
-                    | AggFunc::BoolAnd
-                    | AggFunc::BoolOr
-                    | AggFunc::ApproxCountDistinct
-                    | AggFunc::ApproxPercentile
-                    | AggFunc::ApproxQuantile
-                    | AggFunc::ApproxQuantiles
-                    | AggFunc::BitAndAgg
-                    | AggFunc::BitOrAgg
-                    | AggFunc::BitXorAgg
-                    | AggFunc::Median
-                    | AggFunc::PercentileCont
+                goose_ir::AggregateFunctionRef::Builtin(
+                    AggFunc::Count
+                        | AggFunc::Min
+                        | AggFunc::Max
+                        | AggFunc::Sum
+                        | AggFunc::Avg
+                        | AggFunc::BoolAnd
+                        | AggFunc::BoolOr
+                        | AggFunc::ApproxCountDistinct
+                        | AggFunc::ApproxPercentile
+                        | AggFunc::ApproxQuantile
+                        | AggFunc::ApproxQuantiles
+                        | AggFunc::BitAndAgg
+                        | AggFunc::BitOrAgg
+                        | AggFunc::BitXorAgg
+                        | AggFunc::Median
+                        | AggFunc::PercentileCont
+                )
             ),
             config_extra_arg: holistic
                 || matches!(
                     self.func,
-                    AggFunc::ApproxCountDistinct
-                        | AggFunc::ApproxPercentile
-                        | AggFunc::ApproxQuantile
-                        | AggFunc::ApproxQuantiles
+                    goose_ir::AggregateFunctionRef::Builtin(
+                        AggFunc::ApproxCountDistinct
+                            | AggFunc::ApproxPercentile
+                            | AggFunc::ApproxQuantile
+                            | AggFunc::ApproxQuantiles
+                    )
                 ),
         }
     }
@@ -132,14 +175,18 @@ impl AggSpec {
     pub(crate) fn after_dedup(&self) -> Self {
         Self {
             distinct: false,
-            wide_decimal_sum: Self::needs_wide_sum(self.func, &self.input_type),
+            wide_decimal_sum: self.wide_decimal_sum
+                || self
+                    .func
+                    .builtin()
+                    .is_some_and(|f| Self::needs_wide_sum(f, &self.input_type)),
             ..self.clone()
         }
     }
 
     /// Sort keys that determine this aggregate's result. Other aggregates ignore ORDER BY.
     pub(crate) fn ordering(&self) -> &[goose_ir::SortExpr] {
-        if self.func.accepts_order_by() {
+        if self.func.builtin().is_some_and(AggFunc::accepts_order_by) {
             &self.order_by
         } else {
             &[]
@@ -159,10 +206,34 @@ impl AggSpec {
                 "Expected Aggregate expr, got {expr}"
             )));
         };
-        if !func.valid_ordered_set(args, order_by) {
+        if func
+            .builtin()
+            .is_some_and(|f| !f.valid_ordered_set(args, order_by))
+        {
             exn::bail!(ExecError::invalid_sql(format!(
                 "{func} requires a single WITHIN GROUP order key"
             )));
+        }
+        if let goose_ir::AggregateFunctionRef::External(call) = func {
+            if !call.valid() || !call.accepts(args) || call.return_type != expr.get_type() {
+                exn::bail!(ExecError::internal("Invalid aggregate descriptor"));
+            }
+            if !order_by.is_empty()
+                || matches!(
+                    expr,
+                    Expr::Aggregate { distinct: true, .. }
+                        | Expr::Aggregate {
+                            ignore_nulls: true,
+                            ..
+                        }
+                        | Expr::Aggregate { limit: Some(_), .. }
+                )
+            {
+                exn::bail!(ExecError::new(
+                    goose_ir::ErrorCode::NotSupported,
+                    "Unsupported external aggregate modifiers"
+                ));
+            }
         }
         Ok((expr, name))
     }
@@ -181,6 +252,18 @@ impl AggSpec {
         } = inner
         else {
             unreachable!()
+        };
+        let goose_ir::AggregateFunctionRef::Builtin(func) = func else {
+            for arg in args {
+                arg.data_type(input_schema).map_err(ExecError::from)?;
+            }
+            return Ok(Self::external(
+                func,
+                args,
+                filter.as_deref(),
+                inner.get_type(),
+                name,
+            ));
         };
         let arg_expr = args.first().cloned();
         let input_type = match &arg_expr {
@@ -204,8 +287,7 @@ impl AggSpec {
             Self::validate_quantiles(extra_arg.as_ref())?;
         }
         let limit = match limit {
-            Some(0) => exn::bail!(ExecError::invalid_sql("ARRAY_AGG LIMIT must be positive")),
-            Some(n) => Some(usize::try_from(*n).unwrap_or(usize::MAX)),
+            Some(n) => Some(usize::try_from(n.get()).unwrap_or(usize::MAX)),
             None => None,
         };
         let extra_type = extra_arg
@@ -225,7 +307,9 @@ impl AggSpec {
             )));
         }
         Ok(Self {
-            func: *func,
+            func: (*func).into(),
+            external_args: Vec::new(),
+            runtime: None,
             arg_expr,
             extra_arg,
             extra_type,
@@ -239,6 +323,32 @@ impl AggSpec {
             output_type,
             name,
         })
+    }
+
+    fn external(
+        func: &goose_ir::AggregateFunctionRef,
+        args: &[Expr],
+        filter: Option<&Expr>,
+        output_type: DataType,
+        name: String,
+    ) -> Self {
+        Self {
+            func: func.clone(),
+            external_args: args.to_vec(),
+            runtime: None,
+            arg_expr: None,
+            extra_arg: None,
+            extra_type: DataType::Null,
+            filter_expr: filter.cloned(),
+            order_by: Arc::default(),
+            distinct: false,
+            ignore_nulls: false,
+            limit: None,
+            wide_decimal_sum: false,
+            input_type: DataType::Null,
+            output_type,
+            name,
+        }
     }
 
     pub fn from_final_expr(
@@ -261,6 +371,21 @@ impl AggSpec {
             unreachable!()
         };
         let col_dt = |off: usize| input_schema.fields.get(col + off).map(|f| &f.data_type);
+        let goose_ir::AggregateFunctionRef::Builtin(func) = func else {
+            let spec = Self::external(func, &[], None, output_type, name);
+            if spec.output_type != inner.get_type()
+                || spec.partial_fields(0).iter().enumerate().any(|(i, field)| {
+                    input_schema.fields.get(col + i).is_none_or(|actual| {
+                        actual.data_type != field.data_type || actual.nullable != field.nullable
+                    })
+                })
+            {
+                exn::bail!(ExecError::internal(
+                    "Invalid external aggregate partial schema"
+                ));
+            }
+            return Ok(spec);
+        };
         let in_dt = col_dt(0).cloned().unwrap_or_else(|| output_type.clone());
         let wide_decimal_sum = *func == AggFunc::Sum
             && matches!(output_type, DataType::Decimal(..))
@@ -296,12 +421,13 @@ impl AggSpec {
             _ => None,
         };
         let limit = match limit {
-            Some(0) => exn::bail!(ExecError::invalid_sql("ARRAY_AGG LIMIT must be positive")),
-            Some(n) => Some(usize::try_from(*n).unwrap_or(usize::MAX)),
+            Some(n) => Some(usize::try_from(n.get()).unwrap_or(usize::MAX)),
             None => None,
         };
         let spec = Self {
-            func: *func,
+            func: (*func).into(),
+            external_args: Vec::new(),
+            runtime: None,
             arg_expr: args.first().cloned(),
             extra_arg,
             extra_type,
@@ -417,20 +543,24 @@ impl AggSpec {
 
     pub(crate) fn quantiles(&self) -> Option<Vec<f64>> {
         match self.func {
-            AggFunc::ApproxPercentile => self.quantile().map(|q| vec![q]),
-            AggFunc::ApproxQuantiles => match &self.extra_arg {
-                Some(Expr::Literal(ScalarValue::Variant(v))) => {
-                    let goose_ir::VariantRef::Array(items) = v.as_ref() else {
-                        return None;
-                    };
-                    let mut out = Vec::with_capacity(items.len());
-                    for elem in items.iter() {
-                        out.push(goose_function::check::variant_quantile_probability(elem)?);
+            goose_ir::AggregateFunctionRef::Builtin(AggFunc::ApproxPercentile) => {
+                self.quantile().map(|q| vec![q])
+            }
+            goose_ir::AggregateFunctionRef::Builtin(AggFunc::ApproxQuantiles) => {
+                match &self.extra_arg {
+                    Some(Expr::Literal(ScalarValue::Variant(v))) => {
+                        let goose_ir::VariantRef::Array(items) = v.as_ref() else {
+                            return None;
+                        };
+                        let mut out = Vec::with_capacity(items.len());
+                        for elem in items.iter() {
+                            out.push(goose_function::check::variant_quantile_probability(elem)?);
+                        }
+                        Some(out)
                     }
-                    Some(out)
+                    _ => None,
                 }
-                _ => None,
-            },
+            }
             _ => None,
         }
     }

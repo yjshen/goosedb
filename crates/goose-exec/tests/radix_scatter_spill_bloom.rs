@@ -1175,6 +1175,8 @@ fn subquery_grace_spill_left_mark_left_mark_in_and_single_full_semantics() {
         cancelled: None,
         parent_cancelled: None,
         fast_paths: &FastPathSwitches::default(),
+        external_residual: None,
+        exec_ctx: None,
     };
     let chunk_err = chunked_subquery_join(
         &*b_reader,
@@ -1288,6 +1290,8 @@ fn level2_uniform_repartition_runs_in_memory_hash_join_not_chunked_fallback() {
         cancelled: None,
         parent_cancelled: None,
         fast_paths: &FastPathSwitches::default(),
+        external_residual: None,
+        exec_ctx: None,
     };
 
     reset_level2_in_memory_join_count(&host);

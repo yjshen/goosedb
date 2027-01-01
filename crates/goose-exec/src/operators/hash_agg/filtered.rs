@@ -74,6 +74,10 @@ pub use crate::operators::hash_agg::arg_extrema::update_with;
 pub use crate::operators::hash_agg::arg_extrema::with_order_keys;
 
 pub enum Argument {
+    External {
+        selected: Option<SelectivityVector>,
+        columns: Vec<Vector>,
+    },
     GlobalSum(Option<i128>),
     Ordinary(Option<Vector>),
     Extended {
@@ -230,7 +234,7 @@ impl AggSpec {
         if self.distinct || self.filter_expr.is_some() {
             return None;
         }
-        Self::conditional_arg(self.func, self.arg_expr.as_ref()?)
+        Self::conditional_arg(self.func.builtin()?, self.arg_expr.as_ref()?)
     }
 
     pub(crate) fn conditional_arg(
@@ -749,7 +753,12 @@ impl PreparedArguments {
                         // A bare BIGINT column can keep its source row numbers under FILTER.
                         return !pred_fallible
                             && spec.distinct
-                            && matches!(spec.func, AggFunc::Sum | AggFunc::Count)
+                            && matches!(
+                                spec.func,
+                                goose_ir::AggregateFunctionRef::Builtin(
+                                    AggFunc::Sum | AggFunc::Count
+                                )
+                            )
                             && spec.input_type == DataType::Int64
                             && matches!(expr, Expr::Column { .. });
                     }
@@ -904,6 +913,20 @@ fn arguments_with_programs<'a>(
                 predicate_mask(pred, batch.selection.as_ref(), &mut ctx, filter)
             })
             .transpose()?;
+        if let goose_ir::AggregateFunctionRef::External(_) = &spec.func {
+            let active = selected.as_ref().or(batch.selection.as_ref());
+            let columns = spec
+                .external_args
+                .iter()
+                .map(|arg| {
+                    if active.is_some_and(|m| m.active_count() == 0) {
+                        return Ok(Vector::new_null(arg.get_type(), batch.num_rows));
+                    }
+                    crate::expr_compile::ExprCompiler::eval_expr_with_active(arg, batch, active)
+                })
+                .collect::<exn::Result<Vec<_>, ExecError>>()?;
+            return Ok(Argument::External { selected, columns });
+        }
         // DISTINCT extended aggregates deduplicate the argument tuple, so they need the
         // extra argument and sort keys as well.
         let extended = spec.func.is_extended() && !spec.has_int_centered_stddev_state();
@@ -936,8 +959,12 @@ fn arguments_with_programs<'a>(
                     .as_ref()
                     .map(|expr| value(Some(expr), &spec.extra_type))
                     .transpose()?;
-                let order_keys = if matches!(spec.func, AggFunc::Mode | AggFunc::PercentileDisc)
-                    && spec.order_by.len() == 1
+                let order_keys = if matches!(
+                    spec.func,
+                    goose_ir::AggregateFunctionRef::Builtin(
+                        AggFunc::Mode | AggFunc::PercentileDisc
+                    )
+                ) && spec.order_by.len() == 1
                 {
                     Vec::new()
                 } else {
@@ -1084,7 +1111,9 @@ fn arguments_with_programs<'a>(
             }) = spec.arg_expr.as_ref()
             && matches!(
                 spec.func,
-                AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max | AggFunc::Count
+                goose_ir::AggregateFunctionRef::Builtin(
+                    AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max | AggFunc::Count
+                )
             )
             && let Some(idx) = batch.schema.resolve_column(*id, qualifier.as_deref(), name)
         {

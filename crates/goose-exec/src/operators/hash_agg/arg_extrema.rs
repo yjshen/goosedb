@@ -49,7 +49,10 @@ pub const ARG_PROBE_BUDGET: usize = 8;
 /// Whether [`update_with`] ranks `spec` with typed keys when it may allocate
 /// ranking scratch.
 pub fn ranks(spec: &AggSpec) -> bool {
-    matches!(spec.func, AggFunc::ArgMin | AggFunc::ArgMax) && !spec.distinct
+    matches!(
+        spec.func,
+        goose_ir::AggregateFunctionRef::Builtin(AggFunc::ArgMin | AggFunc::ArgMax)
+    ) && !spec.distinct
 }
 
 /// The bytes [`update_with`] allocates to rank the ARG_MIN / ARG_MAX
@@ -713,7 +716,7 @@ pub fn update(
     rows: &[usize],
     args: &[Argument],
 ) {
-    update_with(accs, n, gids, rows, args, true);
+    update_with(accs, n, gids, rows, args, true).expect("test aggregate update");
 }
 
 /// Updates the accumulators with one batch. ARG_MIN / ARG_MAX rank the batch
@@ -728,7 +731,7 @@ pub fn update_with(
     rows: &[usize],
     args: &[Argument],
     rank_args: bool,
-) {
+) -> exn::Result<(), crate::error::ExecError> {
     let mut matched = Vec::new();
     let mut groups = Vec::new();
     // An empty batch ranks nothing, so it allocates nothing either.
@@ -750,6 +753,28 @@ pub fn update_with(
         let col = &mut accs.cols[i];
         let spec = &accs.specs[i];
         let (selected, value, zero) = match arg {
+            Argument::External { selected, columns } => {
+                let TypedAccCol::External(acc) = col else {
+                    unreachable!()
+                };
+                let global;
+                let groups = match gids {
+                    Some(ids) => ids,
+                    None => {
+                        global = vec![0; n];
+                        &global
+                    }
+                };
+                acc.apply(
+                    spec.external_call(),
+                    columns,
+                    groups,
+                    rows,
+                    selected.as_ref(),
+                    false,
+                )?;
+                continue;
+            }
             Argument::GlobalSum(subtotal) => {
                 debug_assert!(gids.is_none());
                 let TypedAccCol::SumI64 { sums, has_val } = col else {
@@ -781,7 +806,9 @@ pub fn update_with(
                     && slots.len() < n
                     && matches!(
                         spec.func,
-                        AggFunc::AnyValue | AggFunc::BoolAnd | AggFunc::BoolOr
+                        goose_ir::AggregateFunctionRef::Builtin(
+                            AggFunc::AnyValue | AggFunc::BoolAnd | AggFunc::BoolOr
+                        )
                     )
                     && slots
                         .iter()
@@ -793,11 +820,20 @@ pub fn update_with(
                     && order_keys.is_empty()
                     && matches!(
                         spec.func,
-                        AggFunc::AnyValue | AggFunc::BoolAnd | AggFunc::BoolOr
+                        goose_ir::AggregateFunctionRef::Builtin(
+                            AggFunc::AnyValue | AggFunc::BoolAnd | AggFunc::BoolOr
+                        )
                     )
                     && let [AggSlot::Extended(state)] = slots.as_mut_slice()
                 {
-                    update_global_value(state, spec.func, value, selected.as_ref(), n, rows);
+                    update_global_value(
+                        state,
+                        spec.func.builtin().expect("boolean aggregate"),
+                        value,
+                        selected.as_ref(),
+                        n,
+                        rows,
+                    );
                     continue;
                 }
                 if ranks(spec)
@@ -967,6 +1003,7 @@ pub fn update_with(
         }
     }
     update_arg_extrema(&mut accs.cols, arg_inputs, BatchRows { n, gids, rows });
+    Ok(())
 }
 
 /// Combining a whole batch must not hide saturation of an intermediate prefix,

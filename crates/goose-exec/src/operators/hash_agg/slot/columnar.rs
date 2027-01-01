@@ -301,6 +301,17 @@ impl ColumnarAccs {
     }
 
     #[inline]
+    pub(crate) fn needs_bulk_merge(&self) -> bool {
+        self.cols
+            .iter()
+            .any(|c| matches!(c, TypedAccCol::External(_)))
+            || self.has_flat_distinct()
+    }
+
+    pub(crate) fn external_group_bytes(&self) -> usize {
+        self.specs.iter().map(AggSpec::external_group_bytes).sum()
+    }
+
     pub(crate) fn has_flat_distinct(&self) -> bool {
         self.cols
             .iter()
@@ -317,16 +328,25 @@ impl ColumnarAccs {
         for (dst_col, src_col) in self.cols.iter_mut().zip(src.cols.iter()) {
             if !matches!(
                 dst_col,
-                TypedAccCol::Distinct(_) | TypedAccCol::DistinctSum(_)
+                TypedAccCol::Distinct(_) | TypedAccCol::DistinctSum(_) | TypedAccCol::External(_)
             ) {
                 dst_col.merge_entry_from(dst_gid, src_col, src_gid);
             }
         }
     }
 
-    pub(crate) fn merge_flat_distinct_bulk(&mut self, src: &ColumnarAccs, gid_map: &[u32]) {
-        for (dst_col, src_col) in self.cols.iter_mut().zip(src.cols.iter()) {
+    pub(crate) fn merge_bulk(
+        &mut self,
+        src: &ColumnarAccs,
+        gid_map: &[u32],
+    ) -> exn::Result<(), ExecError> {
+        for ((dst_col, src_col), spec) in self.cols.iter_mut().zip(&src.cols).zip(self.specs.iter())
+        {
             match (dst_col, src_col) {
+                (TypedAccCol::External(dst), TypedAccCol::External(src)) => {
+                    let call = spec.external_call();
+                    dst.apply(call, &src.emit(call, true)?, gid_map, &[], None, true)?;
+                }
                 (TypedAccCol::Distinct(a), TypedAccCol::Distinct(b)) => a.merge_bulk(b, gid_map),
                 (TypedAccCol::DistinctSum(a), TypedAccCol::DistinctSum(b)) => {
                     a.merge_bulk(b, gid_map)
@@ -334,15 +354,38 @@ impl ColumnarAccs {
                 _ => {}
             }
         }
+        Ok(())
     }
 
-    pub(crate) fn split_flat_distinct_bulk<K: GroupKeyStore>(
-        &self,
+    pub(crate) fn split_bulk<K: GroupKeyStore>(
+        self,
         parts: &mut [AggHashTable<K>],
         part_map: &[(u32, u32)],
-    ) {
-        for (col_idx, src_col) in self.cols.iter().enumerate() {
+    ) -> exn::Result<(), ExecError> {
+        for (col_idx, src_col) in self.cols.into_iter().enumerate() {
             match src_col {
+                TypedAccCol::External(src) => {
+                    let call = self.specs[col_idx].external_call();
+                    let vectors = src.emit(call, true)?;
+                    // The split consumes its donor. Transfer its already admitted state
+                    // budget to the destinations while the exported vectors stay live.
+                    drop(src);
+                    let mut by_part = vec![(Vec::new(), Vec::new()); parts.len()];
+                    for (row, &(p, gid)) in part_map.iter().enumerate() {
+                        let (rows, ids) = &mut by_part[p as usize];
+                        rows.push(row);
+                        ids.push(gid);
+                    }
+                    for (part, (rows, ids)) in parts.iter_mut().zip(by_part) {
+                        if ids.is_empty() {
+                            continue;
+                        }
+                        let TypedAccCol::External(dst) = &mut part.accs.cols[col_idx] else {
+                            unreachable!()
+                        };
+                        dst.apply(call, &vectors, &ids, &rows, None, true)?;
+                    }
+                }
                 TypedAccCol::Distinct(src) => {
                     let mut targets: Vec<&mut _> = parts
                         .iter_mut()
@@ -366,6 +409,7 @@ impl ColumnarAccs {
                 _ => {}
             }
         }
+        Ok(())
     }
 
     /// Partial state columns are either flat or constant for the input batch.
@@ -406,6 +450,14 @@ impl ColumnarAccs {
                 }
             };
             offset += match col {
+                TypedAccCol::External(col) => {
+                    let width = spec.partial_col_count();
+                    let states = states
+                        .get(..width)
+                        .ok_or_else(|| ExecError::internal("Missing external partial states"))?;
+                    col.apply(spec.external_call(), states, gids, selected, None, true)?;
+                    width
+                }
                 TypedAccCol::Count(counts) => partials.merge_count(counts)?,
                 TypedAccCol::SumI64 { sums, has_val } if spec.has_signed_sum_state() => {
                     partials.merge_signed_sum(sums, has_val)?
@@ -443,7 +495,13 @@ impl ColumnarAccs {
                     width
                 }
                 TypedAccCol::Numeric(col) => col.merge_partials(states, pairs)?,
-                _ if matches!(spec.func, AggFunc::Min | AggFunc::Max | AggFunc::Sum) => {
+                _ if matches!(
+                    spec.func,
+                    goose_ir::AggregateFunctionRef::Builtin(
+                        AggFunc::Min | AggFunc::Max | AggFunc::Sum
+                    )
+                ) =>
+                {
                     let f0 = flat(0)?;
                     match f0 {
                         FlatOrOwned::Borrowed(_) => {

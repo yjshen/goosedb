@@ -108,12 +108,16 @@ pub(super) fn bind(
         .filter(|p| p.applies_to(&exec.agg_specs));
     for (i, spec) in Arc::make_mut(&mut exec.agg_specs).iter_mut().enumerate() {
         let start = inputs.fields.len();
-        let conditional = spec.conditional().map(|_| spec.func);
+        let conditional = spec.conditional().and_then(|_| spec.func.builtin());
         if let Some(expr) = &mut spec.filter_expr {
             inputs.bind(expr, &DataType::Boolean);
         }
         if let Some(expr) = &mut spec.arg_expr {
             inputs.bind(expr, &spec.input_type);
+        }
+        for arg in &mut spec.external_args {
+            let dt = arg.get_type();
+            inputs.bind(arg, &dt);
         }
         if !spec.capabilities().config_extra_arg
             && let Some(expr) = &mut spec.extra_arg
@@ -121,7 +125,10 @@ pub(super) fn bind(
             inputs.bind(expr, &spec.extra_type);
         }
         // Ordered-set aggregates use the argument itself as their single order key.
-        if matches!(spec.func, AggFunc::Mode | AggFunc::PercentileDisc)
+        if matches!(
+            spec.func,
+            goose_ir::AggregateFunctionRef::Builtin(AggFunc::Mode | AggFunc::PercentileDisc)
+        )
             && spec.order_by.len() == 1
             && let Some(arg) = &spec.arg_expr
         {

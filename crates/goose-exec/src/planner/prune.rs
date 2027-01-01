@@ -339,6 +339,7 @@ fn prune_with<'a>(
     prune(input, &required, state);
 }
 
+#[stacksafe::stacksafe]
 fn prune(plan: &mut PhysicalPlan, required: &HashSet<ColumnId>, state: &mut Pruning<'_>) {
     let mut prune_all = |input: &mut PhysicalPlan| {
         prune(input, &all_field_keys(&input.schema_ref()), state);

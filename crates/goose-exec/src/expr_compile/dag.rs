@@ -117,6 +117,7 @@ pub enum Op {
     },
 
     ScalarFn(Scalar),
+    ExternalScalar(usize, goose_ir::NullHandling, bool, bool),
     VariantFieldPath(Vec<String>, bool),
     AdjustedDecimalProduct(Adjustment),
 
@@ -278,6 +279,7 @@ impl DagBlock {
     pub(crate) fn has_volatile(&self) -> bool {
         self.nodes.iter().any(|n| match n.op.as_ref() {
             Op::ScalarFn(entry) => !entry.func.is_deterministic(),
+            Op::ExternalScalar(_, _, _, volatile) => *volatile,
             Op::Guard(_, block) | Op::Try(block) | Op::ShortPrefixIn(_, block) => {
                 block.has_volatile()
             }
@@ -293,6 +295,30 @@ impl DagBlock {
                     || branches
                         .iter()
                         .any(|(w, t)| w.has_volatile() || t.has_volatile())
+            }
+            _ => false,
+        })
+    }
+
+    #[stacksafe::stacksafe]
+    pub(crate) fn has_external(&self) -> bool {
+        self.nodes.iter().any(|n| match n.op.as_ref() {
+            Op::ExternalScalar(..) => true,
+            Op::Guard(_, block) | Op::Try(block) | Op::ShortPrefixIn(_, block) => {
+                block.has_external()
+            }
+            Op::Coalesce(blocks) => blocks.iter().any(|b| b.has_external()),
+            Op::Case {
+                operand,
+                branches,
+                otherwise,
+                ..
+            } => {
+                operand.as_ref().is_some_and(|b| b.has_external())
+                    || otherwise.as_ref().is_some_and(|b| b.has_external())
+                    || branches
+                        .iter()
+                        .any(|(w, t)| w.has_external() || t.has_external())
             }
             _ => false,
         })
@@ -325,20 +351,23 @@ impl DagBlock {
         exprs: &[Expr],
         schema: &Schema,
         options: CompileOptions,
+        bindings: Option<&mut super::external::Bindings<'_>>,
     ) -> exn::Result<Block, ExecError> {
         let mut patterns = TableMap::default();
-        Self::compile_with_patterns(exprs, schema, options, &mut patterns)
+        Self::compile_with_patterns(exprs, schema, options, bindings, &mut patterns)
     }
 
     fn compile_with_patterns(
         exprs: &[Expr],
         schema: &Schema,
         options: CompileOptions,
+        bindings: Option<&mut super::external::Bindings<'_>>,
         patterns: &mut TableMap<Kind, Option<Arc<Op>>>,
     ) -> exn::Result<Block, ExecError> {
         let mut builder = Builder {
             schema,
             options,
+            bindings,
             nodes: Vec::new(),
             ids: TableMap::default(),
             patterns,
@@ -480,7 +509,8 @@ impl DagBlock {
     }
 }
 
-struct Builder<'a, 'b> {
+struct Builder<'a, 'b, 'c> {
+    bindings: Option<&'b mut super::external::Bindings<'c>>,
     schema: &'a Schema,
     options: CompileOptions,
     nodes: Vec<DagNode>,
@@ -545,7 +575,7 @@ pub fn pattern(func: ScalarFunc, args: &[Expr], lower: bool) -> Option<Op> {
     CompiledRegexMatcher::try_new(func, pattern, flags, extra).map(Op::CompiledRegex)
 }
 
-impl Builder<'_, '_> {
+impl Builder<'_, '_, '_> {
     fn slot(&self, expr: &Expr) -> Option<usize> {
         let Expr::Column {
             id,
@@ -568,6 +598,7 @@ impl Builder<'_, '_> {
             std::slice::from_ref(expr),
             self.schema,
             self.options,
+            self.bindings.as_deref_mut(),
             self.patterns,
         )
     }
@@ -645,6 +676,32 @@ impl Builder<'_, '_> {
                 (Kind::Column(slot), vec![], Op::Column(slot))
             }
             Expr::Literal(v) => (Kind::Literal(v.into()), vec![], Op::Literal(v.clone())),
+            Expr::ExternalScalar { udf, args } => {
+                let inputs = self.many(args)?;
+                let Some(bindings) = self.bindings.as_deref_mut() else {
+                    exn::bail!(ExecError::new(
+                        goose_ir::ErrorCode::NotSupported,
+                        "External scalar outside a registered pipeline"
+                    ));
+                };
+                let call = bindings
+                    .registry
+                    .restore(udf, bindings.worker)
+                    .map_err(super::external::exec_error)?;
+                let slot = bindings.calls.len();
+                bindings.calls.push(call);
+                return Ok(self.insert(
+                    e,
+                    inputs,
+                    None,
+                    Op::ExternalScalar(
+                        slot,
+                        udf.null_handling,
+                        udf.nullable,
+                        udf.volatility == goose_ir::Volatility::Volatile,
+                    ),
+                ));
+            }
             Expr::Cast { expr, .. } | Expr::TryCast { expr, .. } => {
                 let try_cast = matches!(e, Expr::TryCast { .. });
                 (
@@ -681,7 +738,9 @@ impl Builder<'_, '_> {
             Expr::BinaryExpr {
                 left, op, right, ..
             } => {
-                if matches!(op, BinaryOp::And | BinaryOp::Or) && !self.expr_is_infallible(right) {
+                if matches!(op, BinaryOp::And | BinaryOp::Or)
+                    && (right.contains_external() || !self.expr_is_infallible(right))
+                {
                     let lhs = self.lower(left)?;
                     let rhs = self.nested(right)?;
                     return Ok(self.insert(e, vec![lhs], None, Op::Guard(binary(*op), rhs)));
@@ -751,7 +810,11 @@ impl Builder<'_, '_> {
                         Op::VariantFieldPath(fields, as_text),
                     ));
                 }
-                if *func == ScalarFunc::Coalesce && args.iter().skip(1).any(|a| !a.is_infallible())
+                if *func == ScalarFunc::Coalesce
+                    && args
+                        .iter()
+                        .skip(1)
+                        .any(|a| a.contains_external() || !a.is_infallible())
                 {
                     let first = self.lower(&args[0])?;
                     let rest = args[1..]
@@ -840,12 +903,18 @@ impl Builder<'_, '_> {
                     }
                 }
                 let inputs = self.many(args)?;
-                if !func.is_deterministic() {
+                if !e.intrinsic_properties().can_cse() {
                     return Ok(self.insert(e, inputs, None, Op::ScalarFn(entry)));
                 }
                 (Kind::ScalarFn(*func), inputs, Op::ScalarFn(entry))
             }
             Expr::Try(inner) => {
+                if inner.contains_external() && !inner.is_deterministic_scalar() {
+                    exn::bail!(ExecError::new(
+                        goose_ir::ErrorCode::NotSupported,
+                        "Cannot replay volatile external scalar under TRY"
+                    ));
+                }
                 let block = self.nested(inner)?;
                 return Ok(self.insert(e, vec![], None, Op::Try(block)));
             }
@@ -932,6 +1001,7 @@ impl Builder<'_, '_> {
         let mut builder = Builder {
             schema: self.schema,
             options: self.options,
+            bindings: self.bindings.as_deref_mut(),
             nodes: Vec::new(),
             ids: TableMap::default(),
             patterns: self.patterns,

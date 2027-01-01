@@ -138,7 +138,7 @@ fn sealed_buffers_survive_colliding_merges_split_and_emit() {
         original.identity_key()
     );
     assert_eq!(base.find_or_insert_view(long, &input, 7), 2);
-    let mut part = base.split_into_partitions(4).remove(0);
+    let mut part = base.split_into_partitions(4).unwrap().remove(0);
     assert_eq!(part.num_groups, 3);
     let buffers = part.keys.arena.finish();
     assert_eq!(buffers[0].as_ptr(), original.as_ptr());
@@ -203,7 +203,7 @@ fn packed_merge_preserves_collision_checks_at_both_word_widths() {
             &mut goose_exec::memory_pool::MemoryReservation::new(None, "test"),
         )
         .unwrap();
-        let mut parts = t.split_into_partitions(4);
+        let mut parts = t.split_into_partitions(4).unwrap();
         parts[0]
             .merge_from(
                 &mut make(&[5, 6]),
@@ -269,9 +269,9 @@ fn dense_and_sparse_splits_agree_on_bucket_ids_and_preserve_packed_keys() {
             table.probe_batch(Some(&packed), &readers, &hashes, &[], &mut gids);
             assert_eq!(gids, [0, 1, 2, 3]);
             let parts = if sparse {
-                table.split_into_partitions_nonempty(fanout)
+                table.split_into_partitions_nonempty(fanout).unwrap()
             } else {
-                let all = table.split_into_partitions(fanout);
+                let all = table.split_into_partitions(fanout).unwrap();
                 assert_eq!(all.len(), fanout);
                 all.into_iter()
                     .enumerate()
@@ -1264,12 +1264,12 @@ fn centered_integer_stddev_preserves_nulls_and_small_spreads_in_radix() {
         Field::new("dev", DataType::Float64, true),
     ]));
     let expr = Expr::Aggregate {
-        func: AggFunc::StddevSampCentered,
+        func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::StddevSampCentered),
         args: vec![col("v")],
         data_type: DataType::Float64,
         distinct: false,
         filter: None,
-        order_by: vec![],
+        order_by: Box::default(),
         ignore_nulls: false,
         limit: None,
     };
@@ -1448,7 +1448,7 @@ fn probe_slot_growth_stays_charged_between_ingest_and_state_measurement() {
         let mut state = agg.new_driver_state();
         let mut retained = MemoryReservation::new(Some(pool.clone()), "driver A");
         agg.ingest_batch(&mut state, &batch.slice(0, 1)).unwrap();
-        state.promote_if_needed(partitions, 0);
+        state.promote_if_needed(partitions, 0).unwrap();
         agg.ingest_batch(&mut state, &batch).unwrap();
         let (private, slabs) = state.memory_breakdown();
         retained.resize_state(private, slabs).unwrap();
@@ -1646,7 +1646,7 @@ fn partitioned_final_retry_does_not_merge_a_sparse_batch_twice() {
         unreachable!()
     };
     let mut state = DriverAggState::I64(AdaptiveState::Partitioned {
-        partitions: table.split_into_partitions(2),
+        partitions: table.split_into_partitions(2).unwrap(),
         hash_buf: vec![],
         part_rows: vec![vec![], vec![]],
         part_gids: vec![vec![], vec![]],
@@ -1775,7 +1775,7 @@ fn non_radix_finalize_spills_denied_string_merges_before_emitting_groups() {
             )
             .unwrap();
             if partitions > 1 {
-                state.promote_if_needed(partitions, 0);
+                state.promote_if_needed(partitions, 0).unwrap();
             }
             let (private, slabs) = state.memory_breakdown();
             charge.resize_state(private, slabs).unwrap();
@@ -1939,7 +1939,7 @@ fn index_budget_exact_miss_probe_matches_static_packed_hashes() {
         let mut driver = MemoryReservation::new(Some(pool.clone()), "driver");
         let mut state = agg.new_driver_state();
         if promote {
-            state.promote_if_needed(4, 0);
+            state.promote_if_needed(4, 0).unwrap();
         }
         agg.ingest_driver_batch(&mut state, &batch, Some(&mut driver))
             .unwrap();
@@ -2460,7 +2460,7 @@ fn adaptive_partitioned_fanout_stays_compact_on_small_wide_input() {
     let mut forced_states = Vec::with_capacity(4);
     for _ in 0..4 {
         let mut st = agg.new_driver_state();
-        st.force_promote(64);
+        st.force_promote(64).unwrap();
         st.mark_radix_decided();
         for _ in 0..3 {
             agg.ingest_batch(&mut st, &batch0).unwrap();
@@ -2537,13 +2537,13 @@ fn adaptive_partitioned_fanout_merges_mixed_levels_with_nulls_across_all_key_sto
         let mut s3 = agg.new_driver_state();
         agg.ingest_batch(&mut s0, &batch).unwrap();
         agg.ingest_batch(&mut s1, &batch).unwrap();
-        s1.force_promote(8);
+        s1.force_promote(8).unwrap();
         agg.ingest_batch(&mut s2, &batch).unwrap();
-        s2.force_promote(8);
-        s2.repartition_to(16);
+        s2.force_promote(8).unwrap();
+        s2.repartition_to(16).unwrap();
         agg.ingest_batch(&mut s3, &batch).unwrap();
-        s3.force_promote(8);
-        s3.repartition_to(64);
+        s3.force_promote(8).unwrap();
+        s3.repartition_to(64).unwrap();
 
         let out = agg.finalize_parallel(vec![s0, s1, s2, s3], 4, 128).unwrap();
         // Four drivers repeat the same values. The sum sees each copy, while
@@ -2602,13 +2602,13 @@ fn adaptive_partitioned_fanout_merges_mixed_levels_with_nulls_across_all_key_sto
         let mut s3 = agg.new_driver_state();
         agg.ingest_batch(&mut s0, &batch).unwrap();
         agg.ingest_batch(&mut s1, &batch).unwrap();
-        s1.force_promote(8);
+        s1.force_promote(8).unwrap();
         agg.ingest_batch(&mut s2, &batch).unwrap();
-        s2.force_promote(8);
-        s2.repartition_to(16);
+        s2.force_promote(8).unwrap();
+        s2.repartition_to(16).unwrap();
         agg.ingest_batch(&mut s3, &batch).unwrap();
-        s3.force_promote(8);
-        s3.repartition_to(64);
+        s3.force_promote(8).unwrap();
+        s3.repartition_to(64).unwrap();
 
         let out = agg.finalize_parallel(vec![s0, s1, s2, s3], 4, 128).unwrap();
         let groups: usize = out.iter().map(|b| b.num_rows).sum();
@@ -2674,13 +2674,13 @@ fn adaptive_partitioned_fanout_merges_mixed_levels_with_nulls_across_all_key_sto
         let mut s3 = agg.new_driver_state();
         agg.ingest_batch(&mut s0, &batch).unwrap();
         agg.ingest_batch(&mut s1, &batch).unwrap();
-        s1.force_promote(8);
+        s1.force_promote(8).unwrap();
         agg.ingest_batch(&mut s2, &batch).unwrap();
-        s2.force_promote(8);
-        s2.repartition_to(16);
+        s2.force_promote(8).unwrap();
+        s2.repartition_to(16).unwrap();
         agg.ingest_batch(&mut s3, &batch).unwrap();
-        s3.force_promote(8);
-        s3.repartition_to(64);
+        s3.force_promote(8).unwrap();
+        s3.repartition_to(64).unwrap();
 
         let out = agg.finalize_parallel(vec![s0, s1, s2, s3], 4, 128).unwrap();
         let groups: usize = out.iter().map(|b| b.num_rows).sum();
@@ -2759,12 +2759,12 @@ fn adaptive_partitioned_fanout_keeps_full_partitions_for_distinct_agg() {
         Field::new("cd", DataType::Int64, false),
     ]));
     let count_distinct = Expr::Aggregate {
-        func: AggFunc::Count,
+        func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Count),
         args: vec![col("v")],
         data_type: DataType::Int64,
         distinct: true,
         filter: None,
-        order_by: vec![],
+        order_by: Box::default(),
         ignore_nulls: false,
         limit: None,
     };

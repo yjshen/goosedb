@@ -24,12 +24,15 @@ use goose_vector::RowVector;
 use crate::error::ExecError;
 use crate::expr_compile::CompiledProgram;
 use crate::expr_compile::ExprCompiler;
+use crate::expr_compile::external::DriverUdfs;
+use crate::expr_compile::external::ExternalProgram;
 use crate::metrics::OperatorMetrics;
 
 pub struct FilterOp {
     pub predicate: Expr,
     pub compaction_threshold: f64,
     pub metrics: Arc<OperatorMetrics>,
+    pub(crate) external: Option<Box<ExternalProgram>>,
     pub compiled: OnceLock<Option<CompiledProgram>>,
 }
 
@@ -39,10 +42,37 @@ impl FilterOp {
             predicate,
             compaction_threshold,
             metrics,
+            external: None,
             compiled: OnceLock::new(),
         }
     }
 
+    pub(crate) fn for_pipeline(
+        predicate: Expr,
+        input_schema: &Schema,
+        compaction_threshold: f64,
+        metrics: Arc<OperatorMetrics>,
+        ctx: &crate::engine::ExecutionContext<'_>,
+    ) -> exn::Result<Self, ExecError> {
+        let mut op = Self::new(predicate, compaction_threshold, metrics);
+        if op.predicate.contains_external() {
+            let worker = ctx.config.worker_id.clone().unwrap_or_else(|| {
+                ctx.worker_shard
+                    .map_or_else(|| "local".to_owned(), |(id, _)| id.to_string())
+            });
+            op.external = Some(ExternalProgram::compile(
+                std::slice::from_ref(&op.predicate),
+                input_schema,
+                &ctx.config.udf_registry,
+                &worker,
+            )?);
+        } else {
+            op.recompile_builtin(input_schema);
+        }
+        Ok(op)
+    }
+
+    #[cfg(feature = "test-utils")]
     pub fn new_compiled(
         predicate: Expr,
         input_schema: &Schema,
@@ -50,11 +80,13 @@ impl FilterOp {
         metrics: Arc<OperatorMetrics>,
     ) -> Self {
         let mut op = Self::new(predicate, compaction_threshold, metrics);
-        op.recompile(input_schema);
+        op.recompile_builtin(input_schema);
         op
     }
 
-    pub(crate) fn recompile(&mut self, input_schema: &Schema) {
+    pub(crate) fn recompile_builtin(&mut self, input_schema: &Schema) {
+        // Builtins support the existing per-expression fallback on schema drift.
+        // External calls always use the fallible pipeline constructor above.
         let schema_arc = Arc::new(input_schema.clone());
         let program = ExprCompiler::compile_filter_arc(&self.predicate, schema_arc, None).ok();
         self.compiled = OnceLock::from(program);
@@ -96,6 +128,15 @@ impl FilterOp {
     }
 
     pub fn process(&self, batch: RowVector) -> exn::Result<Option<RowVector>, ExecError> {
+        self.process_driver(batch, &mut DriverUdfs::default(), None)
+    }
+
+    pub(crate) fn process_driver(
+        &self,
+        batch: RowVector,
+        state: &mut DriverUdfs,
+        ctx: Option<&crate::engine::ExecutionContext<'_>>,
+    ) -> exn::Result<Option<RowVector>, ExecError> {
         let t0 = Instant::now();
         let in_rows = batch.active_rows() as u64;
         self.metrics.add_rows_in(in_rows);
@@ -107,12 +148,15 @@ impl FilterOp {
         }
 
         let selection = batch.selection.as_ref();
-        let compiled = self.compiled_program(&batch.schema);
-        let combined =
+        let combined = if let Some(program) = &self.external {
+            program.eval_filter(&batch, selection, state, ctx)?
+        } else {
+            let compiled = self.compiled_program(&batch.schema);
             match compiled.and_then(|program| program.try_eval_filter_trusted(&batch, selection)) {
                 Some(result) => result?,
                 None => ExprCompiler::eval_filter_with_active(&self.predicate, &batch, selection)?,
-            };
+            }
+        };
         let active = combined.active_count();
         if active == 0 {
             self.metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);

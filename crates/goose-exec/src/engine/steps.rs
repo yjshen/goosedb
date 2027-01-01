@@ -145,6 +145,7 @@ pub enum StreamStep {
         table: Arc<HashJoinTable>,
         probe_keys: JoinKeys,
         residual_filter: Option<Expr>,
+        external_residual: Option<Box<crate::expr_compile::external::ExternalProgram>>,
 
         probe_schema: Schema,
         output_schema: Arc<Schema>,
@@ -187,7 +188,50 @@ pub enum StreamStep {
     },
 }
 
+pub struct StepScratch {
+    join: JoinProbeScratch,
+    udfs: crate::expr_compile::external::DriverUdfs,
+}
+
+impl StepScratch {
+    /// Reserve consecutive driver ordinals before scheduling. One ordinal belongs
+    /// to the driver across all steps and batches, regardless of thread migration.
+    pub(crate) fn driver_base(
+        steps: &[StreamStep],
+        count: usize,
+        ctx: &ExecutionContext<'_>,
+    ) -> usize {
+        if steps.iter().any(StreamStep::has_external) {
+            ctx.udf_driver_ordinals
+                .fetch_add(count, std::sync::atomic::Ordering::Relaxed)
+        } else {
+            0
+        }
+    }
+
+    pub(crate) fn for_driver(ordinal: usize, ctx: &ExecutionContext<'_>) -> Self {
+        let (worker_id, num_workers) = ctx.worker_shard.unwrap_or((0, 1));
+        let partition_index = ordinal as u64 * num_workers as u64 + worker_id as u64;
+        let udfs = crate::expr_compile::external::DriverUdfs::new(partition_index);
+        Self {
+            join: JoinProbeScratch::default(),
+            udfs,
+        }
+    }
+}
+
 impl StreamStep {
+    pub(crate) fn has_external(&self) -> bool {
+        match self {
+            Self::Project { op, .. } => op.external.is_some(),
+            Self::Filter { op, .. } => op.external.is_some(),
+            Self::HashJoinProbe {
+                external_residual, ..
+            } => external_residual.is_some(),
+            _ => false,
+        }
+    }
+
     fn profile_label(&self) -> (&'static str, &OperatorMetrics) {
         match self {
             Self::RuntimeFilter { metrics, .. } => ("RuntimeFilter", metrics),
@@ -292,12 +336,13 @@ pub(crate) fn try_push_simple_step(
             let metrics = OperatorMetrics::new_arc();
             ctx.register_flow_plan(node, &metrics);
             steps.push(StreamStep::Filter {
-                op: FilterOp::new_compiled(
+                op: FilterOp::for_pipeline(
                     predicate.clone(),
                     &input.schema(),
                     ctx.config.compaction_threshold,
                     metrics,
-                ),
+                    ctx,
+                )?,
                 name: format!("FilterExec ({predicate})"),
             });
             true
@@ -340,12 +385,13 @@ pub(crate) fn try_push_simple_step(
             let metrics = OperatorMetrics::new_arc();
             ctx.register_flow_plan(node, &metrics);
             steps.push(StreamStep::Project {
-                op: ProjectOp::new_compiled(
+                op: ProjectOp::for_pipeline(
                     exprs.clone(),
                     &input.schema(),
                     Arc::new(schema.clone()),
                     metrics,
-                ),
+                    ctx,
+                )?,
                 name: "ProjectExec".to_string(),
             });
             true
@@ -481,29 +527,29 @@ pub(crate) fn pipeline_limit_exhausted(steps: &[StreamStep]) -> bool {
 pub fn apply_steps_and_feed(
     batch: RowVector,
     steps: &[StreamStep],
-    join_scratches: &mut [JoinProbeScratch],
+    scratches: &mut [StepScratch],
     sink: &mut DriverSink,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<(), ExecError> {
-    apply_steps_and_feed_with_bytes(batch, None, steps, join_scratches, sink, ctx)
+    apply_steps_and_feed_with_bytes(batch, None, steps, scratches, sink, ctx)
 }
 
 pub(crate) fn apply_steps_and_feed_with_bytes(
     batch: RowVector,
     in_bytes: Option<u64>,
     steps: &[StreamStep],
-    join_scratches: &mut [JoinProbeScratch],
+    scratches: &mut [StepScratch],
     sink: &mut DriverSink,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<(), ExecError> {
-    apply_steps_and_feed_with_fanout(batch, in_bytes, steps, join_scratches, sink, ctx, None)
+    apply_steps_and_feed_with_fanout(batch, in_bytes, steps, scratches, sink, ctx, None)
 }
 
 pub(crate) fn apply_steps_and_feed_with_fanout(
     mut batch: RowVector,
     mut in_bytes: Option<u64>,
     steps: &[StreamStep],
-    join_scratches: &mut [JoinProbeScratch],
+    scratches: &mut [StepScratch],
     sink: &mut DriverSink,
     ctx: &ExecutionContext<'_>,
     cross_fanout: Option<&CrossJoinFanout<'_, '_, '_>>,
@@ -529,7 +575,7 @@ pub(crate) fn apply_steps_and_feed_with_fanout(
         // It cannot withdraw the outputs owed for that input.
         let exhausted = || pipeline_limit_exhausted(tail) || branch_done.is_some_and(|done| done());
         let forward =
-            |out: RowVector, scratches: &mut [JoinProbeScratch], sink: &mut DriverSink<'_>| {
+            |out: RowVector, scratches: &mut [StepScratch], sink: &mut DriverSink<'_>| {
                 ctx.check_cancelled()?;
                 let out_bytes = track_flow_bytes.then(|| {
                     let b = out.decoded_bytes() as u64;
@@ -548,7 +594,7 @@ pub(crate) fn apply_steps_and_feed_with_fanout(
                 )
             };
         let emit = |out| {
-            forward(out, &mut join_scratches[idx + 1..], sink)?;
+            forward(out, &mut scratches[idx + 1..], sink)?;
             ctx.check_cancelled()?;
             Ok(if exhausted() {
                 ControlFlow::Break(())
@@ -602,12 +648,14 @@ pub(crate) fn apply_steps_and_feed_with_fanout(
                 metrics.add_batches_out(1);
                 metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
             }
-            StreamStep::Filter { op, .. } => match op.process(batch)? {
-                Some(b) => batch = b,
-                None => return Ok(()),
-            },
+            StreamStep::Filter { op, .. } => {
+                match op.process_driver(batch, &mut scratches[idx].udfs, Some(ctx))? {
+                    Some(b) => batch = b,
+                    None => return Ok(()),
+                }
+            }
             StreamStep::Project { op, .. } => {
-                batch = op.process(batch)?;
+                batch = op.process_driver(batch, &mut scratches[idx].udfs, Some(ctx))?;
             }
             StreamStep::AggregateInputs(op) => batch = op.process(batch)?,
             StreamStep::FusedFilterProject(op) => match op.process(batch)? {
@@ -618,12 +666,13 @@ pub(crate) fn apply_steps_and_feed_with_fanout(
                 table,
                 probe_keys,
                 residual_filter,
+                external_residual,
                 output_schema,
                 output_projection,
                 batch_size,
                 ..
             } => {
-                let (cur_slice, rest_scratches) = join_scratches[idx..].split_at_mut(1);
+                let (cur_slice, rest_scratches) = scratches[idx..].split_at_mut(1);
                 let spec = ProbeSpec {
                     probe_keys,
                     residual_filter: residual_filter.as_ref(),
@@ -632,6 +681,7 @@ pub(crate) fn apply_steps_and_feed_with_fanout(
                     batch_size: *batch_size,
                 };
                 if let Some(fanout) = cross_fanout
+                    && !steps[idx..].iter().any(StreamStep::has_external)
                     && table.range.is_none()
                     && (table.join_type == JoinType::Cross
                         || (table.join_type == JoinType::Inner && probe_keys.is_empty()))
@@ -639,10 +689,19 @@ pub(crate) fn apply_steps_and_feed_with_fanout(
                 {
                     return Ok(());
                 }
-                table.probe_with_scratch_until(
+                let StepScratch { join, udfs } = &mut cur_slice[0];
+                let external = external_residual.as_deref().map(|program| {
+                    crate::operators::hash_join::ExternalResidualCtx {
+                        program,
+                        state: udfs,
+                        ctx: Some(ctx),
+                    }
+                });
+                table.probe_with_scratch_driver(
                     &batch,
                     &spec,
-                    &mut cur_slice[0],
+                    join,
+                    external,
                     || exhausted() || ctx.check_cancelled().is_err(),
                     |chunk| forward(chunk, rest_scratches, sink),
                 )?;
@@ -664,7 +723,7 @@ pub(crate) fn apply_steps_and_feed_with_fanout(
                             out,
                             out_bytes,
                             &steps[idx + 1..],
-                            &mut join_scratches[idx + 1..],
+                            &mut scratches[idx + 1..],
                             sink,
                             ctx,
                             cross_fanout,
@@ -683,8 +742,8 @@ pub(crate) fn apply_steps_and_feed_with_fanout(
             }
             StreamStep::SetOpDedup(op) => {
                 ctx.check_cancelled()?;
-                let (cur_slice, rest_scratches) = join_scratches[idx..].split_at_mut(1);
-                let Some(out) = op.process_batch(batch, &mut cur_slice[0])? else {
+                let (cur_slice, rest_scratches) = scratches[idx..].split_at_mut(1);
+                let Some(out) = op.process_batch(batch, &mut cur_slice[0].join)? else {
                     return Ok(());
                 };
                 let out_bytes = track_flow_bytes.then(|| {
@@ -720,7 +779,7 @@ pub(crate) fn apply_steps_and_feed_with_fanout(
                     batch,
                     out_bytes,
                     &steps[idx + 1..],
-                    &mut join_scratches[idx + 1..],
+                    &mut scratches[idx + 1..],
                     sink,
                     ctx,
                     cross_fanout,

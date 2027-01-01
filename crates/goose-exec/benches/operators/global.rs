@@ -46,11 +46,11 @@ fn nullable(bencher: Bencher, func: AggFunc) {
     let column = Vector::from_scalars(&DataType::Boolean, &values).unwrap();
     let batch = RowVector::new(schema.clone(), vec![column]).unwrap();
     let expr = Expr::Aggregate {
-        func,
+        func: func.into(),
         args: vec![col_typed(None, "v", DataType::Boolean)],
         distinct: false,
         filter: None,
-        order_by: vec![],
+        order_by: vec![].into(),
         data_type: DataType::Boolean,
         ignore_nulls: false,
         limit: None,
@@ -85,14 +85,14 @@ fn extrema(bencher: Bencher, func: AggFunc) {
     )
     .unwrap();
     let expr = Expr::Aggregate {
-        func,
+        func: func.into(),
         args: vec![
             col_typed(None, "v", DataType::Int64),
             col_typed(None, "k", DataType::Float64),
         ],
         distinct: false,
         filter: None,
-        order_by: vec![],
+        order_by: vec![].into(),
         data_type: DataType::Int64,
         ignore_nulls: false,
         limit: None,

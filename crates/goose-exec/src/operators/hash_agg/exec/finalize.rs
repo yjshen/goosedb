@@ -136,10 +136,24 @@ impl HashAggExec {
                 DriverAggState::Global { accs, .. } => accs,
                 _ => unreachable!("expected global aggregate state"),
             };
+            let mut global = MemoryReservation::new(pool.cloned(), "HashAggGlobalMerge");
+            if driver_states.is_empty() {
+                global.try_grow(
+                    self.agg_specs
+                        .iter()
+                        .map(|s| s.external_group_bytes())
+                        .sum(),
+                )?;
+            }
             let mut drivers = driver_states.into_iter().skip(first);
             let mut merged = columns(drivers.next().unwrap_or_else(|| self.new_driver_state()));
             for accs in drivers.filter(DriverAggState::has_groups).map(columns) {
-                merged.merge_group_from(0, &accs, 0);
+                if merged.needs_bulk_merge() {
+                    merged.merge_non_distinct_group_from(0, &accs, 0);
+                    merged.merge_bulk(&accs, &[0])?;
+                } else {
+                    merged.merge_group_from(0, &accs, 0);
+                }
             }
             let cols = merged.emit_columns(0, 1, self.mode.clone())?;
             // The output sink charges its own batch after the driver buffers retire.

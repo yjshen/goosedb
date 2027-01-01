@@ -179,7 +179,10 @@ impl FusedAggPlan {
             }
             _ => false,
         };
-        if agg_exec.positional_groups || !schema_matches {
+        if steps[tail_start..].iter().any(StreamStep::has_external)
+            || agg_exec.positional_groups
+            || !schema_matches
+        {
             return None;
         }
 

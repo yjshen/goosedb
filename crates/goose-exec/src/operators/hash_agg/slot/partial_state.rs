@@ -40,7 +40,11 @@ impl AggSpec {
         if !self.order_by.is_empty() {
             return 1;
         }
-        match self.func {
+        let func = match &self.func {
+            goose_ir::AggregateFunctionRef::Builtin(f) => *f,
+            goose_ir::AggregateFunctionRef::External(call) => return call.state_fields.len(),
+        };
+        match func {
             AggFunc::Sum if self.wide_decimal_sum => 3,
             AggFunc::Sum if self.has_signed_sum_state() => 2,
             AggFunc::Avg
@@ -51,7 +55,7 @@ impl AggSpec {
             AggFunc::Avg => 2,
             AggFunc::StddevSamp => 3,
             AggFunc::StddevSampCentered if self.has_int_centered_stddev_state() => 4,
-            _ => self.func.partial_width(),
+            _ => func.partial_width(),
         }
     }
 
@@ -99,7 +103,23 @@ impl AggSpec {
                 false,
             )];
         }
-        match self.func {
+        let func = match &self.func {
+            goose_ir::AggregateFunctionRef::External(call) => {
+                return call
+                    .state_fields
+                    .iter()
+                    .map(|field| {
+                        Field::new(
+                            format!("__agg_{idx}_{}", field.name),
+                            field.data_type.clone(),
+                            field.nullable,
+                        )
+                    })
+                    .collect();
+            }
+            goose_ir::AggregateFunctionRef::Builtin(f) => *f,
+        };
+        match func {
             AggFunc::Sum if self.wide_decimal_sum => {
                 let DataType::Decimal(_, scale) = self.output_type else {
                     unreachable!()
@@ -180,6 +200,10 @@ impl AggSpec {
     /// Finalizes one aggregate's partial-state columns 1:1 into its final output column
     /// when each row already represents a unique final group.
     pub fn finalize_partial_column(&self, states: &[Vector]) -> exn::Result<Vector, ExecError> {
+        let func = self
+            .func
+            .builtin()
+            .ok_or_else(|| ExecError::internal("External states require merge_batch"))?;
         if states.len() == 1 && !self.func.uses_moments() && !self.has_signed_sum_state() {
             return Ok(states[0].clone());
         }
@@ -356,10 +380,10 @@ impl AggSpec {
             let mut valid = MutableBitmap::with_capacity(views.len());
             for view in views.iter() {
                 let v = crate::operators::hash_agg::moments::Moments::decode_for(
-                    self.func,
+                    func,
                     view.0.as_bytes(buffers),
                 )?
-                .finish(self.func);
+                .finish(func);
                 valid.push(v.is_some());
                 values.push(v.unwrap_or_default());
             }
@@ -403,7 +427,7 @@ impl AggSpec {
                 nulls: nulls.clone(),
             }));
         }
-        let (values, nulls) = match (self.func, columns.as_slice()) {
+        let (values, nulls) = match (func, columns.as_slice()) {
             (
                 AggFunc::Sum,
                 [

@@ -58,9 +58,9 @@ impl Random {
 fn spec(q: f64) -> AggSpec {
     let schema = Schema::new(vec![Field::new("v", DataType::Float64, true)]);
     let expr = Expr::Aggregate {
-        func: AggFunc::ApproxQuantile,
+        func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::ApproxQuantile),
         args: vec![col("v"), lit(q)],
-        order_by: vec![],
+        order_by: Box::default(),
         distinct: false,
         ignore_nulls: false,
         limit: None,

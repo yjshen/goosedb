@@ -144,9 +144,9 @@ fn make_q01_agg_parts(
     };
 
     let agg = |func: AggFunc, arg: Expr, dt: DataType| Expr::Aggregate {
-        func,
+        func: goose_ir::AggregateFunctionRef::Builtin(func),
         args: vec![arg],
-        order_by: vec![],
+        order_by: vec![].into(),
         distinct: false,
         filter: None,
         data_type: dt,
@@ -341,9 +341,9 @@ fn dec64_narrow_wide_transitions_i64_min_and_nulls_match_ordinary() {
         };
         let aggr_exprs = vec![
             Expr::Aggregate {
-                func: AggFunc::Sum,
+                func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum),
                 args: vec![sum_ab.clone()],
-                order_by: vec![],
+                order_by: vec![].into(),
                 distinct: false,
                 filter: None,
                 data_type: DataType::Decimal(38, 2),
@@ -351,9 +351,9 @@ fn dec64_narrow_wide_transitions_i64_min_and_nulls_match_ordinary() {
                 limit: None,
             },
             Expr::Aggregate {
-                func: AggFunc::Sum,
+                func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum),
                 args: vec![prod_ab.clone()],
-                order_by: vec![],
+                order_by: vec![].into(),
                 distinct: false,
                 filter: None,
                 data_type: DataType::Decimal(38, 4),
@@ -361,9 +361,9 @@ fn dec64_narrow_wide_transitions_i64_min_and_nulls_match_ordinary() {
                 limit: None,
             },
             Expr::Aggregate {
-                func: AggFunc::Avg,
+                func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Avg),
                 args: vec![sum_ab.clone()],
-                order_by: vec![],
+                order_by: vec![].into(),
                 distinct: false,
                 filter: None,
                 data_type: DataType::Float64,
@@ -606,9 +606,9 @@ fn dec64_decimal_sum_near_i128_max_preserves_overflow_flag() {
         Schema::new(vec![Field::new("v", DataType::Decimal(38, 0), false)]).with_global_ids(),
     );
     let aggr_exprs = vec![Expr::Aggregate {
-        func: AggFunc::Sum,
+        func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum),
         args: vec![col_ref(schema.field(0))],
-        order_by: vec![],
+        order_by: vec![].into(),
         distinct: false,
         filter: None,
         data_type: DataType::Decimal(38, 0),

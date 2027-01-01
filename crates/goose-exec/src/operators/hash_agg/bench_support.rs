@@ -146,7 +146,7 @@ impl Aggregation {
     ) -> exn::Result<(Vec<RowVector>, Vec<u32>), ExecError> {
         let mut state = self.exec.new_driver_state();
         if self.exec.num_partitions > 1 {
-            state.force_promote(self.exec.num_partitions);
+            state.force_promote(self.exec.num_partitions)?;
         }
         let mut budget = MemoryReservation::new(self.pool.clone(), "benchmark");
         for batch in batches {

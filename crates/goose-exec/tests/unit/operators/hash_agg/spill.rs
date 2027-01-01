@@ -372,11 +372,11 @@ fn distinct_evaluate_into_deduplicates_shared_string_slabs() {
     let input = in_buf.finish().unwrap();
 
     let agg_expr = Expr::Aggregate {
-        func: AggFunc::Count,
+        func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Count),
         args: vec![col("v")],
         distinct: true,
         filter: None,
-        order_by: vec![],
+        order_by: Box::default(),
         data_type: DataType::Int64,
         ignore_nulls: false,
         limit: None,
@@ -459,16 +459,17 @@ fn distinct_ordered_and_two_argument_aggregates_match_after_replay() {
     )
     .unwrap();
     let by_x = || vec![SortExpr::new(x.clone(), true, false)];
-    let distinct = |func, args: Vec<Expr>, order_by, data_type| Expr::Aggregate {
-        func,
-        args,
-        distinct: true,
-        filter: None,
-        order_by,
-        data_type,
-        ignore_nulls: false,
-        limit: None,
-    };
+    let distinct =
+        |func: AggFunc, args: Vec<Expr>, order_by: Vec<SortExpr>, data_type| Expr::Aggregate {
+            func: func.into(),
+            args,
+            distinct: true,
+            filter: None,
+            order_by: order_by.into(),
+            data_type,
+            ignore_nulls: false,
+            limit: None,
+        };
     let separator = goose_ir::lit(ScalarValue::Utf8(" | ".into()));
     let aggs = [
         distinct(
@@ -604,7 +605,7 @@ fn distinct_ordered_and_two_argument_aggregates_match_after_replay() {
 
     // An ORDER BY key outside the argument list has no single position per value.
     let ambiguous = Expr::Aggregate {
-        func: AggFunc::ArrayAgg,
+        func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::ArrayAgg),
         args: vec![goose_ir::col_ref(schema.field(0))],
         distinct: true,
         filter: None,
@@ -612,7 +613,8 @@ fn distinct_ordered_and_two_argument_aggregates_match_after_replay() {
             goose_ir::col_ref(schema.field(1)),
             true,
             false,
-        )],
+        )]
+        .into(),
         data_type: DataType::Variant,
         ignore_nulls: false,
         limit: None,
@@ -661,11 +663,11 @@ fn temporal_medians_match_grouped_replay() {
         ("t", ts.clone(), times),
     ]);
     let aggs = [("d", date.clone()), ("t", ts.clone())].map(|(name, data_type)| Expr::Aggregate {
-        func: AggFunc::Median,
+        func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Median),
         args: vec![col(name)],
         distinct: false,
         filter: None,
-        order_by: vec![],
+        order_by: Box::default(),
         data_type,
         ignore_nulls: false,
         limit: None,
@@ -733,11 +735,11 @@ fn wide_varlen_keys_pre_admit_without_false_rejection_on_duplicates() {
         Field::new("c", DataType::Int64, false),
     ]));
     let count_expr = Expr::Aggregate {
-        func: AggFunc::Count,
+        func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Count),
         args: vec![],
         distinct: false,
         filter: None,
-        order_by: vec![],
+        order_by: Box::default(),
         data_type: DataType::Int64,
         ignore_nulls: false,
         limit: None,
@@ -871,11 +873,11 @@ fn wide_varlen_keys_pre_admit_without_false_rejection_on_duplicates() {
         let ex = HashAggExec::new(
             vec![col("id"), col("k")],
             &[Expr::Aggregate {
-                func: AggFunc::Count,
+                func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Count),
                 args: vec![],
                 distinct: false,
                 filter: None,
-                order_by: vec![],
+                order_by: Box::default(),
                 data_type: DataType::Int64,
                 ignore_nulls: false,
                 limit: None,
@@ -1002,9 +1004,9 @@ fn perfect_estimated_bytes_denial_releases_probe_for_binary_split_retry() {
     .unwrap();
     let aggs: Vec<Expr> = (0..64)
         .map(|_| Expr::Aggregate {
-            func: AggFunc::Sum,
+            func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum),
             args: vec![col("v")],
-            order_by: vec![],
+            order_by: Box::default(),
             distinct: false,
             ignore_nulls: false,
             limit: None,

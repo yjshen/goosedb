@@ -102,6 +102,7 @@ impl FanoutEstimate {
         }
     }
 
+    #[stacksafe::stacksafe]
     fn collect(&mut self, plan: &LogicalPlan, sizes: &mut PlanSizer) {
         if let LogicalPlan::WithCtes { ctes, body } = plan {
             sizes.in_cte_scope(ctes, |sizes| {
@@ -755,6 +756,7 @@ impl<'a> PlanSizer<'a> {
         }
     }
 
+    #[stacksafe::stacksafe]
     pub fn size(&mut self, p: &LogicalPlan) -> PlanSizeEstimate {
         match p {
             LogicalPlan::TableScan(s) => self.scan(s, &s.filters),

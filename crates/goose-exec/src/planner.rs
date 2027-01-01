@@ -337,6 +337,9 @@ impl<'a> PhysicalPlanner<'a> {
         prune_join_outputs(&mut phys, &root_req, self.catalog);
         build_side::prepare(&mut phys, self.catalog);
         grouping::prepare(&mut phys, self.catalog);
+        if logical.any_expr(&mut |e| matches!(e, Expr::ExternalScalar { .. })) {
+            crate::planner::physical::verify::validate_external_scalars(&phys)?;
+        }
         #[cfg(debug_assertions)]
         phys.verify_for_workers(num_workers).map_err(|err| {
             exn::Exn::new(ExecError::internal(format!(

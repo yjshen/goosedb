@@ -97,7 +97,9 @@ fn build_agg_spec(
         size_of::<i128>() + size_of::<u8>()
     };
     let spec = AggSpec {
-        func: agg_func,
+        func: goose_ir::AggregateFunctionRef::Builtin(agg_func),
+        external_args: Vec::new(),
+        runtime: None,
         arg_expr: Some(Expr::Literal(ScalarValue::Null(input_type.clone()))),
         extra_arg: None,
         extra_type: DataType::Null,

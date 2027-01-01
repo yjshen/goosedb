@@ -70,3 +70,9 @@ pub fn estimated_replay_join_bytes(rows: usize, row_width: usize) -> Option<usiz
     let table = rows.checked_mul(entry)?.checked_add(index)?;
     table.checked_add(table.div_ceil(REPLAY_HEADROOM_DIVISOR - 1))
 }
+/// Borrowed external scalar runtime context for evaluating `ExternalScalar` join residual filters.
+pub(crate) struct ExternalResidualCtx<'a, 'ctx> {
+    pub program: &'a crate::expr_compile::external::ExternalProgram,
+    pub state: &'a mut crate::expr_compile::external::DriverUdfs,
+    pub ctx: Option<&'a crate::engine::ExecutionContext<'ctx>>,
+}

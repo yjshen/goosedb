@@ -598,7 +598,7 @@ pub struct ExecutionProfileNode {
     pub rf_meta: ProfileRuntimeFilterMeta,
     pub operator: String,
     pub metrics: MetricsSnapshot,
-    #[rkyv(omit_bounds)]
+    #[rkyv(omit_bounds, with = goose_ir::rkyv_ext::StackSafeVec)]
     pub children: Vec<ExecutionProfileNode>,
 }
 

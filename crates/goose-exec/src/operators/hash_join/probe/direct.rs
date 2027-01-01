@@ -28,6 +28,7 @@ use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 use crate::operators::hash_join::DirectIntKey;
 use crate::operators::hash_join::EMPTY_BUCKET;
+use crate::operators::hash_join::ExternalResidualCtx;
 use crate::operators::hash_join::HashJoinTable;
 use crate::operators::hash_join::JoinProbeScratch;
 use crate::operators::hash_join::NULL_ROW_SENTINEL;
@@ -279,11 +280,13 @@ impl HashJoinTable {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn probe_keyless_semi_anti_residual(
         &self,
         (probe_batch, build_batch, flt): (&RowVector, &RowVector, &Expr),
         spec: &ProbeSpec<'_>,
         scratch: &mut JoinProbeScratch,
+        mut external: Option<&mut ExternalResidualCtx<'_, '_>>,
         t0: Instant,
         stop: impl Fn() -> bool,
         emit_batch: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
@@ -332,7 +335,8 @@ impl HashJoinTable {
                 cur_rows,
             )
             .map_err(ExecError::from_vector)?;
-            let (sel, _filter_charge) = self.eval_residual(flt, &cand_batch)?;
+            let (sel, _filter_charge) =
+                self.eval_residual(flt, &cand_batch, external.as_deref_mut())?;
             columns = cand_batch.columns;
             let mut any_matched = false;
             for local_row in sel.iter_selected() {

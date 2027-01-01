@@ -443,7 +443,7 @@ impl HashAggExec {
             for batch in batches {
                 self.ingest_partial_batch(state, &batch, retained.as_deref_mut())?;
             }
-            state.promote_if_needed(self.initial_partition_count(), 0);
+            state.promote_if_needed(self.initial_partition_count(), 0)?;
             state.mark_radix_decided();
         }
         Ok(())
@@ -464,7 +464,7 @@ impl HashAggExec {
         self.num_partitions.min(INITIAL_PARTITIONED_FANOUT)
     }
 
-    fn maybe_expand_partitions(&self, state: &mut DriverAggState) {
+    fn maybe_expand_partitions(&self, state: &mut DriverAggState) -> exn::Result<(), ExecError> {
         let stats = match state {
             DriverAggState::I64(AdaptiveState::Partitioned { partitions, .. }) => Some((
                 partitions.len(),
@@ -481,10 +481,10 @@ impl HashAggExec {
             _ => None,
         };
         let Some((cur_parts, groups)) = stats else {
-            return;
+            return Ok(());
         };
         if cur_parts >= self.num_partitions {
-            return;
+            return Ok(());
         }
         if self.memory_pool.as_ref().is_some_and(|p| {
             if !p.is_bounded() {
@@ -494,7 +494,7 @@ impl HashAggExec {
             available < TARGET_LOCAL_L2_BYTES * 4
                 || (available < p.limit_bytes() / 2 && available < state.approx_memory_bytes())
         }) {
-            return;
+            return Ok(());
         }
         let target = if groups >= PARTITIONED_EXPAND_TO_FULL_GROUPS {
             self.num_partitions
@@ -504,9 +504,10 @@ impl HashAggExec {
         {
             MID_PARTITIONED_FANOUT
         } else {
-            return;
+            return Ok(());
         };
-        state.repartition_to(target);
+        state.repartition_to(target)?;
+        Ok(())
     }
 
     #[inline]
@@ -524,11 +525,15 @@ impl HashAggExec {
         self.radix.as_ref().map_or(0, |r| r.partitions)
     }
 
-    fn maybe_promote_or_radix(&self, state: &mut DriverAggState, final_stage: bool) {
+    fn maybe_promote_or_radix(
+        &self,
+        state: &mut DriverAggState,
+        final_stage: bool,
+    ) -> exn::Result<(), ExecError> {
         let Some(radix) = &self.radix else {
-            state.promote_if_needed(self.initial_partition_count(), self.local_spill_threshold);
-            self.maybe_expand_partitions(state);
-            return;
+            state.promote_if_needed(self.initial_partition_count(), self.local_spill_threshold)?;
+            self.maybe_expand_partitions(state)?;
+            return Ok(());
         };
         // Step 1: exit Local once L2 budget or group threshold is exceeded (or earlier
         // under a tight memory limit if uniqueness already justifies Radix).
@@ -549,7 +554,7 @@ impl HashAggExec {
             let exceeds_local = groups > self.local_spill_threshold || mem > TARGET_LOCAL_L2_BYTES;
             let hit_budget = mem >= radix.probe_budget;
             if !exceeds_local && !hit_budget {
-                return;
+                return Ok(());
             }
             if rows_seen >= radix.min_decision_rows
                 || hit_budget
@@ -588,18 +593,18 @@ impl HashAggExec {
                         final_stage,
                         radix.partitions,
                     )));
-                    return;
+                    return Ok(());
                 }
                 if !exceeds_local {
                     // Low-cardinality query under a tight pool: keep it compact in Local.
-                    return;
+                    return Ok(());
                 }
-                state.force_promote(self.initial_partition_count());
+                state.force_promote(self.initial_partition_count())?;
                 state.mark_radix_decided();
-                self.maybe_expand_partitions(state);
-                return;
+                self.maybe_expand_partitions(state)?;
+                return Ok(());
             }
-            state.force_promote(self.initial_partition_count());
+            state.force_promote(self.initial_partition_count())?;
         }
 
         // Step 2: one-shot radix decision gate inside Partitioned once enough rows
@@ -639,7 +644,7 @@ impl HashAggExec {
                 && state.approx_memory_bytes() < radix.probe_budget
                 && !Self::is_fast_radix_candidate(radix, groups, rows_seen)
             {
-                return;
+                return Ok(());
             }
             if !should_use_radix_scatter_with_threshold(
                 groups,
@@ -650,8 +655,8 @@ impl HashAggExec {
                 radix.min_unique_ratio,
             ) {
                 state.mark_radix_decided();
-                self.maybe_expand_partitions(state);
-                return;
+                self.maybe_expand_partitions(state)?;
+                return Ok(());
             }
             let placeholder = DriverAggState::Global {
                 accs: ColumnarAccs::new(Arc::clone(&self.agg_specs)),
@@ -678,10 +683,11 @@ impl HashAggExec {
                 final_stage,
                 radix.partitions,
             )));
-            return;
+            return Ok(());
         }
 
-        self.maybe_expand_partitions(state);
+        self.maybe_expand_partitions(state)?;
+        Ok(())
     }
 
     pub fn ingest_batch_impl(
@@ -731,6 +737,7 @@ impl HashAggExec {
         // is never borrowed for a state that transitions to `Perfect`.
         if !final_stage
             && self.perfect.allow_dynamic_dict
+            && !self.agg_specs.iter().any(|s| s.is_external())
             && self.key_types.len() >= 2
             && matches!(
                 state,
@@ -875,7 +882,7 @@ impl HashAggExec {
         drop(_varlen_credit);
         result?;
         if allow_promote {
-            self.maybe_promote_or_radix(state, final_stage);
+            self.maybe_promote_or_radix(state, final_stage)?;
         }
         self.metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
         Ok(Ingest::Applied)
@@ -1114,7 +1121,7 @@ impl HashAggExec {
                             &active_indices,
                             args,
                             *rank_args,
-                        );
+                        )?;
                     }
                 }
             }

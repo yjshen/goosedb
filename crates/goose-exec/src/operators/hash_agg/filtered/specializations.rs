@@ -51,7 +51,10 @@ pub fn decimal_pairs(specs: &[AggSpec]) -> Vec<(usize, usize)> {
     let mut pending = TableMap::<&Expr, usize>::default();
     let mut pairs = Vec::new();
     for (i, spec) in specs.iter().enumerate() {
-        if !matches!(spec.func, AggFunc::Sum | AggFunc::Avg)
+        if !matches!(
+            spec.func,
+            goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum | AggFunc::Avg)
+        )
             || !spec.input_type.is_narrow_decimal()
             || spec.distinct
             || spec.filter_expr.is_some()

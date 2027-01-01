@@ -117,7 +117,10 @@ impl ExecError {
     pub fn from_function(err: Exn<FunctionError>) -> Exn<Self> {
         let code = err.code;
         let message = err.message.clone();
-        let report = report_from_exn_frame(code, message.clone(), err.frame());
+        let mut report = report_from_exn_frame(code, message.clone(), err.frame());
+        if let Some(detail) = err.user_error.as_deref() {
+            report = report.with_user_error(detail.clone());
+        }
         err.raise(Self::new(code, message).with_report(report))
     }
 

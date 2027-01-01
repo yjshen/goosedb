@@ -43,6 +43,14 @@ impl PhysicalPlan {
     /// advertise its left prefix to consumers, so selection order matters.
     #[stacksafe::stacksafe]
     pub(crate) fn sorted_join_plan(&self) -> Option<SortedJoinPlan> {
+        if let Self::HashJoin {
+            filter: Some(filter),
+            ..
+        } = self
+            && filter.contains_external()
+        {
+            return None;
+        }
         if let Some(ie) = self.ie_join_plan() {
             return Some(SortedJoinPlan::Inequality(ie));
         }

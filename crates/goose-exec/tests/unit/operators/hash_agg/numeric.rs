@@ -336,10 +336,10 @@ fn nullable_keys_and_numeric_partials_survive_partition_promotion() {
             min(col("v")),
             max(col("v")),
             Expr::Aggregate {
-                func: AggFunc::StddevSamp,
+                func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::StddevSamp),
                 args: vec![col("v")],
 
-                order_by: Vec::new(),
+                order_by: Box::default(),
                 distinct: false,
                 filter: None,
                 data_type: DataType::Float64,
@@ -552,10 +552,10 @@ fn numeric_merge_partials_rejects_negative_counts() {
 fn int_avg_preserves_exact_i128_sum_across_partial_merge_and_finalize() {
     let schema = goose_ir::Schema::new(vec![goose_ir::Field::new("x", DataType::Int64, true)]);
     let expr = goose_ir::Expr::Aggregate {
-        func: AggFunc::Avg,
+        func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Avg),
         args: vec![goose_ir::col("x")],
         distinct: false,
-        order_by: vec![],
+        order_by: Box::default(),
         filter: None,
         data_type: DataType::Float64,
         ignore_nulls: false,
@@ -687,10 +687,10 @@ fn int_avg_preserves_exact_i128_sum_across_partial_merge_and_finalize() {
 fn stddev_centered_int_matches_moments_bit_exact_and_roundtrips_wire() {
     let schema = goose_ir::Schema::new(vec![goose_ir::Field::new("x", DataType::Int64, true)]);
     let expr = goose_ir::Expr::Aggregate {
-        func: AggFunc::StddevSampCentered,
+        func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::StddevSampCentered),
         args: vec![goose_ir::col("x")],
         distinct: false,
-        order_by: vec![],
+        order_by: Box::default(),
         filter: None,
         data_type: DataType::Float64,
         ignore_nulls: false,
@@ -2596,9 +2596,9 @@ fn fused_merge_charges_the_merged_tables() {
 fn stddev_samp_adjacent_doubles_single_and_partial() {
     let schema = Schema::new(vec![Field::new("x", DataType::Float64, false)]);
     let expr = Expr::Aggregate {
-        func: AggFunc::StddevSamp,
+        func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::StddevSamp),
         args: vec![col("x")],
-        order_by: vec![],
+        order_by: Box::default(),
         distinct: false,
         filter: None,
         data_type: DataType::Float64,
@@ -2678,9 +2678,9 @@ fn add_variance_power_of_two_fast_path_is_bit_exact() {
 fn stddev_samp_non_finite_values_yield_nan_single_and_partial() {
     let schema = Schema::new(vec![Field::new("x", DataType::Float64, false)]);
     let expr = Expr::Aggregate {
-        func: AggFunc::StddevSamp,
+        func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::StddevSamp),
         args: vec![col("x")],
-        order_by: vec![],
+        order_by: Box::default(),
         distinct: false,
         filter: None,
         data_type: DataType::Float64,
@@ -2733,7 +2733,9 @@ fn stddev_samp_non_finite_values_yield_nan_single_and_partial() {
 #[test]
 fn decimal_limbs_and_int_avg_partial_emit_constant_high_and_merge() {
     let sum_spec = AggSpec {
-        func: AggFunc::Sum,
+        func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Sum),
+        external_args: Vec::new(),
+        runtime: None,
         arg_expr: Some(goose_ir::col("x")),
         extra_arg: None,
         extra_type: DataType::Null,
@@ -3088,9 +3090,9 @@ fn stddev_and_var_decimal128_scale38_matches_scalar_single_rounding() {
     )
     .unwrap();
     let agg_expr = Expr::Aggregate {
-        func: AggFunc::StddevSamp,
+        func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::StddevSamp),
         args: vec![col("v")],
-        order_by: vec![],
+        order_by: Box::default(),
         distinct: false,
         filter: None,
         data_type: DataType::Float64,

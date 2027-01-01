@@ -60,9 +60,9 @@ fn splitmix64(mut x: u64) -> u64 {
 
 fn agg_expr(func: AggFunc, arg: Expr, distinct: bool, data_type: DataType) -> Expr {
     Expr::Aggregate {
-        func,
+        func: func.into(),
         args: vec![arg],
-        order_by: Vec::new(),
+        order_by: Box::default(),
         distinct,
         filter: None,
         data_type,
@@ -926,9 +926,9 @@ fn flat_count_and_sum_distinct_match_oracle_and_spill_under_tight_memory() {
                 DataType::Float64,
             ),
             Expr::Aggregate {
-                func: AggFunc::Count,
+                func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::Count),
                 args: vec![col_ref(schema.field(1))],
-                order_by: vec![],
+                order_by: Box::default(),
                 distinct: true,
                 filter: Some(Box::new(Expr::BinaryExpr {
                     left: Box::new(col_ref(schema.field(1))),

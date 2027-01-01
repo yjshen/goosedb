@@ -119,14 +119,24 @@ impl LaneFilterEval {
         batch: &RowVector,
         active: Option<&SelectivityVector>,
     ) -> exn::Result<SelectivityVector, ExecError> {
-        let effective = resolve_active(batch, active)?;
-        self.eval_resolved(batch, effective.as_deref())
+        self.eval_with_external(batch, active, None)
     }
 
-    pub(crate) fn eval_resolved(
+    pub(crate) fn eval_with_external(
         &self,
         batch: &RowVector,
         active: Option<&SelectivityVector>,
+        external: Option<crate::expr_compile::external::Slots<'_>>,
+    ) -> exn::Result<SelectivityVector, ExecError> {
+        let effective = resolve_active(batch, active)?;
+        self.eval_resolved_with_external(batch, effective.as_deref(), external)
+    }
+
+    fn eval_resolved_with_external(
+        &self,
+        batch: &RowVector,
+        active: Option<&SelectivityVector>,
+        external: Option<crate::expr_compile::external::Slots<'_>>,
     ) -> exn::Result<SelectivityVector, ExecError> {
         let n = batch.num_rows;
         if n == 0 || active.is_some_and(SelectivityVector::is_empty_selection) {
@@ -165,7 +175,8 @@ impl LaneFilterEval {
 
         // Fast path 2: constant-only inputs (or 0-column literal predicate) evaluate once in O(1)
         // on the stack with zero bitmap allocation.
-        if !self.has_volatile
+        if external.is_none()
+            && !self.has_volatile
             && (self.program.all_loaded_cols().is_empty()
                 || all_loaded_cols_constant(&self.program, batch))
         {
@@ -179,7 +190,8 @@ impl LaneFilterEval {
         }
 
         // Fast path 3: `O(dict_size)` single-column dictionary evaluation.
-        if let Some(col_idx) = self.single_col
+        if external.is_none()
+            && let Some(col_idx) = self.single_col
             && let Vector::Dictionary(dict) = &batch.columns[col_idx]
             && !dict.values.is_empty()
             && dict.values.len().saturating_mul(2)
@@ -189,7 +201,7 @@ impl LaneFilterEval {
             return res;
         }
 
-        self.eval_tiles(batch, active)
+        self.eval_tiles_with_external(batch, active, external)
     }
 
     /// Evaluates a 1-row batch on the stack without allocating a result bitmap.
@@ -213,6 +225,7 @@ impl LaneFilterEval {
             let mut host_env = vecs.as_mut().map(|v| TileHostEnv {
                 batch: one_row,
                 vecs: v,
+                external: None,
             });
             // SAFETY: `view` borrows live 1-row spans for the duration of this call.
             let out = unsafe {
@@ -280,7 +293,7 @@ impl LaneFilterEval {
             Ok(b) => b,
             Err(e) => return Some(Err(e)),
         };
-        let entry_sel = match self.eval_tiles(&dict_batch, used_sel.as_ref()) {
+        let entry_sel = match self.eval_tiles_with_external(&dict_batch, used_sel.as_ref(), None) {
             Ok(sel) => sel,
             Err(err) if err.code.is_try_recoverable() => return None,
             Err(err) => return Some(Err(err)),
@@ -365,10 +378,11 @@ impl LaneFilterEval {
         Some(Ok(SelectivityVector::from_bitmap(out.freeze())))
     }
 
-    fn eval_tiles(
+    fn eval_tiles_with_external(
         &self,
         batch: &RowVector,
         active: Option<&SelectivityVector>,
+        external: Option<crate::expr_compile::external::Slots<'_>>,
     ) -> exn::Result<SelectivityVector, ExecError> {
         let n = batch.num_rows;
         let num_regs = self.program.num_regs();
@@ -412,7 +426,11 @@ impl LaneFilterEval {
                         } else {
                             0
                         };
-                        let mut host_env = vecs.as_mut().map(|v| TileHostEnv { batch, vecs: v });
+                        let mut host_env = vecs.as_mut().map(|v| TileHostEnv {
+                            batch,
+                            vecs: v,
+                            external,
+                        });
                         // SAFETY: `view` borrows live column and selection slices for
                         // `0..active_n`.
                         let out = unsafe {
@@ -503,7 +521,11 @@ impl LaneFilterEval {
                         } else {
                             0
                         };
-                        let mut host_env = vecs.as_mut().map(|v| TileHostEnv { batch, vecs: v });
+                        let mut host_env = vecs.as_mut().map(|v| TileHostEnv {
+                            batch,
+                            vecs: v,
+                            external,
+                        });
                         // SAFETY: `view` borrows live dense column slices for `0..n`.
                         let out = unsafe {
                             eval_tile_masked_with_host(

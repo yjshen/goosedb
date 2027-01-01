@@ -242,7 +242,7 @@ pub(crate) fn assemble_pipeline<'plan>(
                         ..
                     } => {
                         runtime_filters.extend(filters);
-                        steps.push(full_join_step(node, ht, probe_keys, right_prof, ctx, None));
+                        steps.push(full_join_step(node, ht, probe_keys, right_prof, ctx, None)?);
                     }
                     BuiltJoin::ElidedExactRf {
                         charge,

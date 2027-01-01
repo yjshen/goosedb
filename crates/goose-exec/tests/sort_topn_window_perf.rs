@@ -823,9 +823,9 @@ fn sliding_segment_tree_matches_agg_slot_across_all_combinable_ops() {
     for func in [AggFunc::BitAndAgg, AggFunc::BitOrAgg, AggFunc::BitXorAgg] {
         let spec = AggSpec::from_expr(
             &Expr::Aggregate {
-                func,
+                func: func.into(),
                 args: vec![col("x")],
-                order_by: vec![],
+                order_by: Box::default(),
                 distinct: false,
                 ignore_nulls: false,
                 limit: None,
@@ -866,9 +866,9 @@ fn sliding_segment_tree_matches_agg_slot_across_all_combinable_ops() {
     for func in [AggFunc::BoolAnd, AggFunc::BoolOr] {
         let spec = AggSpec::from_expr(
             &Expr::Aggregate {
-                func,
+                func: func.into(),
                 args: vec![col("b")],
-                order_by: vec![],
+                order_by: Box::default(),
                 distinct: false,
                 ignore_nulls: false,
                 limit: None,
@@ -914,9 +914,9 @@ fn sliding_segment_tree_matches_agg_slot_across_all_combinable_ops() {
     ] {
         let spec = AggSpec::from_expr(
             &Expr::Aggregate {
-                func,
+                func: func.into(),
                 args: vec![col("v")],
-                order_by: vec![],
+                order_by: Box::default(),
                 distinct: false,
                 ignore_nulls: false,
                 limit: None,
@@ -1547,9 +1547,9 @@ fn sliding_segment_tree_large_int64_and_decimal_origin_centering() {
     ] {
         let spec = AggSpec::from_expr(
             &Expr::Aggregate {
-                func,
+                func: func.into(),
                 args: vec![col("v")],
-                order_by: vec![],
+                order_by: Box::default(),
                 distinct: false,
                 ignore_nulls: false,
                 limit: None,
@@ -1583,9 +1583,9 @@ fn sliding_segment_tree_large_int64_and_decimal_origin_centering() {
     let u64_schema = Schema::new(vec![Field::new("v", DataType::UInt64, false)]);
     let u64_spec = AggSpec::from_expr(
         &Expr::Aggregate {
-            func: AggFunc::VarSamp,
+            func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::VarSamp),
             args: vec![col("v")],
-            order_by: vec![],
+            order_by: Box::default(),
             distinct: false,
             ignore_nulls: false,
             limit: None,
@@ -1617,9 +1617,9 @@ fn sliding_segment_tree_large_int64_and_decimal_origin_centering() {
         let dec_schema = Schema::new(vec![Field::new("v", dec_dt, false)]);
         let dec_spec = AggSpec::from_expr(
             &Expr::Aggregate {
-                func: AggFunc::VarSamp,
+                func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::VarSamp),
                 args: vec![col("v")],
-                order_by: vec![],
+                order_by: Box::default(),
                 distinct: false,
                 ignore_nulls: false,
                 limit: None,
@@ -1648,9 +1648,9 @@ fn sliding_segment_tree_large_int64_and_decimal_origin_centering() {
         .to_flat();
     let wide_spec = AggSpec::from_expr(
         &Expr::Aggregate {
-            func: AggFunc::VarSamp,
+            func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::VarSamp),
             args: vec![col("v")],
-            order_by: vec![],
+            order_by: Box::default(),
             distinct: false,
             ignore_nulls: false,
             limit: None,
@@ -2036,9 +2036,9 @@ fn bench_d2_release_suite() {
     let flt_schema = Schema::new(vec![Field::new("v", DataType::Float64, false)]);
     let std_spec = AggSpec::from_expr(
         &Expr::Aggregate {
-            func: AggFunc::StddevSamp,
+            func: goose_ir::AggregateFunctionRef::Builtin(AggFunc::StddevSamp),
             args: vec![col("v")],
-            order_by: vec![],
+            order_by: Box::default(),
             distinct: false,
             ignore_nulls: false,
             limit: None,

@@ -660,6 +660,19 @@ pub fn prepare_scalar_expr(expr: &Expr, schema: &Schema) -> exn::Result<Expr, Ex
             }
             Ok(checked)
         }
+        Expr::ExternalScalar { udf, args } => {
+            let args = args
+                .iter()
+                .map(|e| prepare_scalar_expr(e, schema))
+                .collect::<exn::Result<Vec<_>, _>>()?;
+            if !udf.valid() || !udf.accepts(&args) {
+                exn::bail!(ExecError::internal("Invalid bound external scalar input"));
+            }
+            Ok(Expr::ExternalScalar {
+                udf: udf.clone(),
+                args,
+            })
+        }
         other => exn::bail!(ExecError::invalid_sql(format!(
             "Unsupported expression in ExprCompiler: {other}"
         ))),

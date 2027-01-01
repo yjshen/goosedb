@@ -85,6 +85,11 @@ pub(crate) enum HostCallOp {
         negated: bool,
     },
     ScalarFn(Scalar),
+    ExternalScalar {
+        slot: usize,
+        null_handling: goose_ir::NullHandling,
+        nullable: bool,
+    },
     VariantFieldPath {
         fields: Vec<String>,
         as_text: bool,
@@ -120,6 +125,16 @@ impl fmt::Debug for HostCallOp {
                 .field("negated", negated)
                 .finish(),
             Self::ScalarFn(e) => f.debug_tuple("ScalarFn").field(&e.func).finish(),
+            Self::ExternalScalar {
+                slot,
+                null_handling,
+                nullable,
+            } => f
+                .debug_struct("ExternalScalar")
+                .field("slot", slot)
+                .field("null_handling", null_handling)
+                .field("nullable", nullable)
+                .finish(),
             Self::VariantFieldPath { fields, as_text } => f
                 .debug_struct("VariantFieldPath")
                 .field("fields", fields)
@@ -269,6 +284,7 @@ impl TileVecFile {
 pub struct TileHostEnv<'a> {
     pub batch: &'a RowVector,
     pub vecs: &'a mut TileVecFile,
+    pub(crate) external: Option<crate::expr_compile::external::Slots<'a>>,
 }
 
 #[inline]
@@ -520,7 +536,18 @@ pub(crate) fn eval_call_vector_fn(
 
     let active = ctx.active_mask & tile_mask_for_len(ctx.tile_len);
     let d = dst.0 as usize;
-    if active == 0 {
+    let call_mask = if let HostCallOp::ExternalScalar { null_handling, .. } = &spec.op
+        && *null_handling == goose_ir::NullHandling::Strict
+    {
+        let mut mask = active;
+        for arg in &spec.args {
+            mask &= ctx.regs.valid[arg.reg.0 as usize];
+        }
+        mask
+    } else {
+        active
+    };
+    if call_mask == 0 {
         ctx.regs.valid[d] = 0;
         if spec.dst_lane_ty == LaneType::Vector {
             let slot = program.vec_slot(dst);
@@ -532,7 +559,7 @@ pub(crate) fn eval_call_vector_fn(
     }
 
     let mut lane_buf = [0u8; TILE_LANES];
-    let k = decode_mask_lanes(active, &mut lane_buf);
+    let k = decode_mask_lanes(call_mask, &mut lane_buf);
     let lanes = &lane_buf[..k];
 
     let mut args = std::mem::take(&mut host.vecs.args_scratch);
@@ -546,7 +573,7 @@ pub(crate) fn eval_call_vector_fn(
             ctx.regs,
             host.vecs,
             arg,
-            active,
+            call_mask,
             lanes,
             ctx.tile_len,
         ) {
@@ -603,6 +630,16 @@ pub(crate) fn eval_call_vector_fn(
         }
         HostCallOp::NullIfValidity { negated } => eval_nullif_validity(&args, *negated, k),
         HostCallOp::ScalarFn(entry) => eval_scalar_host(entry, &args, &spec.output_type, k),
+        HostCallOp::ExternalScalar { slot, nullable, .. } => {
+            crate::expr_compile::external::invoke_external_lanes(
+                *slot,
+                &args,
+                k,
+                &spec.output_type,
+                *nullable,
+                host.external,
+            )
+        }
         HostCallOp::VariantFieldPath { fields, as_text } => {
             goose_function::variant::eval_variant_field_path(&args[0], fields, *as_text, None)
                 .map_err(ExecError::from_function)
@@ -654,7 +691,7 @@ pub(crate) fn eval_call_vector_fn(
         host.vecs,
         (dst, spec.dst_lane_ty),
         out_vec,
-        active,
+        call_mask,
         lanes,
     ) {
         record_host_error(ctx, host.vecs, err);

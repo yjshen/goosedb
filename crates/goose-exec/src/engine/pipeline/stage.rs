@@ -44,6 +44,7 @@ use crate::engine::steps::DriverSink;
 use crate::engine::steps::GlobalSinkResult;
 use crate::engine::steps::PipelineResult;
 use crate::engine::steps::PipelineSource;
+use crate::engine::steps::StepScratch;
 use crate::engine::steps::StreamStep;
 use crate::engine::steps::apply_steps_and_feed;
 use crate::engine::steps::apply_steps_and_feed_with_fanout;
@@ -52,7 +53,6 @@ use crate::engine::steps::step_profile_node;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::ExecutionProfileNode;
-use crate::operators::hash_join::JoinProbeScratch;
 use crate::planner::filter_lineage;
 
 pub fn run_decomposed_pipeline(
@@ -338,6 +338,7 @@ pub(crate) fn run_decomposed_pipeline_in_stage(
     let mut sinks = match driver_plan {
         DriverSourcePlan::Union(inputs, schema, filters) => {
             let drivers = if ordered { 1 } else { num_drivers };
+            let base = StepScratch::driver_base(&steps, drivers, ctx);
             // Child pipelines reuse the same downstream driver states. Empty
             // branches require no extra hash tables, sort buffers or sink writers.
             let slots: Vec<_> = (0..drivers).map(|_| Mutex::new(None)).collect();
@@ -378,7 +379,7 @@ pub(crate) fn run_decomposed_pipeline_in_stage(
                             build_driver_sink(&sink_kind, slot_idx, drivers, ctx, &source_metrics)?,
                             steps
                                 .iter()
-                                .map(|_| JoinProbeScratch::default())
+                                .map(|_| StepScratch::for_driver(base + slot_idx, ctx))
                                 .collect::<Vec<_>>(),
                         ));
                     }
@@ -487,6 +488,29 @@ pub(crate) fn run_decomposed_pipeline_in_stage(
                 if ordered { 1 } else { num_drivers },
                 ctx.memory_pool.as_deref(),
             );
+            let external_residual = if let Some(flt) = source
+                .residual_filter
+                .as_ref()
+                .filter(|f| f.contains_external())
+            {
+                let (cand_schema, _) = crate::operators::hash_join::probe::residual_inputs(
+                    flt,
+                    &source.probe_schema,
+                    &source.build_schema,
+                );
+                let worker = ctx.config.worker_id.clone().unwrap_or_else(|| {
+                    ctx.worker_shard
+                        .map_or_else(|| "local".to_owned(), |(id, _)| id.to_string())
+                });
+                Some(crate::expr_compile::external::ExternalProgram::compile(
+                    std::slice::from_ref(flt),
+                    &cand_schema,
+                    &ctx.config.udf_registry,
+                    &worker,
+                )?)
+            } else {
+                None
+            };
             let grace_ctx = crate::operators::hash_join::spill::GracePartitionContext {
                 batch_size: ctx.config.batch_size,
                 num_drivers: ctx.config.num_drivers,
@@ -508,8 +532,13 @@ pub(crate) fn run_decomposed_pipeline_in_stage(
                     let Some(part) = parts.lock().next() else {
                         return Ok(false);
                     };
-                    if let Some(part) =
-                        source.push_partition(part, &grace_ctx, drivers > 1, &mut |batch| {
+                    if let Some(part) = source.push_partition_with_external(
+                        part,
+                        &grace_ctx,
+                        drivers > 1,
+                        external_residual.as_deref(),
+                        Some(ctx),
+                        &mut |batch| {
                             ctx.check_cancelled()?;
                             apply_steps_and_feed(
                                 batch,
@@ -518,8 +547,8 @@ pub(crate) fn run_decomposed_pipeline_in_stage(
                                 &mut state.sink,
                                 ctx,
                             )
-                        })?
-                    {
+                        },
+                    )? {
                         retry.lock().push(part);
                     }
                     Ok(true)
@@ -534,18 +563,28 @@ pub(crate) fn run_decomposed_pipeline_in_stage(
                 }
                 let sink = &mut sinks[0];
                 emit_after_drivers(&sink_kind, || {
-                    let mut scratches: Vec<_> =
-                        steps.iter().map(|_| JoinProbeScratch::default()).collect();
+                    let ordinal = StepScratch::driver_base(&steps, 1, ctx);
+                    let mut scratches: Vec<_> = steps
+                        .iter()
+                        .map(|_| StepScratch::for_driver(ordinal, ctx))
+                        .collect();
                     for part in retry {
                         if pipeline_limit_exhausted(&steps) {
                             break;
                         }
                         // A parallel partition can give back its readers only before emitting
                         // its first row.
-                        source.push_partition(part, &grace_ctx, false, &mut |batch| {
-                            ctx.check_cancelled()?;
-                            apply_steps_and_feed(batch, &steps, &mut scratches, sink, ctx)
-                        })?;
+                        source.push_partition_with_external(
+                            part,
+                            &grace_ctx,
+                            false,
+                            external_residual.as_deref(),
+                            Some(ctx),
+                            &mut |batch| {
+                                ctx.check_cancelled()?;
+                                apply_steps_and_feed(batch, &steps, &mut scratches, sink, ctx)
+                            },
+                        )?;
                     }
                     Ok(())
                 })?;
